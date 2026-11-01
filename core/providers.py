@@ -1,5 +1,6 @@
 """Provider presets for Claude Code, Codex CLI, and OpenAI-compatible APIs."""
 from dataclasses import dataclass, field
+import re
 from typing import Optional
 
 
@@ -41,6 +42,12 @@ class ProviderConfig:
 
 
 CODEX_REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"]
+# Model-specific levels, verified against the Codex model catalog. Older and
+# unknown models retain their existing options rather than receiving invalid max.
+CODEX_MAX_REASONING_MODELS = (
+    "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+    "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra",
+)
 CLAUDE_CODE_EFFORTS = ["low", "medium", "high", "xhigh"]
 CODEX_WIRE_APIS = {"responses"}
 CLAUDE_OFFICIAL_DEFAULT_MODEL = "claude-opus-5"
@@ -97,6 +104,14 @@ PROVIDERS = {
         default_base_url="https://api.openai.com/v1",
         default_model="gpt-5.5",
         supported_models=[
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6.1-terra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
             "gpt-5.5",
             "gpt-5.4",
             "gpt-5.3-codex",
@@ -406,10 +421,18 @@ class ProviderRegistry:
         return provider.reasoning_efforts if provider else []
 
     @staticmethod
+    def _codex_max_reasoning_model(model: str | None) -> str:
+        normalized = str(model or "").strip().lower().rsplit("/", 1)[-1]
+        normalized = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", normalized)
+        return normalized if normalized in CODEX_MAX_REASONING_MODELS else ""
+
+    @staticmethod
     def model_supports_max_reasoning(model: str | None) -> bool:
         normalized = str(model or "").strip().lower()
         if not normalized:
             return False
+        if ProviderRegistry._codex_max_reasoning_model(normalized):
+            return True
         if normalized in {"opus", "opus[1m]", "opusplan"}:
             return True
         tokenized = normalized
@@ -435,6 +458,13 @@ class ProviderRegistry:
         efforts = list(provider.reasoning_efforts)
         if ProviderRegistry.model_supports_max_reasoning(model) and "xhigh" in efforts and "max" not in efforts:
             efforts.append("max")
+        codex_model = ProviderRegistry._codex_max_reasoning_model(model)
+        if codex_model and "max" in efforts:
+            efforts = [value for value in efforts if value not in {"none", "minimal"}]
+            # Preserve an existing Codex Ultra choice when opening the editor.
+            # Luna's catalog deliberately stops at Max.
+            if not codex_model.endswith("-luna"):
+                efforts.append("ultra")
         return efforts
 
     @staticmethod

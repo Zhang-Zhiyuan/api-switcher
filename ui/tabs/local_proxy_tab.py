@@ -663,8 +663,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._subscription_action_hint_label = ctk.CTkLabel(
             node_actions,
             text=(
-                "检测范围: -\n"
-                "勾选优先；否则测当前筛选（无筛选即全部）\n"
+                "勾选/筛选范围: -\n"
+                "快测全部覆盖当前订阅；其他检测按勾选/筛选范围\n"
                 "快测不切节点；AI 稳定验证较慢\n"
                 "质量源: -"
             ),
@@ -678,7 +678,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._subscription_action_hint_label.pack(anchor="e", pady=(8, 0))
         self._node_tools_toggle = wrap_action_group(
             node_actions, hint=self._subscription_action_hint_label,
-            advanced=(self._latency_all_button, self._stability_button, self._quality_button,
+            advanced=(self._latency_button, self._stability_button, self._quality_button,
                       self._quality_settings_button, self._subscription_action_hint_label),
         )
         self._selected_label = ctk.CTkLabel(
@@ -2567,6 +2567,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._set_cache_status("本机缓存: 正在后台恢复订阅...", "info")
         self._set_status("正在后台恢复本机缓存订阅；页面可先操作。")
         completed = False
+        initial_latencies = dict(self._latency_results)
 
         def finish(payload=None, *, error=""):
             nonlocal completed
@@ -2590,7 +2591,15 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             else:
                 cached_result = payload["cached"]
                 if cached_result and cached_result.nodes:
-                    self._latency_results = payload["latencies"]
+                    # Cache loading is non-blocking. Keep measurements that
+                    # completed since this same-profile snapshot was read.
+                    recent = {
+                        key: value for key, value in self._latency_results.items()
+                        if value != initial_latencies.get(key)
+                    }
+                    self._latency_results = (
+                        {**payload["latencies"], **recent} if recent else payload["latencies"]
+                    )
                     self._quality_results = payload["qualities"]
                     self._prefer_quality_sort = bool(self._quality_results)
                     selected_key = str(state.get("selected_node_key") or "")
@@ -3159,8 +3168,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         color = COLORS["warning"] if skipped_services or not services else COLORS["muted_soft"]
         self._subscription_action_hint_label.configure(
             text=(
-                f"检测范围: {scope}\n"
-                "勾选优先；否则测当前筛选（无筛选即全部）\n"
+                f"勾选/筛选范围: {scope}\n"
+                "快测全部覆盖当前订阅；其他检测按勾选/筛选范围\n"
                 "快测不切节点；AI 稳定验证较慢\n"
                 f"{source_text}"
             ),
@@ -3569,7 +3578,6 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         profile_id = self._current_subscription_profile_id()
         generation = self._saved_subscription_load_generation
         selected_key = self._selected_subscription_node_key()
-        previous = dict(self._latency_results)
         scope_keys = {remote_proxy.proxy_subscription_node_key(item) for item in nodes}
         tcp_nodes = tuple(item for item in nodes if local_proxy._proxy_node_uses_known_tcp_transport(item.node))
         udp_nodes = tuple(item for item in nodes if not local_proxy._proxy_node_uses_known_tcp_transport(item.node))
@@ -3604,7 +3612,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         def show_progress(partial):
             if not same_context():
                 return
-            self._latency_results = {**previous, **partial}
+            self._latency_results = {**self._latency_results, **partial}
             self._prefer_quality_sort = False
             self._set_subscription_nodes(self._subscription_nodes, preserve_key=selected_key)
             self._set_status(
@@ -3678,12 +3686,11 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     key, False, detail="已取消" if cancelled else f"检测未完成: {error or '任务未返回结果'}",
                     cancelled=cancelled, incomplete=not cancelled,
                 ))
-            captured = {**previous, **results}
             save_error = ""
             try:
                 if not profile_id:
                     raise ValueError("页面未绑定订阅分组，未写入其他分组")
-                remote_proxy.save_proxy_subscription_latencies(captured, profile_id=profile_id)
+                remote_proxy.save_proxy_subscription_latencies(results, profile_id=profile_id, merge=True)
             except Exception as exc:
                 save_error = str(exc).strip() or type(exc).__name__
             elapsed = time.monotonic() - started
@@ -3697,7 +3704,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 self._latency_cancel_event = None
                 self._set_busy(False)
                 if context_matches:
-                    self._latency_results = captured
+                    self._latency_results = {**self._latency_results, **results}
                     self._prefer_quality_sort = False
                     self._set_subscription_nodes(self._subscription_nodes, preserve_key=selected_key)
                 message = (
@@ -3715,7 +3722,10 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 has_failed = any(not remote_proxy.proxy_node_latency_ok(value) for value in results.values())
                 severity = "warning" if cancel.is_set() or error or save_error or not context_matches or has_failed else "success"
                 self._set_status(message, severity)
-                show_toast(self.winfo_toplevel(), message, is_error=bool(error or save_error))
+                show_toast(
+                    self.winfo_toplevel(), message, severity=severity,
+                    title="快测已取消" if cancel.is_set() else "快测已结束",
+                )
 
             self._run_on_ui_thread(finish)
 
@@ -3884,8 +3894,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     if not profile_id:
                         raise ValueError("当前页面未绑定订阅分组，测速结果未写入其他分组")
                     remote_proxy.save_proxy_subscription_latencies(
-                        captured_latency_results,
+                        results,
                         profile_id=profile_id,
+                        merge=True,
                     )
                 except Exception as e:
                     save_error = str(e)

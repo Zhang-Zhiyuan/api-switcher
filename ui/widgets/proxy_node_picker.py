@@ -1513,7 +1513,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         if not self._scope_label:
             return
         color = COLORS["accent"] if self._checked_keys else COLORS["warning"] if self._has_active_filters() else COLORS["muted_soft"]
-        self._scope_label.configure(text=f"检测范围: {self.batch_scope_label()}", text_color=color)
+        self._scope_label.configure(text=f"勾选/筛选范围: {self.batch_scope_label()}", text_color=color)
 
     def _update_summary_label(self, match_count: int | None = None, visible_count: int | None = None):
         if not self._summary_label:
@@ -1542,6 +1542,9 @@ class ProxyNodePicker(ctk.CTkFrame):
         if self.__dict__.get("_checkbox_sync_after_id") is not None:
             suffix += "；正在更新勾选显示"
         parts = [f"共 {total} 个", f"测速记录 {measured_count}/{total}", f"可连 {ok_count}"]
+        untested_count = max(0, total - measured_count)
+        if untested_count:
+            parts.append(f"未测 {untested_count}")
         if quality_count:
             parts.append(f"质量记录 {quality_count}")
         if high_quality_count:

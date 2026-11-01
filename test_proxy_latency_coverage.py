@@ -269,7 +269,7 @@ def test_local_batch_publishes_all_results_before_slow_ai_gate_and_saves_udp(mon
             assert not remote_proxy.proxy_node_latency_explicitly_unreachable(actual[key])
         else:
             assert actual[key] is results[key]
-    assert calls["saved"] == [(actual, {"profile_id": "synthetic-profile"})]
+    assert calls["saved"] == [(actual, {"profile_id": "synthetic-profile", "merge": True})]
     assert calls["rendered"] == [actual]
     assert not tab._busy
     assert any("14/14" in text for text in calls["status"])

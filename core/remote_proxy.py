@@ -1619,6 +1619,7 @@ def save_proxy_subscription_latencies(
     latencies: dict[str, ProxyNodeLatencyResult | dict],
     *,
     profile_id: str = "",
+    merge: bool = False,
 ) -> dict:
     measured_at = _now_iso()
     payload = {}
@@ -1639,6 +1640,23 @@ def save_proxy_subscription_latencies(
         "node_latencies": payload,
         "node_latencies_updated_at": measured_at,
     }
+    if merge:
+        # A batch owns only the nodes it tested. Replacing its initial snapshot
+        # can erase another batch saved while this one was running.
+        with _PROXY_SUBSCRIPTION_STATE_LOCK:
+            state = _normalize_proxy_subscription_state(load_proxy_subscription_state())
+            target_id = str(profile_id or state.get("active_profile_id") or "").strip()
+            profiles = state.setdefault("profiles", {})
+            profile = profiles.get(target_id) if target_id else None
+            if not isinstance(profile, dict):
+                if profile_id:
+                    raise ValueError("检测期间订阅分组已被删除，结果未写入其他分组")
+                return save_proxy_subscription_state(**updates)
+            profile["node_latencies"] = {**dict(profile.get("node_latencies") or {}), **payload}
+            profile["node_latencies_updated_at"] = measured_at
+            profile["updated_at"] = measured_at
+            profiles[target_id] = _normalize_proxy_subscription_profile(profile, target_id)
+            return _persist_proxy_subscription_state(_sync_active_profile_to_state(state))
     if profile_id:
         return save_proxy_subscription_profile_state(profile_id, **updates)
     return save_proxy_subscription_state(**updates)

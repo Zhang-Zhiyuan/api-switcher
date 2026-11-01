@@ -661,7 +661,7 @@ class ProfileEditorDialog(ctk.CTkToplevel):
             parts.append(provider.notes)
 
         if provider.reasoning_efforts:
-            parts.append(f"推理力度会随模型调整，基础可选: {', '.join(provider.reasoning_efforts)}；Opus 类模型会额外显示 max。")
+            parts.append(f"推理力度随模型调整，基础可选: {', '.join(provider.reasoning_efforts)}；支持的 GPT / Opus 模型会额外显示 max。")
         else:
             parts.append("该提供商不暴露推理力度；保存时会自动忽略推理力度字段。")
 

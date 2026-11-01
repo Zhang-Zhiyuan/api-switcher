@@ -1425,8 +1425,8 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._proxy_subscription_action_hint_label = ctk.CTkLabel(
             proxy_node_actions,
             text=(
-                "检测范围: -\n"
-                "勾选优先；否则测当前筛选（无筛选即全部）\n"
+                "勾选/筛选范围: -\n"
+                "快测全部覆盖当前订阅；其他检测按勾选/筛选范围\n"
                 "自动选优不选香港；香港仍可手动使用\n"
                 "质量源: -"
             ),
@@ -1440,7 +1440,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._proxy_subscription_action_hint_label.pack(anchor="e", pady=(8, 0))
         self._proxy_node_tools_toggle = wrap_action_group(
             proxy_node_actions, hint=self._proxy_subscription_action_hint_label,
-            advanced=(self._proxy_latency_all_button, self._proxy_quality_button,
+            advanced=(self._proxy_latency_button, self._proxy_quality_button,
                       self._proxy_quality_settings_button, self._proxy_subscription_action_hint_label),
         )
         self._proxy_selected_label = ctk.CTkLabel(
@@ -2546,6 +2546,21 @@ class SSHTab(ctk.CTkScrollableFrame):
         if had_results and getattr(self, "_proxy_subscription_nodes", ()):
             self._set_proxy_subscription_nodes(self._proxy_subscription_nodes)
 
+    def _retain_proxy_subscription_latencies(self, nodes):
+        """Keep unchanged nodes' own SSH results through subscription refresh."""
+        signature = self._proxy_latency_source_signature(getattr(self, "_selected_server_names", ()))
+        if signature != getattr(self, "_proxy_latency_target_signature", None):
+            self._proxy_latency_target_signature = signature
+            self._proxy_latency_results = {}
+            self._proxy_latency_server_count = 0
+            return
+        keys = {remote_proxy.proxy_subscription_node_key(item) for item in nodes}
+        self._proxy_latency_results = {
+            key: value for key, value in self._proxy_latency_results.items() if key in keys
+        }
+        if not self._proxy_latency_results:
+            self._proxy_latency_server_count = 0
+
     def _update_batch_target_label(self, server_names: list[str] | None = None):
         all_names = server_names if server_names is not None else self._profile_server_names()
         self._selected_server_names.intersection_update(all_names)
@@ -3581,8 +3596,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             else:
                 cached_result = payload["cached"]
                 if cached_result and cached_result.nodes:
-                    self._proxy_latency_results = {}
-                    self._proxy_latency_server_count = 0
+                    self._retain_proxy_subscription_latencies(cached_result.nodes)
                     self._proxy_quality_results = payload["qualities"]
                     self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
                     selected_key = str(state.get("selected_node_key") or "")
@@ -4065,10 +4079,9 @@ class SSHTab(ctk.CTkScrollableFrame):
                     profile_snapshot = dict(
                         current_profiles.get(profile_id) or payload.get("profile") or {}
                     )
-                    # Shared subscription latency caches originate on Win11;
-                    # without SSH source identity they are not remote results.
-                    self._proxy_latency_results = {}
-                    self._proxy_latency_server_count = 0
+                    # Retain our own source-qualified SSH results; never import
+                    # the shared Win11 measurements into a remote view.
+                    self._retain_proxy_subscription_latencies(result.nodes)
                     self._proxy_quality_results = dict(profile_snapshot.get("node_qualities") or {})
                     self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
                     selected_key = (
@@ -4247,8 +4260,8 @@ class SSHTab(ctk.CTkScrollableFrame):
         color = COLORS["warning"] if skipped_services or not services else COLORS["muted_soft"]
         self._proxy_subscription_action_hint_label.configure(
             text=(
-                f"检测范围: {scope}\n"
-                "勾选优先；否则测当前筛选（无筛选即全部）\n"
+                f"勾选/筛选范围: {scope}\n"
+                "快测全部覆盖当前订阅；其他检测按勾选/筛选范围\n"
                 "自动选优不选香港；香港仍可手动使用\n"
                 f"{source_text}"
             ),
@@ -4380,8 +4393,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                     cached = payload.get("cached")
                     if cached and cached.nodes:
                         cached_state = payload.get("cached_state") or {}
-                        self._proxy_latency_results = {}
-                        self._proxy_latency_server_count = 0
+                        self._retain_proxy_subscription_latencies(cached.nodes)
                         self._proxy_quality_results = payload.get("qualities") or {}
                         self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
                         selected_key = str(cached_state.get("selected_node_key") or "")
@@ -4412,8 +4424,7 @@ class SSHTab(ctk.CTkScrollableFrame):
 
                 result = payload["result"]
                 state = current_state
-                self._proxy_latency_results = {}
-                self._proxy_latency_server_count = 0
+                self._retain_proxy_subscription_latencies(result.nodes)
                 self._proxy_quality_results = remote_proxy.load_proxy_subscription_qualities(state)
                 self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
                 selected_key = str(state.get("selected_node_key") or "")
@@ -4630,9 +4641,12 @@ class SSHTab(ctk.CTkScrollableFrame):
             message = f"{coverage_label}结果保留在当前服务器范围，未自动更换或保存节点选择。"
             if failures:
                 message += " 部分服务器失败: " + "；".join(failures)
-            severity = "warning" if failures or stopped or incomplete_nodes or not ok_nodes else "success"
+            severity = "warning" if failures or stopped or ok_nodes < len(aggregate) else "success"
             self._set_proxy_status(message, severity)
-            show_toast(self.winfo_toplevel(), message, is_error=bool(failures))
+            show_toast(
+                self.winfo_toplevel(), message, severity=severity,
+                title="快测已取消" if stopped else "快测已结束",
+            )
 
         try:
             started = self._run_proxy_ssh_task(

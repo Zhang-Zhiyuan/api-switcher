@@ -1,6 +1,7 @@
 """Regression checks for provider presets and config generation."""
 import json
 from pathlib import Path
+import pytest
 
 from config import paths
 from core import auth_parser, profile_manager, security, toml_parser
@@ -248,6 +249,24 @@ def test_reasoning_efforts_follow_model_family():
     assert ProviderRegistry.get_default_reasoning_effort_for_model("relay", "claude-opus-4-7") == "max"
     # Kimi provider has no reasoning_efforts, so any model returns []
     assert ProviderRegistry.get_reasoning_efforts_for_model("kimi", "gpt-5.5") == []
+
+
+@pytest.mark.parametrize("model", [
+    "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
+    "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6",
+    "relay/gpt-6-astra", "gpt-6.1-sol-2026-10-23",
+])
+def test_codex_current_models_show_max_by_default(model):
+    efforts = ProviderRegistry.get_reasoning_efforts_for_model("openai", model)
+    assert "max" in efforts
+    assert "minimal" not in efforts
+    assert ProviderRegistry.get_default_reasoning_effort_for_model("openai", model) == "max"
+    assert ("ultra" in efforts) is (not model.endswith("-luna"))
+
+
+@pytest.mark.parametrize("model", ["gpt-5.5", "gpt-5.4", "gpt-4o", "gpt-6-unknown", "not-gpt-6-astra"])
+def test_older_and_unknown_models_do_not_inherit_max(model):
+    assert "max" not in ProviderRegistry.get_reasoning_efforts_for_model("openai", model)
 
 
 def check_claude_provider(provider_id, model, base_url, writes_effort):

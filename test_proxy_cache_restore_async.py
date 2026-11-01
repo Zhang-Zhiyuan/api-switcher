@@ -65,7 +65,7 @@ def cache_restore(request, monkeypatch):
     setattr(tab, f"{prefix}_quality_results", harness.old_qualities)
     setattr(tab, f"{prefix}_prefer_quality_sort", False)
     tab._proxy_latency_server_count = 2
-    tab._proxy_latency_source_signature = (("existing-server", "127.0.0.1", 22, "test"),)
+    tab._proxy_latency_target_signature = (("existing-server", "127.0.0.1", 22, "test"),)
     tab.current_nodes = ("current-node",)
     tab.selected_key = "current-node"
     tab.subscription_draft = "unsaved subscription name / URL"
@@ -153,7 +153,7 @@ def _assert_preserved(harness):
     assert getattr(tab, f"{harness.prefix}_quality_results") is harness.old_qualities
     assert getattr(tab, f"{harness.prefix}_prefer_quality_sort") is False
     assert tab._proxy_latency_server_count == 2
-    assert tab._proxy_latency_source_signature == (("existing-server", "127.0.0.1", 22, "test"),)
+    assert tab._proxy_latency_target_signature == (("existing-server", "127.0.0.1", 22, "test"),)
     assert not harness.loaded
     assert not harness.selected
     assert not harness.used

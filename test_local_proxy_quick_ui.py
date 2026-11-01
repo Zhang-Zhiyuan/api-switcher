@@ -47,7 +47,7 @@ def quick_tab(monkeypatch):
     tab._selected_subscription_node_key = lambda: "keep-selection"
     tab.winfo_exists = lambda: True
     tab.winfo_toplevel = lambda: object()
-    calls = SimpleNamespace(status=[], busy=[], rendered=[], saved=[], queue=[], options=[])
+    calls = SimpleNamespace(status=[], busy=[], rendered=[], saved=[], queue=[], options=[], toasts=[])
     tab._set_status = lambda *args: calls.status.append(args)
 
     def busy(value):
@@ -65,7 +65,7 @@ def quick_tab(monkeypatch):
     tab._select_subscription_node_by_key = forbid
     tab._use_selected_subscription_node = forbid
     monkeypatch.setattr(local_proxy, "select_stable_local_proxy_node", forbid)
-    monkeypatch.setattr(module, "show_toast", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "show_toast", lambda *args, **kwargs: calls.toasts.append(kwargs))
     # Do not replace threading.Thread globally: the two transport groups use real
     # bounded pool workers, allowing overlap tests without any real network.
     monkeypatch.setattr(module, "threading", SimpleNamespace(
@@ -102,7 +102,8 @@ def test_quick_covers_scope_preserves_selection_and_never_enters_deep_gate(quick
     scope = tab._subscription_nodes if all_nodes else tab._subscription_nodes[:2]
     expected = {remote_proxy.proxy_subscription_node_key(item) for item in scope}
     assert set(tab._latency_results) == expected | {"older-profile-result"}
-    assert calls.saved == [(tab._latency_results, {"profile_id": "synthetic-profile"})]
+    assert calls.saved == [({key: tab._latency_results[key] for key in expected},
+                            {"profile_id": "synthetic-profile", "merge": True})]
     assert calls.busy == [True, False]
     assert tab._latency_cancel_event is None
     assert calls.rendered[-1][1] == {"preserve_key": "keep-selection"}
@@ -110,6 +111,7 @@ def test_quick_covers_scope_preserves_selection_and_never_enters_deep_gate(quick
     assert all(kw["quick"] and kw["attempts"] == 1 for kw in calls.options)
     assert sorted(kw["max_workers"] for kw in calls.options) == [16, 32]
     assert f"结果 {len(scope)}/{len(scope)}" in calls.status[-1][0]
+    assert calls.toasts[-1] == {"severity": "success", "title": "快测已结束"}
 
 
 def test_tcp_and_https_groups_overlap(quick_tab, monkeypatch):
@@ -182,7 +184,7 @@ def test_stale_completion_does_not_overwrite_new_context(quick_tab, change):
         tab._latency_cancel_event = threading.Event()
     flush(calls)
     assert tab._latency_results == {"new-context": {"ok": True}}
-    assert calls.saved[0][1] == {"profile_id": "synthetic-profile"}
+    assert calls.saved[0][1] == {"profile_id": "synthetic-profile", "merge": True}
     assert not calls.rendered
 
 
@@ -198,6 +200,15 @@ def test_cache_failure_keeps_results_and_unlocks(quick_tab, monkeypatch):
     assert len(tab._latency_results) == 3 and not tab._busy
     assert "synthetic save failure" in calls.status[-1][0]
     assert calls.status[-1][1] == "warning"
+
+
+def test_test_completion_preserves_cache_results_loaded_during_measurement(quick_tab):
+    tab, calls = quick_tab
+    tab._measure_subscription_latencies()
+    tab._latency_results["late-cache-result"] = {"ok": True, "latency_ms": 42}
+    flush(calls)
+    assert tab._latency_results["late-cache-result"]["latency_ms"] == 42
+    assert "late-cache-result" not in calls.saved[0][0]
 
 
 def test_start_failure_clears_cancel_state_and_busy(quick_tab, monkeypatch):

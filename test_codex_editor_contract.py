@@ -1,4 +1,5 @@
 import pytest
+from types import SimpleNamespace
 
 from core import auth_parser, switch_preview, toml_parser
 from core.api_tester import APITester
@@ -9,6 +10,37 @@ from models.profile import (
     CodexProfile,
 )
 from ui.dialogs.profile_editor import ProfileEditorDialog
+
+
+@pytest.mark.parametrize("current,expected", [("xhigh", "max"), ("max", "max"), ("ultra", "ultra"), ("medium", "medium")])
+def test_codex_editor_offers_max_and_preserves_explicit_ultra(current, expected):
+    class Field:
+        def __init__(self, value):
+            self.value = value
+            self.values = []
+            self.master = SimpleNamespace(pack=lambda **kwargs: None)
+
+        def get(self):
+            return self.value
+
+        def set(self, value):
+            self.value = value
+
+        def configure(self, **kwargs):
+            self.values = kwargs["values"]
+
+    effort = Field(current)
+    dialog = object.__new__(ProfileEditorDialog)
+    dialog._fields = {"model": (Field("gpt-6-astra"), None), "model_reasoning_effort": (effort, None)}
+    dialog._current_custom_provider_name = lambda: "relay"
+    dialog._refresh_reasoning_effort_options(
+        "model_reasoning_effort", ProviderRegistry.get_provider("custom"), force_model_default=True,
+    )
+    assert effort.value == expected
+    assert effort.values == ["low", "medium", "high", "xhigh", "max", "ultra"]
+    profile = CodexProfile(name="synthetic", model="gpt-6-astra", model_provider="custom",
+                           custom_base_url="https://relay.example.test/v1", model_reasoning_effort=effort.value)
+    assert toml_parser.apply_codex_profile({}, profile)["model_reasoning_effort"] == expected
 
 
 @pytest.mark.parametrize(

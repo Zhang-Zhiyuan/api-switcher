@@ -2985,7 +2985,7 @@ def test_local_latency_results_use_profile_captured_before_worker(monkeypatch):
     monkeypatch.setattr(
         remote_proxy,
         "save_proxy_subscription_latencies",
-        lambda values, *, profile_id="": calls["saved"].append((dict(values), profile_id)),
+        lambda values, *, profile_id="", merge=False: calls["saved"].append((dict(values), profile_id)),
     )
     monkeypatch.setattr(
         local_proxy,
@@ -3067,7 +3067,7 @@ def test_local_latency_gate_skips_first_unstable_and_selects_second_stable(monke
     monkeypatch.setattr(
         remote_proxy,
         "save_proxy_subscription_latencies",
-        lambda values, *, profile_id="": calls["saved"].append((dict(values), profile_id)),
+        lambda values, *, profile_id="", merge=False: calls["saved"].append((dict(values), profile_id)),
     )
     monkeypatch.setattr("ui.tabs.local_proxy_tab.threading.Thread", _ImmediateThread)
     monkeypatch.setattr("ui.tabs.local_proxy_tab.show_toast", lambda *_args, **_kwargs: None)
@@ -3190,7 +3190,7 @@ def test_local_latency_gate_profile_change_saves_captured_profile_without_select
     monkeypatch.setattr(
         remote_proxy,
         "save_proxy_subscription_latencies",
-        lambda values, *, profile_id="": calls["saved"].append((dict(values), profile_id)),
+        lambda values, *, profile_id="", merge=False: calls["saved"].append((dict(values), profile_id)),
     )
     monkeypatch.setattr("ui.tabs.local_proxy_tab.threading.Thread", _ImmediateThread)
     monkeypatch.setattr("ui.tabs.local_proxy_tab.show_toast", lambda *_args, **_kwargs: None)

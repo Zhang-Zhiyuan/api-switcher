@@ -33,7 +33,9 @@ def test_local_quick_task_failure_is_incomplete_and_not_unreachable(quick_tab, m
         assert not remote_proxy.proxy_node_latency_explicitly_unreachable(result)
     assert "可连 0，失败 0，取消 0，未完成 3" in calls.status[-1][0]
     assert calls.status[-1][1] == "warning"
-    assert calls.saved[0][0]["older-profile-result"]["latency_ms"] == 30
+    assert tab._latency_results["older-profile-result"]["latency_ms"] == 30
+    assert "older-profile-result" not in calls.saved[0][0]
+    assert calls.saved[0][1]["merge"] is True
 
 
 @pytest.mark.parametrize("failure", ["empty", "raise"])

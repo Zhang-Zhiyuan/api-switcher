@@ -112,7 +112,7 @@ def test_empty_result_summary_omits_unused_counters_but_identifies_test_records(
     picker._render_plan_pending = False
     picker._last_match_count = len(picker._nodes)
     picker._update_summary_label()
-    assert picker._summary_label.updates[-1]["text"] == "共 300 个；测速记录 0/300；可连 0"
+    assert picker._summary_label.updates[-1]["text"] == "共 300 个；测速记录 0/300；可连 0；未测 300"
 
 
 def test_summary_keeps_cancelled_incomplete_expired_and_loading_feedback(picker):

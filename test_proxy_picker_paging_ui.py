@@ -6,6 +6,7 @@ import customtkinter as ctk
 import pytest
 
 from core.remote_proxy import ProxySubscriptionNode
+from core import remote_proxy
 from ui.widgets import proxy_node_picker as module
 
 
@@ -71,6 +72,46 @@ def test_large_subscription_has_bounded_native_rows_but_complete_test_scope(view
     picker._on_group_quality = lambda region, items: emitted.append((region, list(items)))
     picker._emit_group_quality("美国")
     assert emitted == [("美国", view.nodes)]
+
+
+def test_finished_latency_results_replace_untested_labels_across_pages(view):
+    picker = view.picker
+    results = {}
+    for index, item in enumerate(view.nodes):
+        key = picker._node_key(item)
+        results[key] = remote_proxy.ProxyNodeLatencyResult(
+            key, index % 3 != 0, latency_ms=20 + index if index % 3 else None,
+            detail="synthetic measured failure" if index % 3 == 0 else "",
+        )
+    picker.set_nodes(view.nodes, results)
+    drain(view)
+    for page in (0, 4, 8):
+        picker._page_index = page
+        picker._render_nodes()
+        drain(view)
+        for key in picker._visible_node_rows:
+            label = picker._row_cache[key]["labels"][2]
+            assert label.cget("text") == remote_proxy.proxy_node_latency_label(results[key])
+            assert "未测" not in label.cget("text")
+    picker._filter_combo.set("未测速")
+    picker._render_nodes()
+    drain(view)
+    assert not picker.filtered_items()
+    assert "测速记录 1000/1000" in picker._summary_label.cget("text")
+
+
+def test_summary_separates_missing_results_from_cancelled_and_incomplete(view):
+    picker = view.picker
+    first, second = view.nodes[:2]
+    cancelled_key, incomplete_key = picker._node_key(first), picker._node_key(second)
+    picker.set_nodes(view.nodes[:3], {
+        cancelled_key: remote_proxy.ProxyNodeLatencyResult(cancelled_key, False, cancelled=True),
+        incomplete_key: remote_proxy.ProxyNodeLatencyResult(incomplete_key, False, incomplete=True),
+    })
+    drain(view)
+    summary = picker._summary_label.cget("text")
+    assert "未测 1" in summary
+    assert "已取消 1" in summary and "未完成 1" in summary
 
 
 def test_last_page_search_and_return_preserve_hidden_selection_and_checks(view):

@@ -48,7 +48,7 @@ def view(monkeypatch, servers=("a",)):
                  "_sync_proxy_latency_target_context", "_measure_proxy_nodes_for_servers",
                  "_aggregate_proxy_latency_results", "_cancel_proxy_subscription_quality"):
         setattr(obj, name, MethodType(getattr(module.SSHTab, name), obj))
-    obj.messages, obj.renders, obj.callbacks, obj.tasks = [], [], [], []
+    obj.messages, obj.renders, obj.callbacks, obj.tasks, obj.toasts = [], [], [], [], []
     obj.severities = []
     obj.owner = threading.get_ident()
     obj._current_proxy_subscription_profile_id = lambda: "profile-a"
@@ -78,7 +78,7 @@ def view(monkeypatch, servers=("a",)):
         return True
 
     obj._run_proxy_ssh_task = task
-    monkeypatch.setattr(module, "show_toast", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "show_toast", lambda *args, **kwargs: obj.toasts.append(kwargs))
     for name in ("_select_proxy_subscription_node_by_key", "_use_selected_proxy_subscription_node"):
         setattr(obj, name, lambda *args, **kwargs: pytest.fail("quick tests must not change selection"))
     monkeypatch.setattr(remote_proxy, "save_proxy_subscription_latencies",
@@ -114,6 +114,18 @@ def test_ui_requests_single_quick_attempt_and_keeps_selection(monkeypatch):
     assert obj.renders[-1][1] == {"preserve_key": "original-key"}
     assert "未自动更换或保存" in obj.messages[-1]
     assert obj._proxy_latency_cancel_event is None and obj._proxy_latency_progress is None
+    assert obj.toasts[-1] == {"severity": "success", "title": "快测已结束"}
+
+
+def test_finished_batch_with_unreachable_nodes_has_clear_completion_feedback(monkeypatch):
+    obj = view(monkeypatch)
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", lambda _name, items, **kwargs: {
+        value.node_key: value for value in (result(items[0]), result(items[1], ok=False))
+    })
+    obj._measure_proxy_subscription_latencies()
+    complete(obj)
+    assert len(obj._proxy_latency_results) == 2
+    assert obj.toasts[-1] == {"severity": "warning", "title": "快测已结束"}
 
 
 def test_default_server_helper_keeps_legacy_probe_settings(monkeypatch):
