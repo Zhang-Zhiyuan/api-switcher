@@ -3702,17 +3702,21 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             )
 
         def summary(values):
-            passed = cancelled = incomplete = 0
+            passed = cancelled = incomplete = rejected = 0
             for value in values.values():
                 if value.cancelled:
                     cancelled += 1
                 elif value.incomplete:
                     incomplete += 1
+                    if remote_proxy.proxy_node_latency_config_rejected(value):
+                        rejected += 1
                 elif remote_proxy.proxy_node_latency_ok(value):
                     passed += 1
             failed = len(values) - passed - cancelled - incomplete
             text = f"可连 {passed}，失败 {failed}，取消 {cancelled}，未完成 {incomplete}"
-            return text, bool(cancelled), passed < len(values)
+            if rejected:
+                text += f"（其中配置异常 {rejected}）"
+            return text, bool(cancelled), passed < len(values), rejected
 
         def show_progress(partial):
             if not same_context():
@@ -3720,7 +3724,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             self._latency_results = remote_proxy.merge_proxy_latency_results(self._latency_results, partial)
             self._prefer_quality_sort = False
             self._set_subscription_nodes(self._subscription_nodes, preserve_key=selected_key)
-            counts, _, _ = summary(partial)
+            counts, _, _, _ = summary(partial)
             phase = "其余节点仍在检测。"
             if cancel.is_set():
                 phase = "正在取消并回收临时资源…"
@@ -3815,7 +3819,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 )
             # The cancel button can still be clicked while saving or while the
             # final UI callback is queued. Only cancelled probes count as such.
-            final_summary, was_cancelled, has_failed = summary(results)
+            final_summary, was_cancelled, has_failed, rejected = summary(results)
             save_error = ""
             try:
                 if not profile_id:
@@ -3840,11 +3844,16 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     self._latency_results = remote_proxy.merge_proxy_latency_results(self._latency_results, results)
                     self._prefer_quality_sort = False
                     self._set_subscription_nodes(self._subscription_nodes, preserve_key=selected_key)
+                advice = (
+                    "筛选“未完成”可查看配置异常节点，请检查协议和参数后补测。"
+                    if rejected
+                    else "需要多轮与长传输检测时，请点击「AI 稳定验证」（较慢）。"
+                )
                 message = (
                     f"{scope_label}：快测{'已取消' if was_cancelled else '完成'}，"
                     f"结果 {len(results)}/{len(scope_keys)}，{final_summary}，耗时 {elapsed:.1f} 秒。"
                     "TCP 仅检查端口，UDP/其他传输检查 HTTPS；不代表 AI 稳定可用。"
-                    "需要多轮与长传输检测时，请点击「AI 稳定验证」（较慢）。已保留原节点。"
+                    f"{advice}已保留原节点。"
                 )
                 if not origin_matches:
                     self._sync_shared_subscription_profile()

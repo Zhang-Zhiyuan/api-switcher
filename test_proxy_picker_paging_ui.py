@@ -105,6 +105,42 @@ def test_finished_latency_results_replace_untested_labels_across_pages(view):
     assert "暂无待补测节点" in picker._empty_message(1000, 0)
 
 
+def test_config_rejection_is_visible_filterable_and_replaced_by_a_retest(view, tmp_path):
+    from tools.ui_visual_audit import capture_window_image
+
+    picker = view.picker
+    items = nodes(3)
+    for item, name in zip(items, ("美国 · 西部", "美国 · 东部", "美国 · 中部")):
+        item.node["name"] = name
+    rejected, good, failed = map(picker._node_key, items)
+    results = {
+        rejected: {"ok": False, "incomplete": True, "config_rejected": True,
+                   "detail": "临时内核拒绝该节点配置，请检查协议和参数"},
+        good: remote_proxy.ProxyNodeLatencyResult(good, True, 24),
+        failed: remote_proxy.ProxyNodeLatencyResult(failed, False, attempts=1),
+    }
+    picker.set_nodes(items, results)
+    drain(view)
+    settle(view.root)
+    assert picker._row_cache[rejected]["labels"][2].cget("text") == "配置异常"
+    summary = picker._summary_label.cget("text")
+    assert "测速完成 2/3" in summary and "不可连 1" in summary
+    assert "待补测 1（配置异常 1）" in summary
+    capture_window_image(view.window).save(tmp_path / "picker-config.png")
+    for mode in ("未完成", "待补测"):
+        picker._filter_combo.set(mode)
+        picker._render_nodes()
+        drain(view)
+        assert picker.filtered_items() == [items[0]]
+    picker.set_nodes(items, {**results, rejected: remote_proxy.ProxyNodeLatencyResult(rejected, True, 32)})
+    drain(view)
+    assert not picker.filtered_items()
+    picker._reset_filters()
+    drain(view)
+    assert picker._row_cache[rejected]["labels"][2].cget("text") == "32ms"
+    assert "测速完成 3/3" in picker._summary_label.cget("text")
+
+
 def test_summary_separates_missing_results_from_cancelled_and_incomplete(view, tmp_path):
     from tools.ui_visual_audit import capture_window_image
 

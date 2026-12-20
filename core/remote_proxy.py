@@ -579,6 +579,8 @@ class ProxyNodeLatencyResult:
     incomplete: bool = False
     # SSH-only aggregate: a usable latency can coexist with missing hosts.
     partial_coverage: bool = False
+    # The core explicitly rejected this node before any connectivity probe.
+    config_rejected: bool = field(default=False, kw_only=True)
 
     def label(self) -> str:
         if proxy_node_latency_invalid(self):
@@ -586,7 +588,7 @@ class ProxyNodeLatencyResult:
         if self.cancelled:
             return "已取消"
         if self.incomplete:
-            return "未完成"
+            return "配置异常" if self.config_rejected is True else "未完成"
         if proxy_node_latency_ok(self):
             return f"{proxy_node_latency_ms(self)}ms"
         return "不可连"
@@ -1889,6 +1891,8 @@ def save_proxy_subscription_latencies(
             "attempts": proxy_node_latency_attempts(result),
             "measured_at": proxy_node_latency_measured_at(result) or measured_at,
         }
+        if proxy_node_latency_config_rejected(result):
+            payload[node_key]["config_rejected"] = True
     updates = {
         "node_latencies": payload,
         "node_latencies_updated_at": measured_at,
@@ -2041,6 +2045,8 @@ def load_proxy_subscription_latencies(state: dict | None = None) -> dict[str, di
             "attempts": proxy_node_latency_attempts(value),
             "measured_at": str(value.get("measured_at") or ""),
         }
+        if proxy_node_latency_config_rejected(value):
+            results[node_key]["config_rejected"] = True
     return results
 
 
@@ -3639,6 +3645,11 @@ def proxy_node_latency_incomplete(result: ProxyNodeLatencyResult | dict | None) 
     return False
 
 
+def proxy_node_latency_config_rejected(result: ProxyNodeLatencyResult | dict | None) -> bool:
+    flag = result.get("config_rejected") if isinstance(result, dict) else getattr(result, "config_rejected", False)
+    return flag is True and proxy_node_latency_incomplete(result)
+
+
 def proxy_node_latency_partial_coverage(result: ProxyNodeLatencyResult | dict | None) -> bool:
     """Some SSH targets have no verdict yet, even if others are reachable."""
     if isinstance(result, dict):
@@ -3723,7 +3734,7 @@ def proxy_node_latency_label(
     if proxy_node_latency_cancelled(result):
         return "已取消"
     if proxy_node_latency_incomplete(result):
-        return "未完成"
+        return "配置异常" if proxy_node_latency_config_rejected(result) else "未完成"
     if result is not None and not (proxy_node_latency_fresh(result) if fresh is None else fresh):
         return "已过期"
     latency = proxy_node_latency_ms(result)

@@ -4,6 +4,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import errno
 import http.client
+import io
 import json
 from pathlib import Path
 import threading
@@ -45,6 +46,37 @@ def fake_batches(monkeypatch):
 
     monkeypatch.setattr(local_proxy, "_isolated_mihomo_batch_session", session)
     return batches
+
+
+@pytest.mark.parametrize("line, expected", [
+    (b'time="now" level=fatal msg="Parse config error: proxy 0: synthetic-private"', [0]),
+    (b'time="now" level=fatal msg="Parse config error: proxy 63: bad type"', [63]),
+    (b'time="now" level=info msg="Parse config error: proxy 2: not fatal"', []),
+    (b'time="now" level=fatal msg="other: Parse config error: proxy 2: unrelated"', []),
+    (b'time="now" level=fatal msg="Parse config error: proxy -1: bad index"', []),
+    (b'proxy 0: synthetic-private', []),
+    (b'time="now" level=fatal msg="Parse config error: proxy 2: bad"\n' * 2, []),
+    (b'x' * 9000 + b'\ntime="now" level=fatal msg="Parse config error: proxy 2: bad"', []),
+])
+def test_batch_diagnostic_retains_only_an_unambiguous_startup_index(line, expected):
+    stream = io.BytesIO(line + b"\n" + b"x" * 32000)
+    rejected = []
+    local_proxy._drain_batch_startup_output(stream, rejected)
+    assert stream.closed and rejected == expected
+
+
+def test_shutdown_during_individual_core_startup_counts_as_cancelled(monkeypatch):
+    basics(monkeypatch)
+
+    @contextmanager
+    def stopped(*_):
+        local_proxy._ISOLATED_MIHOMO_SHUTTING_DOWN.set()
+        raise RuntimeError("应用正在退出，已取消节点稳定验证")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(local_proxy, "_isolated_mihomo_session", stopped)
+    result = local_proxy.measure_proxy_node_data_plane_latencies([node(0)])["key-0"]
+    assert result.cancelled and not result.incomplete and not result.config_rejected
 
 
 def test_quick_all_nodes_are_chunked_without_candidate_truncation_and_report_once(monkeypatch):
@@ -326,6 +358,136 @@ def test_bad_batch_does_not_disable_later_healthy_batches(monkeypatch, failed_ba
     assert results["key-199"].latency_ms == 23
 
 
+def _simulate_batch_config_errors(monkeypatch, session):
+    basics(monkeypatch)
+    legacy, quick = [], []
+
+    @contextmanager
+    def old_session(_binary, candidate):
+        legacy.append(candidate["name"])
+        yield SimpleNamespace(proxy_url="http://127.0.0.1:1234")
+
+    monkeypatch.setattr(local_proxy, "_isolated_mihomo_batch_session", session)
+    monkeypatch.setattr(local_proxy, "_isolated_mihomo_session", old_session)
+    monkeypatch.setattr(local_proxy, "_probe_isolated_mihomo_batch_delay",
+                        lambda _session, name, _timeout: quick.append(name) or 23)
+    monkeypatch.setattr(local_proxy, "_probe_ai_url_through_explicit_http_proxy",
+                        lambda *_: local_proxy.LocalAIProxyProbeResult("synthetic", True, elapsed_ms=17))
+    return legacy, quick
+
+
+def test_indexed_config_errors_remap_aliases_and_reset_restart_budget_per_batch(monkeypatch):
+    # Indices refer to the reduced candidate list on each attempt. The fourth
+    # rejected node is still known, but only its remaining peers go to legacy.
+    bad_indices = [0, 16, 61, 60, 2, 2, 0]
+    starts, reports = [], []
+
+    @contextmanager
+    def session(_binary, candidates, **_kwargs):
+        names = tuple(item["name"] for item in candidates)
+        starts.append(names)
+        if len(starts) <= len(bad_indices):
+            raise local_proxy._IsolatedMihomoNodeConfigError(bad_indices[len(starts) - 1])
+        yield local_proxy._IsolatedMihomoBatchSession(1234, "synthetic", names)
+
+    legacy, quick = _simulate_batch_config_errors(monkeypatch, session)
+    nodes = [node(i) for i in range(70)]
+    aliases = ((100, 17), (101, 1), (102, 69))
+    nodes.extend(node(alias, server=nodes[original].node["server"]) for alias, original in aliases)
+    results = local_proxy.measure_proxy_node_data_plane_latencies(
+        nodes, quick=True, attempts=1, progress_callback=lambda *args: reports.append(args),
+    )
+    assert [len(batch) for batch in starts] == [64, 63, 62, 61, 6, 5, 4, 3]
+    rejected = [0, 17, 63, 62, 66, 67, 64]
+    assert [batch[index] for batch, index in zip(starts, bad_indices)] == [f"node-{i}" for i in rejected]
+    assert sorted(legacy) == sorted(f"node-{i}" for i in range(64) if i not in rejected)
+    assert sorted(quick) == ["node-65", "node-68", "node-69"]
+    assert len(reports) == len(results) == len(nodes)
+    assert [done for done, _, _ in reports] == list(range(1, len(nodes) + 1))
+    assert all(total == len(nodes) for _, total, _ in reports)
+    assert {result.node_key: result for _, _, result in reports} == results
+    invalid_keys = {f"key-{i}" for i in (*rejected, 100)}
+    for item in nodes:
+        value = results[item.node_key]
+        if item.node_key in invalid_keys:
+            assert value.incomplete and not value.ok and not value.cancelled and value.attempts == 0
+            assert not remote_proxy.proxy_node_latency_explicitly_unreachable(value)
+            assert "synthetic-password" not in value.detail
+        else:
+            assert value.ok
+    for alias, original in aliases:
+        assert results[f"key-{alias}"].measured_at == results[f"key-{original}"].measured_at
+
+
+@pytest.mark.parametrize("index", [-1, 3, False, True, "1", 1.0, None])
+def test_invalid_config_index_falls_back_without_removing_any_node(monkeypatch, index):
+    starts = []
+
+    @contextmanager
+    def session(_binary, candidates, **_kwargs):
+        starts.append(len(candidates))
+        raise local_proxy._IsolatedMihomoNodeConfigError(index)
+        yield  # pragma: no cover
+
+    legacy, quick = _simulate_batch_config_errors(monkeypatch, session)
+    results = local_proxy.measure_proxy_node_data_plane_latencies(
+        [node(i) for i in range(3)], quick=True, attempts=1,
+    )
+    assert starts == [3] and not quick
+    assert sorted(legacy) == ["node-0", "node-1", "node-2"]
+    assert len(results) == 3 and all(value.ok for value in results.values())
+
+
+def test_indexed_error_after_ready_never_restarts_or_marks_successful_nodes_invalid(monkeypatch):
+    @contextmanager
+    def session(_binary, candidates, **_kwargs):
+        names = tuple(item["name"] for item in candidates)
+        yield local_proxy._IsolatedMihomoBatchSession(1234, "synthetic", names)
+        raise local_proxy._IsolatedMihomoNodeConfigError(0)
+
+    legacy, quick = _simulate_batch_config_errors(monkeypatch, session)
+    results = local_proxy.measure_proxy_node_data_plane_latencies(
+        [node(0), node(1)], quick=True, attempts=1,
+    )
+    assert not legacy and sorted(quick) == ["node-0", "node-1"]
+    assert len(results) == 2 and all(value.ok for value in results.values())
+
+
+@pytest.mark.parametrize("stop", ["cancel", "cleanup"])
+def test_indexed_error_recovery_honors_cancellation_and_cleanup_failures(monkeypatch, stop):
+    event = threading.Event()
+    starts, reports = [], []
+
+    @contextmanager
+    def session(_binary, candidates, **_kwargs):
+        starts.append(len(candidates))
+        if len(starts) == 1:
+            raise local_proxy._IsolatedMihomoNodeConfigError(0)
+        raise local_proxy.IsolatedMihomoCleanupError("synthetic second startup cleanup failure")
+        yield  # pragma: no cover
+
+    def progress(_done, _total, result):
+        reports.append(result)
+        if stop == "cancel":
+            event.set()
+
+    legacy, quick = _simulate_batch_config_errors(monkeypatch, session)
+    nodes = [node(i) for i in range(65)]
+    if stop == "cleanup":
+        with pytest.raises(local_proxy.IsolatedMihomoCleanupError, match="second startup cleanup"):
+            local_proxy.measure_proxy_node_data_plane_latencies(nodes, quick=True, progress_callback=progress)
+        assert starts == [64, 63]
+    else:
+        local_proxy.measure_proxy_node_data_plane_latencies(
+            nodes, quick=True, progress_callback=progress, cancel_event=event,
+        )
+        assert starts == [64]
+    assert not legacy and not quick
+    assert len(reports) == len({result.node_key for result in reports}) == len(nodes)
+    assert reports[0].node_key == "key-0" and reports[0].incomplete and not reports[0].cancelled
+    assert all(result.cancelled if stop == "cancel" else result.incomplete for result in reports[1:])
+
+
 def test_unknown_startup_failure_is_attempted_once_per_bounded_batch(monkeypatch):
     basics(monkeypatch)
     starts, legacy = [], []
@@ -333,7 +495,9 @@ def test_unknown_startup_failure_is_attempted_once_per_bounded_batch(monkeypatch
     @contextmanager
     def broken(_binary, candidates, **_kwargs):
         starts.append(len(candidates))
-        raise RuntimeError("synthetic unclassified startup failure")
+        # An ordinary exception mentioning a plausible alias is not evidence
+        # from an isolated configuration check.
+        raise RuntimeError("synthetic unclassified startup failure: API-SWITCHER-BATCH-1")
         yield  # pragma: no cover
 
     @contextmanager

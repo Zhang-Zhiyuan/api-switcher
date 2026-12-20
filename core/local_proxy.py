@@ -3530,7 +3530,7 @@ def measure_proxy_node_data_plane_latencies(
 
     def failure(key, error):
         detail = str(error).strip() or type(error).__name__
-        was_cancelled = detail in {"检测已取消", "应用正在退出，检测已停止"}
+        was_cancelled = detail in {"检测已取消", "应用正在退出，检测已停止", "应用正在退出，已取消节点稳定验证"}
         return remote_proxy.ProxyNodeLatencyResult(
             key, False, detail=f"实际转发检测失败: {detail.splitlines()[0][:140]}",
             attempts=0, cancelled=was_cancelled, incomplete=not was_cancelled,
@@ -3644,6 +3644,32 @@ class _IsolatedMihomoProbeFailed(RuntimeError):
     """The controller returned current evidence of an actual failed probe."""
 
 
+class _IsolatedMihomoNodeConfigError(RuntimeError):
+    """Only carry the position within this launch, never the core's raw output."""
+
+    def __init__(self, index: int):
+        super().__init__("临时内核拒绝该节点配置，请检查协议和参数")
+        self.index = index
+
+
+def _drain_batch_startup_output(stream, rejected):
+    """Drain even verbose cores without retaining logs or blocking the child on a full pipe."""
+    try:
+        with stream:
+            # mihomo's startup diagnostic uses a zero-based proxy index. Require
+            # its exact fatal prefix; arbitrary text can include subscription data.
+            matches = re.findall(
+                rb'(?m)^time="[^"\r\n]{1,80}" level=fatal msg="Parse config error: proxy (0|[1-9][0-9]?): ',
+                stream.read(8192),
+            )
+            if len(matches) == 1:
+                rejected.append(int(matches[0]))
+            while stream.read(8192):
+                pass
+    except (OSError, ValueError):
+        pass  # No reliable diagnostic. Use the existing individual probes.
+
+
 def _isolated_batch_controller_request(session, path: str, *, timeout: float = 1.0):
     # http.client never inherits HTTP_PROXY, never follows redirects, and the
     # random secret also verifies that this is our disposable controller.
@@ -3732,16 +3758,35 @@ def _isolated_mihomo_batch_session(binary_path: Path, proxy_nodes, *, cancel_eve
                 raise RuntimeError("检测已取消")
             process = subprocess.Popen(
                 [str(binary_path), "-d", str(probe_dir)], cwd=str(probe_dir),
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             _ISOLATED_MIHOMO_PROCESSES[process] = probe_dir
+        rejected = []
+        reader = None
         try:
+            output = getattr(process, "stdout", None)
+            if output is not None:
+                reader = threading.Thread(
+                    target=_drain_batch_startup_output, args=(output, rejected),
+                    name="mihomo-batch-output", daemon=True,
+                )
+                try:
+                    reader.start()
+                except RuntimeError:
+                    output.close()
+                    reader = None
+                    raise
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
                 if _ISOLATED_MIHOMO_SHUTTING_DOWN.is_set() or (cancel_event is not None and cancel_event.is_set()):
                     raise RuntimeError("检测已取消")
-                if process.poll() is not None:
+                exit_code = process.poll()
+                if exit_code is not None:
+                    if exit_code == 1 and reader is not None:
+                        reader.join(timeout=0.25)
+                        if not reader.is_alive() and rejected and rejected[0] < len(nodes):
+                            raise _IsolatedMihomoNodeConfigError(rejected[0])
                     raise RuntimeError("批量临时 mihomo 启动失败")
                 try:
                     if _is_port_listening(mixed_port):
@@ -3756,6 +3801,8 @@ def _isolated_mihomo_batch_session(binary_path: Path, proxy_nodes, *, cancel_eve
         finally:
             if not _terminate_isolated_mihomo_process(process):
                 raise IsolatedMihomoCleanupError("临时 mihomo 无法确认已退出，凭据目录暂未删除")
+            if reader is not None:
+                reader.join(timeout=0.25)
     finally:
         _release_isolated_mihomo_directory(process, probe_dir)
 
@@ -3775,7 +3822,7 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
 
     fallback_cancel = FallbackCancellation()
 
-    def failure(key, error, *, failed_attempt=0):
+    def failure(key, error, *, failed_attempt=0, config_rejected=False):
         # No controller response bodies, credentials or subscription URLs are
         # included. Connection details from normalizers are not needed here.
         detail = str(error).strip() or type(error).__name__
@@ -3783,6 +3830,7 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
         return remote_proxy.ProxyNodeLatencyResult(key, False, attempts=0 if was_cancelled else failed_attempt,
                                                    cancelled=was_cancelled,
                                                    incomplete=not failed_attempt and not was_cancelled,
+                                                   config_rejected=config_rejected,
                                                    detail="HTTPS 快测失败: " + detail.splitlines()[0][:140])
 
     def publish(key, result):
@@ -3839,6 +3887,33 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
             detail=f"内核 HTTPS 快测 {attempts}/{attempts}；非 TCP 握手延迟，不代表 AI 服务稳定性",
         )
 
+    @contextmanager
+    def open_batch(batch):
+        # Remove only a specifically rejected connection. Rebuild the index
+        # mapping from this batch on every launch, with at most three retries.
+        with ExitStack() as stack:
+            for retry in range(4):
+                if cancelled():
+                    raise RuntimeError("检测已取消")
+                try:
+                    session = stack.enter_context(_isolated_mihomo_batch_session(
+                        binary, [entry["node"] for entry in batch], cancel_event=cancel_event,
+                    ))
+                except _IsolatedMihomoNodeConfigError as exc:
+                    if cancelled() or type(exc.index) is not int or not 0 <= exc.index < len(batch):
+                        raise
+                    rejected = batch.pop(exc.index)
+                    for key in rejected["keys"]:
+                        publish(key, failure(key, exc, config_rejected=True))
+                    if not batch:
+                        yield None
+                        return
+                    if retry == 3:
+                        raise  # Use individual probes only for the remaining connections.
+                else:
+                    break
+            yield session
+
     unique = list(connections.values())
     batch_startup_available = True
     for start in range(0, len(unique), 64):
@@ -3853,8 +3928,9 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
         try:
             if not batch_startup_available:
                 raise RuntimeError("批量临时内核存在共享启动故障，回退逐节点检测")
-            with _isolated_mihomo_batch_session(binary, [entry["node"] for entry in batch],
-                                                cancel_event=cancel_event) as session:
+            with open_batch(batch) as session:
+                if session is None:
+                    continue
                 started = True
                 with ThreadPoolExecutor(max_workers=min(len(batch), max(1, min(16, int(max_workers))))) as executor:
                     for entry, name in zip(batch, session.route_names):
@@ -3880,7 +3956,7 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
             if not started and not cancelled():
                 # One unsupported/bad node must not prevent every valid node
                 # in this batch from being tested, nor disable quick probes
-                # for later independent batches. Unknown/configuration/port
+                # for later independent batches. Unattributed startup and port
                 # failures get one attempt per <=64-node batch, never a retry
                 # loop. Suppress further batch launches only when OS evidence
                 # identifies a shared executable, storage, or resource fault.

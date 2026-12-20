@@ -1648,6 +1648,8 @@ class ProxyNodePicker(ctk.CTkFrame):
         ok_count = int(self._summary_counts.get("ok") or 0)
         measured_count = int(self._summary_counts.get("measured") or 0)
         pending_count = self._summary_counts.get("pending", total)
+        unreachable_count = self._summary_counts.get("unreachable", 0)
+        rejected_count = self._summary_counts.get("config_rejected", 0)
         cancelled_count = int(self._summary_counts.get("cancelled") or 0)
         incomplete_count = int(self._summary_counts.get("incomplete") or 0)
         expired_count = int(self._summary_counts.get("expired") or 0)
@@ -1657,11 +1659,14 @@ class ProxyNodePicker(ctk.CTkFrame):
         checked_count = len(self._checked_keys)
         reachable = "至少一台可连" if self._summary_counts.get("multi_server") else "可连"
         parts = [f"测速完成 {total - pending_count}/{total}", f"{reachable} {ok_count}"]
+        if unreachable_count:
+            parts.append(f"不可连 {unreachable_count}")
         if pending_count:
             pending = f"待补测 {pending_count}"
             if cancelled_count or incomplete_count or expired_count:
                 reasons = (("未测", total - measured_count), ("已取消", cancelled_count),
-                           ("未完成", incomplete_count), ("已过期", expired_count))
+                           ("配置异常", rejected_count), ("未完成", incomplete_count - rejected_count),
+                           ("已过期", expired_count))
                 pending += "（" + "、".join(f"{label} {n}" for label, n in reasons if n > 0) + "）"
             parts.append(pending)
         if quality_count:
@@ -1862,6 +1867,8 @@ class ProxyNodePicker(ctk.CTkFrame):
             "ok": 0,
             "measured": 0,
             "pending": 0,
+            "unreachable": 0,
+            "config_rejected": 0,
             "cancelled": 0,
             "incomplete": 0,
             "expired": 0,
@@ -1900,12 +1907,16 @@ class ProxyNodePicker(ctk.CTkFrame):
                 counts["measured"] += 1
             if meta.get("latency_pending"):
                 counts["pending"] += 1
+            elif meta.get("latency_unreachable"):
+                counts["unreachable"] += 1
             if meta.get("latency_multi_server"):
                 counts["multi_server"] = True
             if meta.get("latency_cancelled"):
                 counts["cancelled"] += 1
             if meta.get("latency_incomplete"):
                 counts["incomplete"] += 1
+                if meta.get("config_rejected"):
+                    counts["config_rejected"] += 1
             if meta.get("latency_expired"):
                 counts["expired"] += 1
             transition = meta["transition"]
@@ -2039,6 +2050,7 @@ class ProxyNodePicker(ctk.CTkFrame):
             "latency_measured": latency is not None and not latency_invalid,
             "latency_cancelled": latency_cancelled,
             "latency_incomplete": latency_incomplete,
+            "config_rejected": latency_incomplete and remote_proxy.proxy_node_latency_config_rejected(latency),
             "latency_expired": latency is not None and not latency_cancelled and not latency_incomplete and not latency_invalid and not latency_fresh,
             "quality": quality,
             "quality_label": quality_label,

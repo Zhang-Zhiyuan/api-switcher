@@ -45,7 +45,7 @@ class LoopbackProxy:
                 self.close_connection = True
 
             def do_CONNECT(self):
-                self.connection.settimeout(2)
+                self.connection.settimeout(5)
                 self.send_response(200, "Connection established")
                 self.end_headers()
                 self.close_connection = True
@@ -165,13 +165,14 @@ def test_real_batch_reduces_core_startups_for_full_node_list(monkeypatch):
                             lambda session, name, timeout: original_delay(session, name, timeout, probe_url=url))
 
         def legacy_probe(proxy_url, label, _url, timeout):
-            # Baseline still uses the old per-node isolated core and its real
-            # mixed listener. Only its HTTPS Internet target is replaced.
+            # Match the application's explicit CONNECT tunnel. Inside it use a
+            # synthetic plain request so no TLS certificate or real host is needed.
             port = int(proxy_url.rsplit(":", 1)[1])
             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+            connection.set_tunnel("127.0.0.1", sentinel.server.server_port)
             started = time.monotonic()
             try:
-                connection.request("GET", url)
+                connection.request("GET", "/health")
                 response = connection.getresponse()
                 assert response.status == 204
                 return local_proxy.LocalAIProxyProbeResult(label, True, status=204,
@@ -184,13 +185,14 @@ def test_real_batch_reduces_core_startups_for_full_node_list(monkeypatch):
         baseline = local_proxy.measure_proxy_node_data_plane_latencies(nodes, attempts=1, max_workers=4)
         old_seconds = time.monotonic() - started
         baseline_starts = len(starts)
+        assert len(baseline) == len(nodes)
         assert all(result.ok for result in baseline.values()), {
             key: (result.detail, result.incomplete, result.cancelled)
             for key, result in baseline.items() if not result.ok
         }
         assert baseline_starts == len(nodes)
         baseline_hits = [sum(proxy.hits.values()) for proxy in upstreams]
-        assert all(baseline_hits)
+        assert all(proxy.hits["/health"] for proxy in upstreams)
         reports = []
         started = time.monotonic()
         quick = local_proxy.measure_proxy_node_data_plane_latencies(
@@ -211,30 +213,53 @@ def test_real_batch_reduces_core_startups_for_full_node_list(monkeypatch):
               f"quick={quick_seconds:.3f}s/1 core, speedup={old_seconds / quick_seconds:.2f}x")
 
 
-def test_real_quick_crosses_batch_boundary_with_aliases_and_refused_upstream(monkeypatch):
+@pytest.fixture
+def loopback_batches(monkeypatch):
     binary = binary_path()
     monkeypatch.setattr(local_proxy, "_ensure_local_dirs", lambda: None)
     monkeypatch.setattr(local_proxy, "_ensure_mihomo_binary", lambda: binary)
     monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_SHUTTING_DOWN", threading.Event())
     monkeypatch.setattr(local_proxy, "_isolated_mihomo_session",
                         lambda *a, **kw: pytest.fail("must not fall back to individual cores"))
+    monkeypatch.setattr(local_proxy, "_probe_ai_url_through_explicit_http_proxy",
+                        lambda *a, **kw: pytest.fail("only the loopback delay probe is allowed"))
     before_processes = dict(local_proxy._ISOLATED_MIHOMO_PROCESSES)
     before_directories = set(local_proxy._ISOLATED_MIHOMO_DIRECTORIES)
     open_batch = local_proxy._isolated_mihomo_batch_session
     probe = local_proxy._probe_isolated_mihomo_batch_delay
-    batches, reports = [], []
+    popen = local_proxy.subprocess.Popen
+    batches, launched = [], []
+
+    def tracked_launch(*args, **kwargs):
+        directory = Path(kwargs["cwd"])
+        process = popen(*args, **kwargs)
+        launched.append((process, directory))
+        return process
 
     def tracked_batch(binary_path, candidates, **kwargs):
         batches.append(len(candidates))
         return open_batch(binary_path, candidates, **kwargs)
 
+    monkeypatch.setattr(local_proxy.subprocess, "Popen", tracked_launch)
     monkeypatch.setattr(local_proxy, "_isolated_mihomo_batch_session", tracked_batch)
     with ExitStack() as stack:
-        upstreams = [LoopbackProxy(stack) for _ in range(65)]
         sentinel = LoopbackProxy(stack)
         url = f"http://127.0.0.1:{sentinel.server.server_port}/health"
         monkeypatch.setattr(local_proxy, "_probe_isolated_mihomo_batch_delay",
                             lambda session, name, timeout: probe(session, name, timeout, probe_url=url))
+        yield batches
+        assert not sentinel.hits
+    assert len(launched) == len(batches)
+    assert all(process.stdout.closed for process, _ in launched)
+    assert all(process.poll() is not None and not directory.exists() for process, directory in launched)
+    assert local_proxy._ISOLATED_MIHOMO_PROCESSES == before_processes
+    assert local_proxy._ISOLATED_MIHOMO_DIRECTORIES == before_directories
+
+
+def test_real_quick_crosses_batch_boundary_with_aliases_and_refused_upstream(loopback_batches):
+    reports = []
+    with ExitStack() as stack:
+        upstreams = [LoopbackProxy(stack) for _ in range(65)]
         # Keep the port bound but not listening so another process cannot take it.
         closed = stack.enter_context(socket.socket())
         closed.bind(("127.0.0.1", 0))
@@ -247,7 +272,7 @@ def test_real_quick_crosses_batch_boundary_with_aliases_and_refused_upstream(mon
         results = local_proxy.measure_proxy_node_data_plane_latencies(
             nodes, quick=True, attempts=1, max_workers=16, progress_callback=lambda *args: reports.append(args),
         )
-        assert batches == [64, 2]
+        assert loopback_batches == [64, 2]
         assert_complete_progress(nodes, reports, results)
         values = [results[remote_proxy.proxy_subscription_node_key(item)] for item in nodes]
         for index, value in enumerate(values):
@@ -259,6 +284,34 @@ def test_real_quick_crosses_batch_boundary_with_aliases_and_refused_upstream(mon
         assert values[-2].latency_ms == values[0].latency_ms
         assert values[-1].measured_at == values[63].measured_at
         assert all(upstream.hits for upstream in upstreams)
-        assert not sentinel.hits
-    assert local_proxy._ISOLATED_MIHOMO_PROCESSES == before_processes
-    assert local_proxy._ISOLATED_MIHOMO_DIRECTORIES == before_directories
+
+
+def test_real_quick_removes_only_rejected_connection_and_retries_healthy_batch(loopback_batches):
+    reports = []
+    with ExitStack() as stack:
+        upstreams = [LoopbackProxy(stack) for _ in range(24)]
+        endpoints = [upstream.node for upstream in upstreams]
+        rejected = {**endpoints[0], "type": "synthetic-unsupported-type", "password": "synthetic-private-value"}
+        endpoints.insert(len(upstreams) // 2, rejected)
+        endpoints.append(rejected)  # Same invalid connection under another display name.
+        nodes = [remote_proxy.ProxySubscriptionNode(i, {**endpoint, "name": f"node-{i}"})
+                 for i, endpoint in enumerate(endpoints)]
+        started = time.monotonic()
+        results = local_proxy.measure_proxy_node_data_plane_latencies(
+            nodes, quick=True, attempts=1, max_workers=16, progress_callback=lambda *args: reports.append(args),
+        )
+        elapsed = time.monotonic() - started
+        assert loopback_batches == [len(upstreams) + 1, len(upstreams)]
+        assert_complete_progress(nodes, reports, results)
+        for item in nodes:
+            value = results[remote_proxy.proxy_subscription_node_key(item)]
+            if item.node["type"] == rejected["type"]:
+                assert value.incomplete and not value.ok and not value.cancelled and value.attempts == 0
+                assert value.label() == "配置异常" and remote_proxy.proxy_node_latency_needs_test(value)
+                assert all(text not in value.detail for text in (
+                    rejected["type"], rejected["password"], "Parse config error", "API-SWITCHER-BATCH-",
+                ))
+            else:
+                assert remote_proxy.proxy_node_latency_ok(value), value
+        assert all(upstream.hits for upstream in upstreams)
+        print(f"\nloopback 24 healthy + 2 rejected aliases: {elapsed:.3f}s, batches={loopback_batches}")

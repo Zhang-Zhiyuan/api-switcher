@@ -61,6 +61,22 @@ def test_legacy_failed_cache_with_zero_attempts_is_not_reinterpreted():
     assert remote_proxy.proxy_node_latency_label(record) == "不可连"
 
 
+def test_rejected_config_survives_cache_roundtrip_and_can_be_retested(monkeypatch):
+    key = "synthetic"
+    value = remote_proxy.ProxyNodeLatencyResult(key, False, incomplete=True, config_rejected=True)
+    monkeypatch.setattr(remote_proxy, "save_proxy_subscription_profile_state", lambda _id, **kwargs: kwargs)
+    saved = remote_proxy.save_proxy_subscription_latencies({key: value}, profile_id="synthetic")
+    stored = remote_proxy.load_proxy_subscription_latencies(json.loads(json.dumps(saved)))[key]
+    assert remote_proxy.proxy_node_latency_label(stored) == value.label() == "配置异常"
+    assert remote_proxy.proxy_node_latency_incomplete(stored)
+    assert remote_proxy.proxy_node_latency_needs_test(stored)
+    assert not remote_proxy.proxy_node_latency_explicitly_unreachable(stored)
+    assert remote_proxy.proxy_node_latency_label({**stored, "config_rejected": "true"}) == "未完成"
+    assert remote_proxy.proxy_node_latency_label({**stored, "cancelled": True}) == "已取消"
+    retry = remote_proxy.ProxyNodeLatencyResult(key, True, latency_ms=15)
+    assert remote_proxy.proxy_node_latency_label(remote_proxy.proxy_latency_after_retry(stored, retry)) == "15ms"
+
+
 def test_incomplete_json_cache_roundtrip_preserves_state(monkeypatch):
     node = _node()
     key = remote_proxy.proxy_subscription_node_key(node)

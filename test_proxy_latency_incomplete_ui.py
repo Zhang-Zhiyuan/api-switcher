@@ -8,6 +8,24 @@ from test_ssh_latency_quick_ui import complete, node, view
 from ui.tabs import local_proxy_tab, ssh_tab
 
 
+def test_local_quick_reports_rejected_config_as_a_subset_of_incomplete(quick_tab, monkeypatch):
+    tab, calls = quick_tab
+
+    def rejected(nodes, **kwargs):
+        key = remote_proxy.proxy_subscription_node_key(nodes[0])
+        return {key: remote_proxy.ProxyNodeLatencyResult(key, False, incomplete=True, config_rejected=True)}
+
+    monkeypatch.setattr(local_proxy, "measure_proxy_node_data_plane_latencies", rejected)
+    tab._measure_subscription_latencies(all_nodes=True)
+    flush(calls)
+    message, severity = calls.status[-1]
+    assert severity == "warning" and "可连 2，失败 0，取消 0，未完成 1（其中配置异常 1）" in message
+    assert "筛选“未完成”" in message
+    key = remote_proxy.proxy_subscription_node_key(tab._subscription_nodes[1])
+    assert remote_proxy.proxy_node_latency_label(tab._latency_results[key]) == "配置异常"
+    assert not tab._busy
+
+
 @pytest.mark.parametrize("failure", ["empty", "raise", "executor"])
 def test_local_quick_task_failure_is_incomplete_and_not_unreachable(quick_tab, monkeypatch, failure):
     tab, calls = quick_tab
