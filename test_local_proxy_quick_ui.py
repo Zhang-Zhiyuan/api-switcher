@@ -204,6 +204,34 @@ def test_cancel_before_worker_start_does_not_call_either_detector(quick_tab, mon
     assert calls.toasts[-1]["title"] == "快测已取消"
 
 
+@pytest.mark.parametrize("ok", [True, False])
+def test_cancel_retry_keeps_fresh_verdict_during_progress_and_only_refills_gap(quick_tab, monkeypatch, ok):
+    tab, calls = quick_tab
+    tab._subscription_nodes = tab._subscription_nodes[::2]  # One transport, deterministic first progress.
+    first, last = map(remote_proxy.proxy_subscription_node_key, tab._subscription_nodes)
+    previous = remote_proxy.ProxyNodeLatencyResult(first, ok, latency_ms=42 if ok else None)
+    tab._latency_results = {first: previous}
+
+    def cancel(items, **kwargs):
+        kwargs["cancel_event"].set()
+        kwargs["progress_callback"](1, len(items), result(items[0], cancelled=True))
+        return {}  # The UI also fills a cancellation for the missing last node.
+
+    with monkeypatch.context() as patch:
+        patch.setattr(remote_proxy, "measure_proxy_node_latencies", cancel)
+        patch.setattr(tab, "_run_on_ui_thread", lambda callback: callback())
+        tab._measure_subscription_latencies(all_nodes=True)
+
+    assert len(calls.rendered) >= 2
+    assert all(snapshot[first] is previous for snapshot, _ in calls.rendered)
+    assert tab._latency_results[last].cancelled
+    assert "可连 0，失败 0，取消 2" in calls.status[-1][0]
+    tab._measure_subscription_latencies(missing_only=True)
+    flush(calls)
+    assert set(calls.saved[-1][0]) == {last}
+    assert tab._latency_results[first] is previous and tab._latency_results[last].ok
+
+
 def test_progress_survives_group_exception_and_missing_nodes_have_terminal_results(quick_tab, monkeypatch):
     tab, calls = quick_tab
 

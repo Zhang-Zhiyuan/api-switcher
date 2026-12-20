@@ -593,6 +593,15 @@ class ProxyNodeLatencyResult:
 
 
 @dataclass(frozen=True)
+class SSHNodeLatencyResult(ProxyNodeLatencyResult):
+    # In memory only. Source measurements expire and leave the UI with their
+    # aggregate when a subscription or the selected SSH endpoints change.
+    server_results: tuple[tuple[str, ProxyNodeLatencyResult], ...] = field(
+        default=(), repr=False, compare=False,
+    )
+
+
+@dataclass(frozen=True)
 class ProxyNodeQualityResult:
     node_key: str
     ok: bool
@@ -1699,6 +1708,20 @@ def restore_proxy_subscription_selected_node(
         return True
 
 
+def proxy_latency_after_retry(previous, result):
+    """A cancelled retry has no new verdict. Keep fresh results with their original timestamps."""
+    if proxy_node_latency_cancelled(result) and not proxy_node_latency_needs_test(previous):
+        return previous
+    return result
+
+
+def merge_proxy_latency_results(previous: dict | None, updates: dict) -> dict:
+    merged = dict(previous or {})
+    for key, value in updates.items():
+        merged[key] = proxy_latency_after_retry(merged.get(key), value)
+    return merged
+
+
 def save_proxy_subscription_latencies(
     latencies: dict[str, ProxyNodeLatencyResult | dict],
     *,
@@ -1736,7 +1759,7 @@ def save_proxy_subscription_latencies(
                 if profile_id:
                     raise ValueError("检测期间订阅分组已被删除，结果未写入其他分组")
                 return save_proxy_subscription_state(**updates)
-            profile["node_latencies"] = {**dict(profile.get("node_latencies") or {}), **payload}
+            profile["node_latencies"] = merge_proxy_latency_results(profile.get("node_latencies"), payload)
             profile["node_latencies_updated_at"] = measured_at
             profile["updated_at"] = measured_at
             profiles[target_id] = _normalize_proxy_subscription_profile(profile, target_id)
@@ -3549,6 +3572,22 @@ def proxy_node_latency_measured_at(result: ProxyNodeLatencyResult | dict | None)
     if isinstance(result, dict):
         return str(result.get("measured_at") or "")
     return ""
+
+
+def proxy_latency_aggregate_time(results) -> str:
+    """Filling one gap must not renew the lifetime of other servers' verdicts."""
+    now = datetime.now(timezone.utc)
+    if not results:  # Only cancelled / incomplete placeholders, no verdict to renew.
+        return now.isoformat()
+    oldest, oldest_age = "", None
+    for result in results:
+        stamp = proxy_node_latency_measured_at(result)
+        age = _proxy_check_age(stamp, now)
+        if age is None or age < -300:
+            return ""
+        if oldest_age is None or age > oldest_age:
+            oldest, oldest_age = stamp, age
+    return oldest
 
 
 def proxy_node_latency_fresh(
@@ -7340,19 +7379,23 @@ def _cached_quality_matches(
     return _quality_checked_at_fresh(proxy_node_quality_checked_at(result), cache_ttl_seconds)
 
 
-def _quality_checked_at_fresh(checked_at: str, cache_ttl_seconds: int) -> bool:
+def _proxy_check_age(checked_at: str, now: datetime) -> float | None:
     if not checked_at:
-        return False
+        return None
     try:
         timestamp = datetime.fromisoformat(str(checked_at).replace("Z", "+00:00"))
     except ValueError:
-        return False
+        return None
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
     # Subtract aware datetimes directly. Converting a cached year-1 or
     # year-9999 timestamp with a UTC offset can overflow the calendar.
-    age = (datetime.now(timezone.utc) - timestamp).total_seconds()
-    if age < -300:
+    return (now - timestamp).total_seconds()
+
+
+def _quality_checked_at_fresh(checked_at: str, cache_ttl_seconds: int) -> bool:
+    age = _proxy_check_age(checked_at, datetime.now(timezone.utc))
+    if age is None or age < -300:
         return False
     return age <= max(0, _int_or_default(cache_ttl_seconds, PROXY_QUALITY_CACHE_TTL_SECONDS))
 

@@ -110,6 +110,30 @@ def test_latency_batch_save_merges_into_captured_profile(monkeypatch, tmp_path):
         remote_proxy.clear_proxy_subscription_state_cache()
 
 
+def test_cancelled_retry_keeps_fresh_cached_verdicts_without_renewing_timestamps(monkeypatch, tmp_path):
+    monkeypatch.setattr(remote_proxy, "STORAGE_DIR", tmp_path)
+    remote_proxy.clear_proxy_subscription_state_cache()
+    try:
+        profile = remote_proxy.save_proxy_subscription_profile("synthetic", "https://a.example.test/sub")
+        previous = {
+            "good": remote_proxy.ProxyNodeLatencyResult("good", True, latency_ms=42),
+            "bad": remote_proxy.ProxyNodeLatencyResult("bad", False, detail="refused"),
+            "stale": remote_proxy.ProxyNodeLatencyResult("stale", True, 21, measured_at="2000-01-01T00:00:00Z"),
+        }
+        remote_proxy.save_proxy_subscription_latencies(previous, profile_id=profile["id"])
+        retry = {k: remote_proxy.ProxyNodeLatencyResult(k, False, cancelled=True) for k in (*previous, "new")}
+        remote_proxy.save_proxy_subscription_latencies(retry, profile_id=profile["id"], merge=True)
+        remote_proxy.clear_proxy_subscription_state_cache()
+        restored = remote_proxy.load_proxy_subscription_latencies()
+        assert restored["good"]["latency_ms"] == 42
+        assert remote_proxy.proxy_node_latency_explicitly_unreachable(restored["bad"])
+        for key in ("good", "bad"):
+            assert restored[key]["measured_at"] == previous[key].measured_at
+        assert restored["stale"]["cancelled"] and restored["new"]["cancelled"]
+    finally:
+        remote_proxy.clear_proxy_subscription_state_cache()
+
+
 @pytest.mark.parametrize("case", ["unchanged", "ssh_endpoint_changed", "dirty", "superseded"])
 def test_saved_refresh_limits_measurements_to_verified_nodes_and_source(timer, monkeypatch, case):
     from ui import subscription_view

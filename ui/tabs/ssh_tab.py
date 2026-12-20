@@ -9,6 +9,7 @@ from core.lazy_imports import LazyAttribute, LazyModule
 from core.proxy_update_result import ProxyUpdateResult, with_update_message
 from ui import subscription_fetch, subscription_view
 from ui.async_progress import CoalescedProgress
+from ui.ssh_latency import SSHLatencyPlan
 from ui.feedback import infer_feedback_severity, safe_feedback_text
 from ui.proxy_node_draft import (
     discard_generated_node, forget_generated_node, has_manual_node_draft, remember_generated_node,
@@ -1458,7 +1459,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             proxy_node_actions,
             text=(
                 "勾选/筛选范围: -\n"
-                "全部和补测忽略勾选与筛选。补测只查未测、过期或未完成的节点。\n"
+                "全部和补测忽略勾选与筛选。补测只查各服务器缺失或过期的结果。\n"
                 "自动选优不选香港；香港仍可手动使用\n"
                 "质量源: -"
             ),
@@ -4328,7 +4329,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._proxy_subscription_action_hint_label.configure(
             text=(
                 f"勾选/筛选范围: {scope}\n"
-                "全部和补测忽略勾选与筛选。补测只查未测、过期或未完成的节点。\n"
+                "全部和补测忽略勾选与筛选。补测只查各服务器缺失或过期的结果。\n"
                 "自动选优不选香港；香港仍可手动使用\n"
                 f"{source_text}"
             ),
@@ -4598,7 +4599,6 @@ class SSHTab(ctk.CTkScrollableFrame):
             if not scope_nodes:
                 self._set_proxy_status("当前订阅已全部测完且结果未过期，无需补测。")
                 return
-            scope_label = f"补测当前订阅 {len(scope_nodes)} 个节点（忽略筛选与勾选，按当前服务器组重测）"
         else:
             scope_nodes = tuple(self._proxy_subscription_nodes if all_nodes else self._proxy_subscription_batch_nodes())
             scope_label = (
@@ -4616,7 +4616,15 @@ class SSHTab(ctk.CTkScrollableFrame):
                         if getattr(self, "_proxy_subscription_picker", None) else "")
         scope_by_key = {remote_proxy.proxy_subscription_node_key(item): item for item in scope_nodes}
         scope_keys = scope_by_key.keys()
-        expected_count = len(scope_keys) * len(server_names)
+        plan = SSHLatencyPlan(server_names, scope_by_key, self._proxy_latency_results, missing_only=missing_only)
+        expected_count = plan.count
+        if missing_only:
+            if not expected_count:
+                self._set_proxy_status("当前订阅已全部测完且结果未过期，无需补测。")
+                return
+            scope_label = f"补测当前订阅 {len(scope_keys)} 个节点（忽略筛选与勾选）"
+            if plan.reused:
+                scope_label = f"补测 {len(scope_keys)} 个节点（本次 {expected_count} 项，沿用 {plan.reused} 项）"
         cancel_event = threading.Event()
         self._proxy_latency_cancel_event = cancel_event
 
@@ -4651,17 +4659,17 @@ class SSHTab(ctk.CTkScrollableFrame):
             )
 
         previous_snapshot = {}
+        by_server = plan.combined({})
 
         def show_progress(partial):
             nonlocal previous_snapshot
             if not same_context() or self._proxy_latency_cancel_event is not cancel_event:
                 return
-            by_server = {name: {} for name in server_names}
             changed_keys = set()
             for pair, value in partial.items():
-                name, key = pair
-                by_server[name][key] = value
                 if previous_snapshot.get(pair) is not value:
+                    name, key = pair
+                    by_server[name][key] = plan.display_value(name, key, value)
                     changed_keys.add(key)
             previous_snapshot = partial
             # A failure on the first server is not a verdict for the other
@@ -4685,7 +4693,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._proxy_latency_progress = progress
 
         def report(server_name, _completed, _total, result):
-            if server_name in server_names and result.node_key in scope_keys:
+            if result.node_key in plan.requests.get(server_name, {}):
                 progress.update((server_name, result.node_key), result)
 
         def clear_task():
@@ -4701,7 +4709,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         def measure():
             try:
                 return self._measure_proxy_nodes_for_servers(
-                    server_names, scope_nodes, quick=True,
+                    list(plan.requests), scope_nodes, quick=True, nodes_by_server=plan.requests,
                     cancel_event=cancel_event, progress_callback=report,
                 )
             finally:
@@ -4722,7 +4730,6 @@ class SSHTab(ctk.CTkScrollableFrame):
             result = payload.get("result") or {}
             failures = result.get("failures", [])
             returned = result.get("results") or {}
-            server_results = {name: returned.get(name) or {} for name in server_names}
             if (
                 generation != self._proxy_saved_subscription_load_generation
                 or profile_id != self._current_proxy_subscription_profile_id()
@@ -4737,20 +4744,24 @@ class SSHTab(ctk.CTkScrollableFrame):
                 show_toast(self.winfo_toplevel(), message)
                 return
             self._proxy_latency_server_count = len(server_names)
-            aggregate = self._aggregate_proxy_latency_results(server_results, len(server_names), scope_nodes)
+            aggregate = self._aggregate_proxy_latency_results(plan.combined(returned), len(server_names), scope_nodes)
             self._proxy_latency_results = {**self._proxy_latency_results, **aggregate}
             self._proxy_prefer_quality_sort = False
             self._set_proxy_subscription_nodes(self._proxy_subscription_nodes, preserve_key=selected_key)
             summary, passed, stopped = coverage(
-                values.get(key) for values in server_results.values() for key in scope_keys
+                (returned.get(name) or {}).get(key) for name, keys in plan.requests.items() for key in keys
             )
-            scope_count = f"（{len(server_names)} 台 × {len(scope_keys)} 个节点）" if len(server_names) > 1 else ""
+            scope_count = ""
+            if len(server_names) > 1 and not plan.reused:
+                scope_count = f"（{len(server_names)} 台 × {len(scope_keys)} 个节点）"
             phase = "已停止" if stopped else "完成"
             coverage_label = (
                 f"{target_label}：{scope_label} TCP 端口快测{phase}{scope_count}，{summary}。"
                 "TCP 端口结果不代表 UDP 协议或 AI 服务已可用。"
             )
             message = f"{coverage_label}结果保留在当前服务器范围，未自动更换或保存节点选择。"
+            if stopped:
+                message += " 取消项如有上次有效结果，按原时间保留。"
             if failures:
                 message += " 部分服务器失败: " + "；".join(failures)
             severity = "warning" if failures or stopped or passed < expected_count else "success"
@@ -5073,15 +5084,19 @@ class SSHTab(ctk.CTkScrollableFrame):
 
     def _measure_proxy_nodes_for_servers(
         self, server_names: list[str], nodes=None, *, quick=False, cancel_event=None, progress_callback=None,
+        nodes_by_server=None,
     ) -> dict:
         measure_nodes = tuple(nodes if nodes is not None else self._proxy_subscription_nodes)
-        source_keys = {remote_proxy.proxy_subscription_node_key(item) for item in measure_nodes}
+        if nodes_by_server is None:
+            shared = {remote_proxy.proxy_subscription_node_key(item): item for item in measure_nodes}
+            nodes_by_server = dict.fromkeys(server_names, shared)
+        server_names = [name for name in server_names if nodes_by_server.get(name)]
         partial = {name: {} for name in server_names}
         lock = threading.Lock()
 
         def report(server_name, value):
             key = getattr(value, "node_key", None)
-            if not isinstance(key, str) or key not in source_keys:
+            if not isinstance(key, str) or key not in nodes_by_server[server_name]:
                 return
             with lock:
                 # Streaming adapters also return the full result map. Avoid
@@ -5096,7 +5111,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                 completed = len(received)
             if progress_callback is not None:
                 try:
-                    progress_callback(server_name, completed, len(source_keys), value)
+                    progress_callback(server_name, completed, len(nodes_by_server[server_name]), value)
                 except Exception:
                     pass
 
@@ -5111,7 +5126,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                 }
             values = remote_proxy.measure_proxy_node_latencies_on_server(
                 server_name,
-                measure_nodes,
+                tuple(nodes_by_server[server_name].values()),
                 timeout=3.0,
                 attempts=1 if quick else 2,
                 max_workers=remote_proxy.PROXY_LATENCY_DEFAULT_MAX_WORKERS,
@@ -5147,7 +5162,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             for name in server_names:
                 with lock:
                     values = dict(partial[name])
-                for key in source_keys:
+                for key in nodes_by_server[name]:
                     if key not in values:
                         cancelled = cancel_event is not None and cancel_event.is_set()
                         detail = "测速已取消，未获得结果" if cancelled else errors.get(name) or "远端未返回测速结果，请重试"
@@ -5171,29 +5186,40 @@ class SSHTab(ctk.CTkScrollableFrame):
             attempts = 0
             cancelled = 0
             incomplete = max(0, server_count - len(server_results or {}))
+            sources = []
+            verdicts = []
             for server_name, results in (server_results or {}).items():
                 result = (results or {}).get(key)
-                latency = remote_proxy.proxy_node_latency_ms(result)
-                attempts = max(attempts, remote_proxy.proxy_node_latency_attempts(result))
-                if latency is not None and remote_proxy.proxy_node_latency_ok(result):
-                    latencies.append(latency)
-                elif result is not None and not remote_proxy.proxy_node_latency_invalid(result):
-                    cancelled += bool(remote_proxy.proxy_node_latency_cancelled(result))
-                    incomplete += bool(remote_proxy.proxy_node_latency_incomplete(result))
-                    detail = remote_proxy.proxy_node_latency_detail(result)
-                    if detail:
-                        details.append(f"{server_name}: {detail}")
-                else:
+                if result is None or remote_proxy.proxy_node_latency_invalid(result):
                     incomplete += 1
+                    continue
+                attempts = max(attempts, remote_proxy.proxy_node_latency_attempts(result))
+                if remote_proxy.proxy_node_latency_cancelled(result):
+                    cancelled += 1
+                elif remote_proxy.proxy_node_latency_incomplete(result):
+                    incomplete += 1
+                else:
+                    verdicts.append(result)
+                    if server_count > 1 and type(result) is remote_proxy.ProxyNodeLatencyResult and result.node_key == key:
+                        sources.append((server_name, result))
+                    if remote_proxy.proxy_node_latency_ok(result):
+                        latencies.append(remote_proxy.proxy_node_latency_ms(result))
+                        continue
+                detail = remote_proxy.proxy_node_latency_detail(result)
+                if detail:
+                    details.append(f"{server_name}: {detail}")
+            measured_at = remote_proxy.proxy_latency_aggregate_time(verdicts)
             if latencies:
                 label = f"{len(latencies)}/{server_count} 可用" if server_count > 1 else ""
                 if cancelled:
                     label += f"；{cancelled} 台取消，非全部测完"
                 if incomplete:
                     label += f"；{incomplete} 台未完成，非全部测完"
-                aggregate[key] = remote_proxy.ProxyNodeLatencyResult(
+                aggregate[key] = remote_proxy.SSHNodeLatencyResult(
                     node_key=key,
                     ok=True,
+                    measured_at=measured_at,
+                    server_results=tuple(sources),
                     latency_ms=int(sum(latencies) / len(latencies)),
                     detail=label,
                     attempts=attempts,
@@ -5202,9 +5228,11 @@ class SSHTab(ctk.CTkScrollableFrame):
             else:
                 if incomplete:
                     details.insert(0, f"{incomplete} 台未完成")
-                aggregate[key] = remote_proxy.ProxyNodeLatencyResult(
+                aggregate[key] = remote_proxy.SSHNodeLatencyResult(
                     node_key=key,
                     ok=False,
+                    measured_at=measured_at,
+                    server_results=tuple(sources),
                     latency_ms=None,
                     detail="；".join(details[:2]),
                     attempts=attempts,

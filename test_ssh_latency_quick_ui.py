@@ -1,6 +1,8 @@
 """SSH quick-test UI contracts using in-memory nodes and no Tk/network."""
 import json
 import threading
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -130,13 +132,169 @@ def test_fill_gaps_rechecks_partial_node_only_and_accounts_for_changed_hosts(mon
     monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", measure)
     obj._measure_proxy_subscription_latencies(missing_only=True)
     complete(obj)
-    assert sorted(probes) == [("a", (2,)), ("b", (2,))]
+    assert probes == [("b", (2,))]
+    assert "1 项，沿用 1 项" in obj.messages[-1]
+    assert "可连 1，失败 0，取消 0，未完成 0" in obj.messages[-1]
     obj._measure_proxy_subscription_latencies(missing_only=True)
     assert not obj.tasks and "无需补测" in obj.messages[-1]
     obj._selected_server_names = {"new"}
     obj._measure_proxy_subscription_latencies(missing_only=True)
     complete(obj)
     assert probes[-1] == ("new", (1, 2))
+
+
+def test_fill_gaps_plans_each_host_and_filters_foreign_stream_and_return_values(monkeypatch):
+    obj = view(monkeypatch, ("a", "b", "c"))
+    one, two = obj._proxy_subscription_nodes
+    k1, k2 = map(remote_proxy.proxy_subscription_node_key, (one, two))
+    calls = []
+
+    def initial(name, items, **kwargs):
+        if name == "a":
+            return {k1: result(one, ok=False)}
+        if name == "b":
+            return {k2: result(two)}
+        return {k1: result(one), k2: result(two)}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", initial)
+    obj._measure_proxy_subscription_latencies(all_nodes=True)
+    complete(obj)
+    first = obj._proxy_latency_results.copy()
+
+    def retry(name, items, **kwargs):
+        calls.append((name, tuple(item.index for item in items)))
+        # A buggy adapter can echo the entire subscription on a partial retry.
+        values = {k1: replace(result(one), latency_ms=36), k2: replace(result(two), latency_ms=36)}
+        for value in values.values():
+            kwargs["progress_callback"](1, 1, value)
+        return values
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", retry)
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    complete(obj)
+    assert sorted(calls) == [("a", (2,)), ("b", (1,))]
+    assert "2 项，沿用 4 项" in obj.messages[-1] and "可连 2，失败 0" in obj.messages[-1]
+    assert "3 台 ×" not in obj.messages[-1]
+    for key, ms, usable in ((k1, 24, "2/3"), (k2, 20, "3/3")):
+        current = obj._proxy_latency_results[key]
+        assert current.latency_ms == ms and usable in current.detail
+        assert current.measured_at == first[key].measured_at
+        assert not remote_proxy.proxy_node_latency_needs_test(current)
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_full_cancel_preserves_fresh_verdict_and_retry_only_fills_missing_server(monkeypatch, ok):
+    obj = view(monkeypatch, ("a", "b"))
+    obj._sync_proxy_latency_target_context(["a", "b"])
+    one, two = obj._proxy_subscription_nodes
+    k1, k2 = map(remote_proxy.proxy_subscription_node_key, (one, two))
+    old = replace(result(one, ok=ok), measured_at=(datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat())
+    obj._proxy_latency_results = obj._aggregate_proxy_latency_results({
+        "a": {k1: old, k2: result(two)}, "b": {k2: result(two)},
+    }, 2)
+    obj._measure_proxy_subscription_latencies(all_nodes=True)
+    obj._proxy_latency_cancel_event.set()
+    complete(obj)
+    assert "取消 4" in obj.messages[-1]
+    assert not remote_proxy.proxy_node_latency_needs_test(obj._proxy_latency_results[k2])
+    assert dict(obj._proxy_latency_results[k1].server_results)["a"] is old
+    calls = []
+
+    def retry(name, items, **kwargs):
+        calls.append((name, tuple(item.index for item in items)))
+        return {k1: result(one, ok=ok)}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", retry)
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    complete(obj)
+    assert calls == [("b", (1,))]
+    assert obj._proxy_latency_results[k1].measured_at == old.measured_at
+    assert obj._proxy_latency_results[k1].ok is ok
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    assert not obj.tasks
+
+
+@pytest.mark.parametrize("stamp", ["", "broken", "2001-01-01T00:00:00Z", "9999-12-31T23:59:59-08:00"])
+def test_expired_or_invalid_source_cannot_borrow_another_sources_timestamp(monkeypatch, stamp):
+    obj = view(monkeypatch, ("a", "b"))
+    obj._sync_proxy_latency_target_context(["a", "b"])
+    one, two = obj._proxy_subscription_nodes
+    k1, k2 = map(remote_proxy.proxy_subscription_node_key, (one, two))
+    obj._proxy_latency_results = obj._aggregate_proxy_latency_results({
+        "a": {k1: replace(result(one), measured_at=stamp), k2: result(two, ok=False)},
+        "b": {k1: result(one), k2: replace(result(two, ok=False), measured_at=stamp)},
+    }, 2)
+    calls = []
+
+    def retry(name, items, **kwargs):
+        calls.append((name, tuple(item.index for item in items)))
+        return {value.node_key: value for value in map(result, items)}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", retry)
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    complete(obj)
+    assert sorted(calls) == [("a", (1,)), ("b", (2,))]
+    assert all(not remote_proxy.proxy_node_latency_needs_test(value) for value in obj._proxy_latency_results.values())
+
+
+def test_retry_progress_counts_only_requested_pairs_and_can_resume_a_second_cancel(monkeypatch):
+    obj = view(monkeypatch, ("a", "b"))
+    obj._sync_proxy_latency_target_context(["a", "b"])
+    one, two = obj._proxy_subscription_nodes
+    k1, k2 = map(remote_proxy.proxy_subscription_node_key, (one, two))
+    obj._proxy_latency_results = obj._aggregate_proxy_latency_results({
+        "a": {k1: result(one), k2: result(two)}, "b": {},
+    }, 2)
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    progress = obj._proxy_latency_progress
+    updated = replace(result(one), latency_ms=24)
+    progress.update(("b", k1), updated)
+    obj.callbacks.pop(0)()
+    assert "已返回 1/2 项" in obj.messages[-1] and "可连 1，失败 0" in obj.messages[-1]
+    assert obj._proxy_latency_results[k1].latency_ms == 18
+    assert obj._proxy_latency_results[k2].partial_coverage
+    _, done = obj.tasks.pop()
+    obj._set_proxy_busy(False)
+    done({"ok": True, "result": {"results": {"b": {k1: updated, k2: result(two, cancelled=True)}}}})
+    assert "可连 1，失败 0，取消 1" in obj.messages[-1]
+    probes = []
+
+    def retry(name, items, **kwargs):
+        probes.append((name, tuple(item.index for item in items)))
+        return {k2: result(two)}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", retry)
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    complete(obj)
+    assert probes == [("b", (2,))]
+    assert all(not value.partial_coverage for value in obj._proxy_latency_results.values())
+
+
+@pytest.mark.parametrize("case", ["legacy", "endpoint_changed"])
+def test_missing_source_records_or_changed_ssh_endpoint_require_all_hosts(monkeypatch, case):
+    obj = view(monkeypatch, ("a", "b"))
+    obj._server_profile_map = {"a": SimpleNamespace(host="original.example.test")}
+    obj._sync_proxy_latency_target_context(["a", "b"])
+    one, two = obj._proxy_subscription_nodes
+    k1, k2 = map(remote_proxy.proxy_subscription_node_key, (one, two))
+    obj._proxy_latency_results = obj._aggregate_proxy_latency_results({
+        "a": {k1: result(one), k2: result(two)}, "b": {k2: result(two)},
+    }, 2)
+    if case == "legacy":
+        obj._proxy_latency_results[k1] = replace(result(one), partial_coverage=True)
+    else:
+        obj._server_profile_map["a"].host = "changed.example.test"
+    probes = []
+
+    def retry(name, items, **kwargs):
+        probes.append((name, tuple(item.index for item in items)))
+        return {value.node_key: value for value in map(result, items)}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", retry)
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    complete(obj)
+    expected = (1,) if case == "legacy" else (1, 2)
+    assert sorted(probes) == [("a", expected), ("b", expected)]
 
 
 def test_ui_requests_single_quick_attempt_and_keeps_selection(monkeypatch):

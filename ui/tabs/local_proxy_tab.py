@@ -3708,7 +3708,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         def show_progress(partial):
             if not same_context():
                 return
-            self._latency_results = {**self._latency_results, **partial}
+            self._latency_results = remote_proxy.merge_proxy_latency_results(self._latency_results, partial)
             self._prefer_quality_sort = False
             self._set_subscription_nodes(self._subscription_nodes, preserve_key=selected_key)
             counts, _, _ = summary(partial)
@@ -3825,7 +3825,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 self._latency_cancel_event = None
                 self._set_busy(False)
                 if context_matches:
-                    self._latency_results = {**self._latency_results, **results}
+                    self._latency_results = remote_proxy.merge_proxy_latency_results(self._latency_results, results)
                     self._prefer_quality_sort = False
                     self._set_subscription_nodes(self._subscription_nodes, preserve_key=selected_key)
                 message = (
@@ -3836,6 +3836,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 )
                 if not context_matches:
                     message += " 页面分组已变更，未覆盖当前列表。"
+                elif was_cancelled:
+                    message += " 取消项如有上次有效结果，按原时间保留。"
                 if save_error:
                     message += f" 结果缓存失败: {save_error}"
                 if error:
