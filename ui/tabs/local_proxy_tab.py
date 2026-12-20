@@ -964,7 +964,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             self._cache_label.grid(row=5, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(6, 0))
             self._node_selection_heading.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(14, 0))
             self._subscription_nodes_label.grid(row=7, column=0, columnspan=1, sticky="nw", pady=(8, 0))
-            self._subscription_picker_host.grid(row=7, column=1, columnspan=2, sticky="ew", padx=(8, 8), pady=(8, 0))
+            self._subscription_picker_host.grid(row=7, column=1, columnspan=2, sticky="nsew", padx=(8, 8), pady=(8, 0))
             self._node_actions.grid(row=7, column=3, columnspan=1, sticky="new", pady=(8, 0))
             self._selected_label.grid(row=8, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(6, 0))
             self._proxy_start_heading.grid(row=9, column=0, columnspan=4, sticky="ew", pady=(14, 0))
@@ -996,7 +996,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             on_scope_change=self._refresh_subscription_action_hint,
             on_group_quality=self._measure_subscription_qualities,
         )
-        self._subscription_picker.pack(fill="x")
+        self._subscription_picker.pack(fill="both", expand=True)
         self._subscription_picker.set_enabled(False)
         if self._subscription_nodes:
             self._set_subscription_nodes(self._subscription_nodes, preserve_key=self._selected_subscription_node_key())
@@ -3654,6 +3654,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             progress.update(key, result)
 
         def measure(items, action):
+            if cancel.is_set():
+                return
             try:
                 values = action() or {}
                 for key, value in values.items():
@@ -3681,19 +3683,27 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 # and never touches the running proxy or system settings.
                 with ThreadPoolExecutor(max_workers=2, thread_name_prefix="proxy-quick-group") as pool:
                     futures = []
-                    if tcp_nodes:
-                        futures.append(pool.submit(measure, tcp_nodes, lambda:
-                            remote_proxy.measure_proxy_node_latencies(
-                                tcp_nodes, timeout=3.0, attempts=1,
-                                max_workers=remote_proxy.PROXY_LATENCY_DEFAULT_MAX_WORKERS,
-                                quick=True, cancel_event=cancel, progress_callback=report,
-                            )))
-                    if udp_nodes:
-                        futures.append(pool.submit(measure, udp_nodes, lambda:
-                            local_proxy.measure_proxy_node_data_plane_latencies(
-                                udp_nodes, timeout=5.0, attempts=1, max_workers=16,
-                                quick=True, cancel_event=cancel, progress_callback=report,
-                            )))
+
+                    def submit_group(items, action):
+                        if not items or cancel.is_set():
+                            return
+                        try:
+                            futures.append(pool.submit(measure, items, action))
+                        except Exception as exc:
+                            # A rejected submission must not skip the independent
+                            # transport. Fill only still-missing results after join.
+                            with result_lock:
+                                group_errors.append((str(exc).strip() or type(exc).__name__).splitlines()[0][:140])
+
+                    submit_group(tcp_nodes, lambda: remote_proxy.measure_proxy_node_latencies(
+                        tcp_nodes, timeout=3.0, attempts=1,
+                        max_workers=remote_proxy.PROXY_LATENCY_DEFAULT_MAX_WORKERS,
+                        quick=True, cancel_event=cancel, progress_callback=report,
+                    ))
+                    submit_group(udp_nodes, lambda: local_proxy.measure_proxy_node_data_plane_latencies(
+                        udp_nodes, timeout=5.0, attempts=1, max_workers=16,
+                        quick=True, cancel_event=cancel, progress_callback=report,
+                    ))
                     for future in as_completed(futures):
                         future.result()
             except Exception as exc:

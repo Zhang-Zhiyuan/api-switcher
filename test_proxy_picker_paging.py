@@ -112,6 +112,30 @@ def test_repeated_refresh_does_not_starve_partial_render(view):
     assert picker._rendered_signature and not picker._render_plan_pending
 
 
+def test_hidden_results_repaint_only_when_visible_group_totals_change(view):
+    picker = view.picker
+    nodes = [node(index) for index in range(42)] + [node(42, "日本"), node(43, "日本")]
+    picker.set_nodes(nodes)
+    view.drain()
+    signature = picker._rendered_signature
+    jp = picker._node_key(nodes[42])
+    results = {jp: remote_proxy.ProxyNodeLatencyResult(jp, True, latency_ms=50)}
+    ordered = nodes[:42] + nodes[42:][::-1]
+    picker.set_nodes(ordered, results)
+    assert picker._rendered_signature == signature and not view.pending
+    assert picker._summary_counts["ok"] == 1
+    assert picker.group_items("日本") == ordered[42:]
+    # A hidden node still contributes to its region's visible header.
+    us = picker._node_key(nodes[41])
+    results[us] = remote_proxy.ProxyNodeLatencyResult(us, True, latency_ms=40)
+    picker.set_nodes(ordered, results)
+    view.drain()
+    assert picker._rendered_signature != signature
+    assert picker._summary_counts["ok"] == 2
+    change_page(view, 1)
+    assert displayed(view) == ordered[40:]
+
+
 def test_search_resets_page_but_select_all_matching_includes_hidden_pages(view):
     nodes = [node(index) for index in range(1000)]
     picker = view.picker

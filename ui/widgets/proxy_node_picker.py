@@ -89,6 +89,8 @@ class ProxyNodePicker(ctk.CTkFrame):
         self._latency_results = {}
         self._quality_results = {}
         self._node_meta = {}
+        self._region_items = {}
+        self._region_counts = {}
         self._summary_counts = {
             "ok": 0,
             "measured": 0,
@@ -150,14 +152,17 @@ class ProxyNodePicker(ctk.CTkFrame):
     def _build_ui(self):
         toolbar = ctk.CTkFrame(self, fg_color="transparent")
         toolbar.pack(fill="x")
-        toolbar.grid_columnconfigure(0, weight=1)
+        toolbar.grid_columnconfigure(1, weight=1)
 
+        ctk.CTkLabel(toolbar, text="搜索", text_color=COLORS["muted_soft"], font=font(11)).grid(
+            row=0, column=0, sticky="w", padx=(0, 4),
+        )
         self._search_entry = ctk.CTkEntry(
             toolbar,
             placeholder_text="搜索节点名、地区、类型、服务器",
             **input_style(),
         )
-        self._search_entry.grid(row=0, column=0, columnspan=4, sticky="ew")
+        self._search_entry.grid(row=0, column=1, columnspan=3, sticky="ew")
         self._search_entry.bind(
             "<KeyRelease>",
             lambda _event: self._request_render_nodes(self.SEARCH_RENDER_DELAY_MS),
@@ -271,7 +276,7 @@ class ProxyNodePicker(ctk.CTkFrame):
             scrollbar_button_color=COLORS["secondary"],
             scrollbar_button_hover_color=COLORS["secondary_hover"],
         )
-        self._list_frame.pack(fill="x")
+        self._list_frame.pack(fill="both", expand=True)
         # Navigation lives above the fixed-height scrolling list, not at the
         # end of its native rows. Small subscriptions keep the original view.
         self._page_bar = ctk.CTkFrame(self, fg_color="transparent")
@@ -332,7 +337,8 @@ class ProxyNodePicker(ctk.CTkFrame):
 
         for column in range(4):
             self._filter_bar.grid_columnconfigure(column, weight=0, minsize=0, uniform="")
-        for column in range(filter_columns):
+        # Give a lone reset button its natural width on the single-line bar.
+        for column in range(min(filter_columns, 3)):
             self._filter_bar.grid_columnconfigure(column, weight=1, uniform="proxy-picker-filters")
         filter_items = [*self._filter_groups, self._filter_reset_button]
         for index, widget in enumerate(filter_items):
@@ -485,7 +491,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         """Return every node in a region, independent of filters and pagination."""
 
         target = str(region or "其他")
-        return [item for item in self._nodes if self._node_region(item) == target]
+        return list(self._region_items.get(target, ()))
 
     def selected_group_items(self) -> list:
         region = self._active_group_region()
@@ -757,13 +763,11 @@ class ProxyNodePicker(ctk.CTkFrame):
             return False
         # The view signature retains order so the desired pack order below is
         # updated, while ownership/reuse depends only on complete membership.
-        old_scope = tuple(sorted(item[:2] for item in previous[1]))
-        new_scope = tuple(sorted(item[:2] for item in current[1]))
-        if old_scope != new_scope or len({item[0] for item in new_scope}) != len(new_scope):
+        if previous[1] != current[1] or len(self._node_scope_keys) != len(current[1]):
             return False
         rows = getattr(self, "_row_cache", {})
         headers = getattr(self, "_header_cache", {})
-        if not rows or len(visible) > len(rows):
+        if not rows and not headers:
             return False
 
         groups = self._group_visible_nodes(visible)
@@ -780,11 +784,24 @@ class ProxyNodePicker(ctk.CTkFrame):
             for old_key, key in zip(available, missing):
                 rows[key] = rows.pop(old_key)
 
+        # The first page can still be growing when a latency batch arrives.
+        # Reorder retained widgets first, then insert missing controls before
+        # their next retained neighbour. Adjacent inserts share that anchor.
         desired = []
+        header_slots = {}
+        row_slots = {}
         for region, items in groups:
             if region in headers:
                 desired.append((headers[region]["frame"], {"fill": "x", "padx": 5, "pady": (6, 0)}))
-            desired.extend((rows[self._node_key(item)]["row"], {"fill": "x", "padx": 5, "pady": (4, 0)}) for item in items)
+            else:
+                header_slots[region] = len(desired)
+            for item in items:
+                key = self._node_key(item)
+                if key in rows:
+                    desired.append((rows[key]["row"], {"fill": "x", "padx": 5, "pady": (4, 0)}))
+                else:
+                    row_slots[key] = len(desired)
+        anchors = [widget for widget, _options in desired] + [None]
         if not visible and self._empty_label is not None:
             desired.append((self._empty_label, {"fill": "x", "padx": 12, "pady": 16}))
         packed = list(self._list_frame.pack_slaves())
@@ -813,10 +830,12 @@ class ProxyNodePicker(ctk.CTkFrame):
             if region in headers:
                 plan.append(("reuse_header", region, False))
             else:
-                first_row = rows[self._node_key(items[0])]["row"]
-                plan.append(("insert_header", region, (position, first_row)))
+                plan.append(("insert_header", region, (position, anchors[header_slots[region]])))
             for item in items:
                 key = self._node_key(item)
+                if key in row_slots:
+                    plan.append(("row", item, anchors[row_slots[key]]))
+                    continue
                 cached = rows[key]
                 self._visible_checkboxes[key] = (cached["checkbox"], cached["variable"])
                 self._visible_node_rows[key] = (cached["row"], cached["button"])
@@ -1028,10 +1047,10 @@ class ProxyNodePicker(ctk.CTkFrame):
         elif kind == "header":
             self._render_group_header(payload, extra)
         elif kind == "insert_header":
-            position, first_row = extra
-            self._render_group_header(payload, None, before=first_row, position=position)
+            position, before = extra
+            self._render_group_header(payload, None, before=before, position=position)
         elif kind == "row":
-            self._render_row(payload)
+            self._render_row(payload, before=extra)
         elif kind == "reuse_row":
             self._reuse_row(payload, relayout=extra)
         elif kind == "reuse_header":
@@ -1081,11 +1100,9 @@ class ProxyNodePicker(ctk.CTkFrame):
     def _render_group_header(self, region: str, items, *, before=None, position=None):
         scope = self.__dict__.get("_node_scope_generation", 0)
         group_items = self.group_items(region)
-        metas = [self._metadata_for(item) for item in group_items]
-        keys = [str(meta.get("key") or "") for meta in metas]
+        keys = [self._node_key(item) for item in group_items]
         checked = sum(1 for key in keys if key in self._checked_keys)
-        ok_count = sum(1 for meta in metas if meta.get("latency_ok"))
-        high_count = sum(1 for meta in metas if meta.get("quality_ai_ok"))
+        ok_count, high_count = self._region_counts.get(region, (0, 0))
         header = ctk.CTkFrame(self._list_frame, fg_color=COLORS["surface_alt"], corner_radius=6)
         header.pack(fill="x", padx=5, pady=(6, 0), before=before)
         header.grid_columnconfigure(0, weight=1)
@@ -1176,17 +1193,13 @@ class ProxyNodePicker(ctk.CTkFrame):
         )
 
     def _view_signature(self, visible, empty_message) -> tuple | None:
-        # Group buttons act on ALL region members, not just matching rows.
-        # Include hidden members/counts so their callbacks never retain an old
-        # subscription scope. Selection and checkboxes are updated in place.
+        # set_nodes already sorted the full membership. Only the visible
+        # groups' totals and rows can change this page's presentation.
         try:
-            groups = tuple(
-                (self._node_key(item), self._node_region(item),
-                 bool(self._metadata_for(item).get("latency_ok")),
-                 bool(self._metadata_for(item).get("quality_ai_ok")))
-                for item in self._nodes
-            )
-            return (empty_message, groups, tuple(self._row_presentation(item) for item in visible))
+            regions = dict.fromkeys(self._node_region(item) for item in visible)
+            totals = tuple((region, *self._region_counts[region]) for region in regions)
+            return (empty_message, self._node_scope_signature,
+                    tuple(self._row_presentation(item) for item in visible), totals)
         except Exception:
             # Retain the renderer's existing per-row failure isolation. A bad
             # display value must not prevent all the other rows from loading.
@@ -1207,7 +1220,7 @@ class ProxyNodePicker(ctk.CTkFrame):
 
         return binding, select, toggle
 
-    def _render_row(self, item):
+    def _render_row(self, item, *, before=None):
         node_key, title, meta_text, latency_label, latency_color, quality_badge, quality_color = self._row_presentation(item)
         selected = node_key == self._selected_key
 
@@ -1216,7 +1229,7 @@ class ProxyNodePicker(ctk.CTkFrame):
             fg_color=COLORS["surface_alt"] if selected else COLORS["field_bg"],
             corner_radius=6,
         )
-        row.pack(fill="x", padx=5, pady=(4, 0))
+        row.pack(fill="x", padx=5, pady=(4, 0), before=before)
         row.grid_columnconfigure(2, weight=1)
 
         checked_var = ctk.BooleanVar(value=node_key in self._checked_keys)
@@ -1384,10 +1397,8 @@ class ProxyNodePicker(ctk.CTkFrame):
 
     def _reuse_header(self, region: str, *, relayout: bool):
         header = self._header_cache[region]
-        metas = [self._metadata_for(item) for item in self.group_items(region)]
         checked = sum(key in self._checked_keys for key in header["keys"])
-        header["ok"] = sum(bool(meta.get("latency_ok")) for meta in metas)
-        header["high"] = sum(bool(meta.get("quality_ai_ok")) for meta in metas)
+        header["ok"], header["high"] = self._region_counts[region]
         header["label"].configure(text=self._group_header_text(
             region, header["total"], header["ok"], header["high"], checked,
         ))
@@ -1829,6 +1840,8 @@ class ProxyNodePicker(ctk.CTkFrame):
         checked = self.__dict__.get("_metadata_checked_at")
         previous = self.__dict__.get("_node_meta", {}) if checked is not None and now >= checked else {}
         self._node_meta = {}
+        self._region_items = {}
+        self._region_counts = {}
         counts = {
             "ok": 0,
             "measured": 0,
@@ -1850,8 +1863,12 @@ class ProxyNodePicker(ctk.CTkFrame):
                 meta["stamp"] = stamp
                 meta["transition"] = _latency_transition_at(meta.get("latency"), now)
             self._node_meta[id(item)] = meta
+            region = meta["region"]
+            self._region_items.setdefault(region, []).append(item)
+            regional = self._region_counts.setdefault(region, [0, 0])
             if meta.get("latency_ok"):
                 counts["ok"] += 1
+                regional[0] += 1
             if meta.get("latency_measured"):
                 counts["measured"] += 1
             if meta.get("latency_cancelled"):
@@ -1867,6 +1884,7 @@ class ProxyNodePicker(ctk.CTkFrame):
                 counts["quality"] += 1
             if meta.get("quality_ai_ok"):
                 counts["high_quality"] += 1
+                regional[1] += 1
             if meta.get("quality_cached"):
                 counts["cached_quality"] += 1
         self._summary_counts = counts
@@ -2098,11 +2116,13 @@ class ProxyNodePicker(ctk.CTkFrame):
     def _update_region_options(self):
         if not self._region_combo:
             return
-        regions = {self._node_region(item) for item in self._nodes}
+        regions = self._region_items.keys()
         ordered = [region for region in remote_proxy.PROXY_REGION_ORDER if region in regions]
         ordered.extend(sorted(regions - set(ordered)))
         values = [self.REGION_ALL] + ordered
         current = self._region_combo.get() or self.REGION_ALL
-        self._region_combo.configure(values=values)
+        if values != self.__dict__.get("_region_choices"):
+            self._region_combo.configure(values=values)
+            self._region_choices = values
         if current not in values:
             self._region_combo.set(self.REGION_ALL)

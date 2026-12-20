@@ -237,8 +237,6 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
                 committed = getattr(fetched, "committed_cache_revision", "")
                 if committed and committed != current.get("cache_revision"):
                     raise RuntimeError("下载后订阅缓存再次更新，已丢弃旧结果")
-                results[profile_id] = fetched
-                counts["downloaded_count"] += 1
                 if scheduled:
                     revision = _content_revision(fetched)
                     version = scheduler.finish_success(token, revision)
@@ -248,11 +246,19 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
                     revisions[profile_id] = (revision, version)
                     decisions = {name: cache_decision(key, name)
                                  for name in interested}
+                results[profile_id] = fetched
+                counts["downloaded_count"] += 1
                 steps.append(_step("download", update_result("订阅已下载并保存缓存", "applied"), profile_id=profile_id))
                 outcome = "downloaded"
             elif any(item.action == "cached" for item in decisions.values()):
-                cached = remote_proxy.load_cached_proxy_subscription(current)
-                revision = _content_revision(cached) if cached else ""
+                try:
+                    cached = remote_proxy.load_cached_proxy_subscription(current)
+                    revision = _content_revision(cached) if cached else ""
+                except Exception:
+                    # The next tick must fetch this source, not loop over an
+                    # unreadable cache until the normal download period expires.
+                    scheduler.invalidate(key)
+                    raise RuntimeError("共享缓存不可读，稍后重新下载；未应用旧结果") from None
                 matching = [item for item in decisions.values()
                             if item.action == "cached" and item.revision == revision]
                 if not matching:

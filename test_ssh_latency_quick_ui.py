@@ -9,6 +9,20 @@ from core import remote_proxy
 from ui.tabs import ssh_tab as module
 
 
+@pytest.fixture(autouse=True)
+def offline_checks(monkeypatch):
+    import socket
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("SSH quick-test UI must use synthetic data only")
+
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
+    monkeypatch.setattr(remote_proxy, "_connect_ssh", forbidden)
+
+
 def node(index):
     return remote_proxy.ProxySubscriptionNode(index, {
         "name": f"synthetic-{index}", "type": "http",
@@ -335,6 +349,72 @@ def test_executor_failure_keeps_streamed_results_and_marks_remaining_nodes(monke
     assert sum(value.ok for value in obj._proxy_latency_results.values()) == 1
     assert "失败 0，取消 0，未完成 1" in obj.messages[-1] and "synthetic executor failure" in obj.messages[-1]
     assert sum(remote_proxy.proxy_node_latency_incomplete(value) for value in obj._proxy_latency_results.values()) == 1
+
+
+def test_partial_submit_failure_only_marks_rejected_server_incomplete(monkeypatch):
+    obj = view(monkeypatch, servers=("a", "b", "c"))
+    calls = []
+
+    class RejectOne(module.ThreadPoolExecutor):
+        def submit(self, action, name):
+            if name == "b":
+                raise RuntimeError("synthetic submit failure")
+            return super().submit(action, name)
+
+    def measure(name, items, **_kwargs):
+        calls.append(name)
+        return {value.node_key: value for value in map(result, items)}
+
+    monkeypatch.setattr(module, "ThreadPoolExecutor", RejectOne)
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", measure)
+    payload = obj._measure_proxy_nodes_for_servers(["a", "b", "c"], quick=True)
+    assert sorted(calls) == ["a", "c"]
+    assert payload["failures"] == ["b: synthetic submit failure"]
+    assert set(payload["results"]) == {"a", "b", "c"}
+    for name, values in payload["results"].items():
+        assert len(values) == 2
+        assert all(item.ok == (name != "b") and item.incomplete == (name == "b")
+                   for item in values.values())
+
+
+@pytest.mark.parametrize("phase", ["iteration", "short_iteration", "shutdown"])
+def test_scheduler_error_preserves_completed_server_results_in_order(monkeypatch, phase):
+    calls = []
+
+    def action(name):
+        calls.append(name)
+        if name == "b":
+            raise OSError("synthetic offline")
+        return f"result-{name}"
+
+    def partial(futures):
+        yield list(futures)[-1]
+        if phase == "iteration":
+            raise RuntimeError("synthetic iteration failure")
+
+    class BrokenShutdown(module.ThreadPoolExecutor):
+        def __exit__(self, *args):
+            super().__exit__(*args)
+            raise RuntimeError("synthetic shutdown failure")
+
+    if phase == "shutdown":
+        monkeypatch.setattr(module, "ThreadPoolExecutor", BrokenShutdown)
+    else:
+        monkeypatch.setattr(module, "as_completed", partial)
+    batch = module.SSHTab._run_server_batch_parallel(None, ["a", "b", "c"], action)
+    assert sorted(calls) == ["a", "b", "c"]
+    assert batch["results"] == ["a: result-a", "c: result-c"]
+    assert batch["failures"] == ["b: synthetic offline"]
+
+
+def test_server_executor_creation_failure_marks_every_server(monkeypatch):
+    def fail(**_kwargs):
+        raise RuntimeError("synthetic pool failure")
+
+    monkeypatch.setattr(module, "ThreadPoolExecutor", fail)
+    batch = module.SSHTab._run_server_batch_parallel(None, ["b", "a"], lambda _: pytest.fail("must not run"))
+    assert batch["results"] == []
+    assert batch["failures"] == ["b: synthetic pool failure", "a: synthetic pool failure"]
 
 
 def test_busy_cancel_button_switches_between_latency_and_quality_events(monkeypatch):

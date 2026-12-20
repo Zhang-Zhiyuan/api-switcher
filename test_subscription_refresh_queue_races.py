@@ -177,3 +177,59 @@ def test_old_server_deadline_only_applies_to_its_confirmed_targets(monkeypatch, 
     timer.tab._proxy_periodic_update_servers = ("replacement",)
     poll()
     assert timer.calls.delays[-1] == (60000 if timer.kind == "ssh" else 1800000)
+
+
+@pytest.mark.parametrize("broken", ["read_error", "empty"])
+def test_bad_shared_cache_is_downloaded_again_on_retry(monkeypatch, batch, broken):
+    batch.run("local")
+    batch.fetches.clear()
+
+    def read(profile):
+        if profile["id"] == "a" and "a" not in batch.fetches:
+            if broken == "read_error":
+                raise PermissionError("synthetic unreadable cache")
+            return SimpleNamespace(nodes=())
+        return batch.cache[profile["id"]]
+
+    monkeypatch.setattr(remote_proxy, "load_cached_proxy_subscription", read)
+    first = batch.run("ssh")
+    assert first["errors"] and first["next_delay_seconds"] == 60
+    assert not batch.fetches and set(first["results"]) == set("bcd")
+    batch.schedule._clock = lambda: 60.0
+    retry = batch.run("ssh")
+    assert batch.fetches == ["a"]
+    assert not retry["errors"] and retry["downloaded_count"] == 1
+    assert all(state.reservation is None for state in batch.schedule._sources.values())
+
+
+def test_cancelled_download_does_not_count_as_accepted(batch, monkeypatch):
+    finish = batch.schedule.finish_success
+
+    def cancel_one(token, revision):
+        if revision == worker._content_revision(SimpleNamespace(nodes=("a",))):
+            batch.schedule.cancel(token)
+        return finish(token, revision)
+
+    monkeypatch.setattr(batch.schedule, "finish_success", cancel_one)
+    result = batch.run()
+    assert result["errors"] and set(result["results"]) == set("bcd")
+    assert result["downloaded_count"] == 3
+    assert all(state.reservation is None for state in batch.schedule._sources.values())
+
+
+def test_failed_start_and_release_still_unlock_ui_and_schedule_retry(timer, monkeypatch):
+    class BrokenThread(InlineThread):
+        def start(self):
+            raise RuntimeError("synthetic startup failure")
+
+    def release():
+        timer.calls.release.append(True)
+        raise RuntimeError("synthetic release failure")
+
+    monkeypatch.setattr(remote_proxy, "release_proxy_subscription_hot_update", release)
+    timer.start(BrokenThread)
+    assert timer.calls.release == [True] and timer.calls.busy == [True, False]
+    assert not getattr(timer.tab, timer.prefix + "periodic_update_running")
+    assert timer.calls.delays[-1] == 60000
+    assert "synthetic startup failure" in timer.calls.status[-1][0]
+    assert "synthetic release failure" in timer.calls.status[-1][0]

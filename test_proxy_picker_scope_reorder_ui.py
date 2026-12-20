@@ -72,3 +72,53 @@ def test_interrupted_reorders_across_pages_preserve_selection_and_selection_scop
     assert set(picker._row_cache) == {picker._node_key(item) for item in ranked[:40]}
     assert picker.selected_key() == key and picker.batch_items() == [nodes[1]]
     assert picker.filtered_items() == ranked
+
+
+def test_progress_during_first_paint_keeps_created_rows_and_latest_results(view, monkeypatch, tk_root):
+    """A changing score must not restart a partially built page at row one."""
+    from test_ui_render_performance import scheduler
+
+    picker = view.picker
+    nodes = [node(index) for index in range(36)]
+    created = []
+    original = picker._render_row
+
+    def track(item, **options):
+        original(item, **options)
+        created.append(picker._row_cache[picker._node_key(item)]["row"])
+
+    monkeypatch.setattr(picker, "_render_row", track)
+    monkeypatch.setattr(picker, "RENDER_BATCH_SIZE", 2)
+    monkeypatch.setattr(picker, "UI_BATCH_BUDGET_SECONDS", 1.0)
+    # Step only the picker's batch timers. Tk can otherwise finish an entire
+    # page in a single update on a busy Windows desktop.
+    with monkeypatch.context() as timers:
+        timers.setattr(picker, "after", picker.after)
+        timers.setattr(picker, "after_cancel", picker.after_cancel)
+        pending, finish = scheduler(picker)
+        picker.set_nodes(nodes)
+        while not created:
+            pending.pop(next(iter(pending)))()
+        assert len(created) == 1
+        first_key = picker._node_key(nodes[0])
+        picker._row_cache[first_key]["checkbox"].toggle()
+        results = {}
+        for offset in (1, 16, 8, 24):
+            item = nodes[offset]
+            key = picker._node_key(item)
+            results[key] = remote_proxy.ProxyNodeLatencyResult(key, True, latency_ms=offset)
+            ranked = nodes[offset:] + nodes[:offset]
+            picker.set_nodes(ranked, results)
+            if pending:
+                pending.pop(next(iter(pending)))()
+        finish()
+
+    drain(tk_root, picker)
+    assert len(created) == len(nodes)
+    assert picker._row_cache[first_key]["row"] is created[0]
+    assert picker.checked_items() == [nodes[0]]
+    assert picker.filtered_items() == ranked
+    assert_layout(picker)
+    for key, result in results.items():
+        assert picker._row_cache[key]["labels"][2].cget("text") == result.label()
+    assert sum(header["ok"] for header in picker._visible_group_headers) == len(results)

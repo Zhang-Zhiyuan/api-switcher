@@ -112,12 +112,25 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
     completed = False
     poll_generation = 0
 
-    def release():
+    def release(payload):
         nonlocal lock_owned
         with release_guard:
             if lock_owned:
                 lock_owned = False
-                remote_proxy.release_proxy_subscription_hot_update()
+                try:
+                    remote_proxy.release_proxy_subscription_hot_update()
+                except Exception as exc:
+                    # Both startup and worker failures must reach UI cleanup.
+                    if not isinstance(payload, dict):
+                        payload = {"results": {}, "errors": []}
+                    try:
+                        errors = _feedback_messages(payload.get("errors"))
+                    except ValueError:
+                        errors = ["订阅刷新错误反馈格式无效"]
+                    payload["errors"] = [*errors, f"订阅刷新锁释放失败：{exc}"]
+                    payload["retryable"] = True
+                    payload.pop("next_delay_seconds", None)
+        return payload
 
     def finish(payload):
         nonlocal completed
@@ -282,20 +295,8 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
         except Exception as exc:
             payload = {"errors": [str(exc)], "results": {}}
         finally:
-            try:
-                release()
-            except Exception as exc:
-                if not isinstance(payload, dict):
-                    payload = {"results": {}, "errors": []}
-                try:
-                    errors = _feedback_messages(payload.get("errors"))
-                except ValueError:
-                    errors = ["订阅刷新错误反馈格式无效"]
-                payload["errors"] = [*errors, f"订阅刷新锁释放失败：{exc}"]
-                payload["retryable"] = True
-                payload.pop("next_delay_seconds", None)
             # Even an interrupted worker must wake the UI's completion poll.
-            channel.put(payload)
+            channel.put(release(payload))
 
     try:
         cancel()
@@ -309,8 +310,7 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
             if not started:
                 start_failed = True
         if not started:
-            release()
-            finish({"errors": [f"后台任务启动失败：{exc}"], "results": {}})
+            finish(release({"errors": [f"后台任务启动失败：{exc}"], "results": {}}))
             return
         # A Thread implementation can raise after starting its worker. That
         # worker still owns the reservation and the sole completion event.

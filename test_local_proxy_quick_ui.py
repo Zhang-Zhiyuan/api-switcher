@@ -130,6 +130,48 @@ def test_tcp_and_https_groups_overlap(quick_tab, monkeypatch):
                for item in tab._subscription_nodes[:2])
 
 
+def test_failed_first_group_submission_does_not_skip_the_other_transport(quick_tab, monkeypatch):
+    tab, calls = quick_tab
+
+    class RejectFirstGroup(module.ThreadPoolExecutor):
+        rejected = False
+
+        def submit(self, *args, **kwargs):
+            if not self.rejected:
+                self.rejected = True
+                raise RuntimeError("synthetic submit failure")
+            return super().submit(*args, **kwargs)
+
+    monkeypatch.setattr(module, "ThreadPoolExecutor", RejectFirstGroup)
+    tab._measure_subscription_latencies()
+    flush(calls)
+    tcp, https, unchecked = map(remote_proxy.proxy_subscription_node_key, tab._subscription_nodes)
+    saved = calls.saved[0][0]
+    assert saved[tcp].incomplete and "synthetic submit failure" in saved[tcp].detail
+    assert saved[https].ok and unchecked not in saved
+    assert "可连 1，失败 0，取消 0，未完成 1" in calls.status[-1][0]
+    assert calls.status[-1][1] == "warning" and not tab._busy
+
+
+def test_cancel_before_worker_start_does_not_call_either_detector(quick_tab, monkeypatch):
+    tab, calls = quick_tab
+    pending = []
+
+    class DeferredThread(InlineThread):
+        def start(self):
+            pending.append(self.target)
+
+    monkeypatch.setattr(module.threading, "Thread", DeferredThread)
+    tab._measure_subscription_latencies(all_nodes=True)
+    tab._cancel_subscription_test()
+    pending.pop()()
+    flush(calls)
+    assert not calls.options and not tab._busy
+    saved = calls.saved[0][0]
+    assert len(saved) == 3 and all(value.cancelled for value in saved.values())
+    assert calls.toasts[-1]["title"] == "快测已取消"
+
+
 def test_progress_survives_group_exception_and_missing_nodes_have_terminal_results(quick_tab, monkeypatch):
     tab, calls = quick_tab
 
@@ -150,14 +192,25 @@ def test_progress_survives_group_exception_and_missing_nodes_have_terminal_resul
 
 def test_cancel_preserves_completed_results_and_does_not_cache_remaining_as_unreachable(quick_tab, monkeypatch):
     tab, calls = quick_tab
+    https_finished = threading.Event()
+    measure_https = local_proxy.measure_proxy_node_data_plane_latencies
+
+    def complete_https(items, **kwargs):
+        values = measure_https(items, **kwargs)
+        https_finished.set()
+        return values
 
     def partial(items, **kwargs):
         first = result(items[0])
         kwargs["progress_callback"](1, len(items), first)
+        # Cancel only after both transports have a published success, regardless
+        # of which worker the scheduler started first.
+        assert https_finished.wait(3)
         kwargs["cancel_event"].set()
         return {first.node_key: first}  # UI defensively fills missing cancellation.
 
     monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies", partial)
+    monkeypatch.setattr(local_proxy, "measure_proxy_node_data_plane_latencies", complete_https)
     tab._measure_subscription_latencies(all_nodes=True)
     flush(calls)
     first = tab._latency_results[remote_proxy.proxy_subscription_node_key(tab._subscription_nodes[0])]
@@ -165,7 +218,7 @@ def test_cancel_preserves_completed_results_and_does_not_cache_remaining_as_unre
     assert first.ok and missing.cancelled
     assert remote_proxy.proxy_node_latency_label(missing) == "已取消"
     assert not remote_proxy.proxy_node_latency_explicitly_unreachable(missing)
-    assert "取消 1" in calls.status[-1][0]
+    assert "可连 2，失败 0，取消 1" in calls.status[-1][0]
     assert not tab._busy
 
 

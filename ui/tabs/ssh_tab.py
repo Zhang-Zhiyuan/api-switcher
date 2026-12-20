@@ -147,18 +147,38 @@ def _run_parallel_server_actions(
         requested_workers = SSH_NETWORK_TEST_SERVER_MAX_WORKERS
     worker_count = min(max(1, requested_workers), len(names))
     outcomes = [None] * len(names)
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        futures = {
-            executor.submit(action, server_name): (index, server_name)
-            for index, server_name in enumerate(names)
-        }
-        for future in as_completed(futures):
-            index, server_name = futures[future]
-            try:
-                outcomes[index] = (server_name, True, future.result())
-            except Exception as exc:
-                outcomes[index] = (server_name, False, exc)
-    return [outcome for outcome in outcomes if outcome is not None]
+    futures = {}
+    scheduler_error = None
+
+    def collect(future):
+        index = futures[future]
+        try:
+            outcomes[index] = (names[index], True, future.result())
+        except Exception as exc:
+            outcomes[index] = (names[index], False, exc)
+
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            for index, server_name in enumerate(names):
+                try:
+                    futures[executor.submit(action, server_name)] = index
+                except Exception as exc:
+                    outcomes[index] = (server_name, False, exc)
+            for future in as_completed(futures):
+                collect(future)
+    except Exception as exc:
+        scheduler_error = exc
+
+    # An interrupted completion iterator or a failed shutdown can leave
+    # completed checks unreported. Recover them without repeating SSH work.
+    for future, index in futures.items():
+        if outcomes[index] is None and future.done():
+            collect(future)
+    for index, server_name in enumerate(names):
+        if outcomes[index] is None:
+            error = scheduler_error or RuntimeError("服务器检测任务调度未完成，请重试")
+            outcomes[index] = (server_name, False, error)
+    return outcomes
 
 
 class SSHTab(ctk.CTkScrollableFrame):
@@ -1327,7 +1347,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             anchor="w",
         ).grid(row=6, column=0, sticky="w", pady=(8, 0))
         self._proxy_subscription_picker_host = ctk.CTkFrame(proxy_controls, fg_color="transparent")
-        self._proxy_subscription_picker_host.grid(row=6, column=1, columnspan=2, sticky="ew", padx=(8, 8), pady=(8, 0))
+        self._proxy_subscription_picker_host.grid(row=6, column=1, columnspan=2, sticky="nsew", padx=(8, 8), pady=(8, 0))
         ctk.CTkLabel(
             self._proxy_subscription_picker_host,
             text="节点列表稍后加载...",
@@ -1680,7 +1700,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             on_scope_change=self._refresh_proxy_subscription_action_hint,
             on_group_quality=self._measure_proxy_subscription_qualities,
         )
-        self._proxy_subscription_picker.pack(fill="x")
+        self._proxy_subscription_picker.pack(fill="both", expand=True)
         self._proxy_subscription_picker.set_enabled(False)
         if self._proxy_subscription_nodes:
             self._set_proxy_subscription_nodes(self._proxy_subscription_nodes, preserve_key=self._selected_proxy_subscription_node_key())
