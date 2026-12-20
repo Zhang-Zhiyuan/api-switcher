@@ -7,7 +7,7 @@ from tkinter import filedialog
 import customtkinter as ctk
 from core.lazy_imports import LazyAttribute, LazyModule
 from core.proxy_update_result import ProxyUpdateResult, with_update_message
-from ui import subscription_fetch
+from ui import subscription_fetch, subscription_view
 from ui.async_progress import CoalescedProgress
 from ui.feedback import infer_feedback_severity, safe_feedback_text
 from ui.proxy_node_draft import (
@@ -271,6 +271,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._proxy_hot_update_button = None
         self._proxy_latency_button = None
         self._proxy_latency_all_button = None
+        self._proxy_latency_missing_button = None
         self._proxy_quality_button = None
         self._proxy_quality_cancel_button = None
         self._proxy_quality_cancel_event = None
@@ -1389,6 +1390,12 @@ class SSHTab(ctk.CTkScrollableFrame):
             **button_style("secondary", compact=True),
         )
         self._proxy_latency_all_button.pack(anchor="e", pady=(0, 6))
+        self._proxy_latency_missing_button = ctk.CTkButton(
+            proxy_node_actions, text="补测缺项", width=118,
+            command=lambda: self._measure_proxy_subscription_latencies(missing_only=True),
+            state="disabled", **button_style("secondary", compact=True),
+        )
+        self._proxy_latency_missing_button.pack(anchor="e", pady=(0, 6))
         self._proxy_quality_button = ctk.CTkButton(
             proxy_node_actions,
             text="IP质量检测",
@@ -1451,7 +1458,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             proxy_node_actions,
             text=(
                 "勾选/筛选范围: -\n"
-                "快测全部覆盖当前订阅；其他检测按勾选/筛选范围\n"
+                "全部和补测忽略勾选与筛选。补测只查未测、过期或未完成的节点。\n"
                 "自动选优不选香港；香港仍可手动使用\n"
                 "质量源: -"
             ),
@@ -2087,7 +2094,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         return str(options.get(label) or "")
 
     def _sync_shared_proxy_subscription_profile(self) -> bool:
-        """Reload the profile another proxy tab activated without fetching it."""
+        """Load the saved version another tab activated or refreshed, without fetching."""
 
         if (
             getattr(self, "_proxy_busy", False)
@@ -2102,16 +2109,18 @@ class SSHTab(ctk.CTkScrollableFrame):
         except Exception:
             return False
         active_id = str(state.get("active_profile_id") or "")
-        if active_id == self._current_proxy_subscription_profile_id():
+        same_profile = active_id == self._current_proxy_subscription_profile_id()
+        if same_profile and not subscription_view.cache_changed(self, state, self._proxy_saved_subscription_load_generation):
             return False
 
         self._refresh_proxy_subscription_profile_options(state)
         self._apply_proxy_subscription_profile_inputs(state)
-        self._proxy_latency_results = {}
-        self._proxy_latency_server_count = 0
-        self._proxy_quality_results = {}
-        self._proxy_prefer_quality_sort = False
-        self._set_proxy_subscription_nodes(())
+        if not (same_profile and state.get("saved_path") and subscription_view.same_source(self, state)):
+            self._proxy_latency_results = {}
+            self._proxy_latency_server_count = 0
+            self._proxy_quality_results = {}
+            self._proxy_prefer_quality_sort = False
+            self._set_proxy_subscription_nodes(())
         self._proxy_saved_subscription_load_generation += 1
         generation = self._proxy_saved_subscription_load_generation
         if str(state.get("saved_path") or "").strip():
@@ -2795,6 +2804,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             getattr(self, "_proxy_manual_hot_update_button", None),
             self._proxy_latency_button,
             getattr(self, "_proxy_latency_all_button", None),
+            getattr(self, "_proxy_latency_missing_button", None),
             self._proxy_quality_button,
             self._proxy_use_node_button,
             self._proxy_hot_update_button,
@@ -2823,6 +2833,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                     self._proxy_hot_update_button,
                     self._proxy_latency_button,
                     getattr(self, "_proxy_latency_all_button", None),
+                    getattr(self, "_proxy_latency_missing_button", None),
                     self._proxy_quality_button,
                     self._proxy_ping0_button,
                 ) and not self._proxy_subscription_options:
@@ -3004,6 +3015,8 @@ class SSHTab(ctk.CTkScrollableFrame):
 
     def _apply_proxy_subscription_profile_inputs(self, state: dict):
         active_id = str(state.get("active_profile_id") or "")
+        if not state.get("saved_path"):
+            subscription_view.mark_snapshot(self, state)
         switch_node_draft_source(
             self, self.__dict__.get("_proxy_node_text"), active_id,
             self._set_proxy_selected_summary, "待部署节点",
@@ -3608,6 +3621,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             return
         self._set_proxy_cache_status("本机缓存: 正在后台恢复订阅...", "info")
         self._set_proxy_status("正在后台恢复本机缓存订阅；页面可先操作。")
+        read = subscription_view.begin_read(self, state, generation)
         completed = False
 
         def finish(payload=None, *, error=""):
@@ -3620,6 +3634,11 @@ class SSHTab(ctk.CTkScrollableFrame):
             except Exception:
                 return
             completed = True
+            if not subscription_view.finish_read(self, read):
+                # A newer fetch has already updated this view.
+                if schedule_periodic:
+                    self._schedule_proxy_periodic_update(initial=True)
+                return
             if error:
                 # Keep the current nodes, measurement source and connection
                 # fields together when any cache/metadata read fails.
@@ -3635,8 +3654,9 @@ class SSHTab(ctk.CTkScrollableFrame):
                     self._retain_proxy_subscription_latencies(cached_result.nodes)
                     self._proxy_quality_results = payload["qualities"]
                     self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
-                    selected_key = str(state.get("selected_node_key") or "")
+                    selected_key = subscription_view.selection_for_restore(self, state, getattr(self, "_proxy_subscription_picker", None))
                     self._set_proxy_subscription_nodes(cached_result.nodes, preserve_key=selected_key)
+                    subscription_view.mark_snapshot(self, state)
                     self._select_proxy_subscription_node_by_key(selected_key)
                     self._use_selected_proxy_subscription_node(
                         show_message=False, persist_selection=False, preserve_manual=True,
@@ -4126,6 +4146,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                         else selected_key_before
                     )
                     self._set_proxy_subscription_nodes(result.nodes, preserve_key=selected_key)
+                    subscription_view.mark_displayed_cache(self, current_profiles, profile_id, result)
                     self._set_proxy_cache_status(*cache_feedback(
                         f"本机缓存: SSH {mode}热更新已保存 {len(result.nodes)} 个节点", result,
                     ))
@@ -4256,6 +4277,8 @@ class SSHTab(ctk.CTkScrollableFrame):
             self._proxy_latency_button.configure(state="normal" if options and not self._proxy_busy else "disabled")
         if getattr(self, "_proxy_latency_all_button", None):
             self._proxy_latency_all_button.configure(state="normal" if options and not self._proxy_busy else "disabled")
+        if getattr(self, "_proxy_latency_missing_button", None):
+            self._proxy_latency_missing_button.configure(state="normal" if options and not self._proxy_busy else "disabled")
         if self._proxy_quality_button:
             self._proxy_quality_button.configure(state="normal" if options and not self._proxy_busy else "disabled")
         if self._proxy_ping0_button:
@@ -4293,7 +4316,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._proxy_subscription_action_hint_label.configure(
             text=(
                 f"勾选/筛选范围: {scope}\n"
-                "快测全部覆盖当前订阅；其他检测按勾选/筛选范围\n"
+                "全部和补测忽略勾选与筛选。补测只查未测、过期或未完成的节点。\n"
                 "自动选优不选香港；香港仍可手动使用\n"
                 f"{source_text}"
             ),
@@ -4439,6 +4462,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                         self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
                         selected_key = str(cached_state.get("selected_node_key") or "")
                         self._set_proxy_subscription_nodes(cached.nodes, preserve_key=selected_key)
+                        subscription_view.mark_displayed_cache(self, {profile_id: cached_state}, profile_id, cached)
                         self._select_proxy_subscription_node_by_key(selected_key)
                         self._use_selected_proxy_subscription_node(
                             show_message=False,
@@ -4472,6 +4496,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                 self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
                 selected_key = str(state.get("selected_node_key") or "")
                 self._set_proxy_subscription_nodes(result.nodes, preserve_key=selected_key)
+                subscription_view.mark_displayed_cache(self, state.get("profiles") or {}, profile_id, result)
                 if not self._select_proxy_subscription_node_by_key(selected_key):
                     self._use_selected_proxy_subscription_node(
                         show_message=False,
@@ -4534,28 +4559,40 @@ class SSHTab(ctk.CTkScrollableFrame):
     def _measure_selected_proxy_subscription_quality(self):
         self._measure_proxy_subscription_qualities()
 
-    def _measure_proxy_subscription_latencies(self, *, all_nodes: bool = False):
+    def _measure_proxy_subscription_latencies(self, *, all_nodes: bool = False, missing_only: bool = False):
         if self._proxy_busy or getattr(self, "_ssh_busy", False):
             show_toast(self.winfo_toplevel(), "远端代理操作正在进行中，请稍等", is_error=True)
+            return
+        server_names = self._require_selected_servers(self._set_proxy_status)
+        if not server_names:
+            return
+        if self.__dict__.get("_displayed_subscription_cache"):
+            self._sync_shared_proxy_subscription_profile()
+        if subscription_view.loading(self, self._proxy_saved_subscription_load_generation):
+            self._set_proxy_status("正在同步最新订阅，请在节点加载完成后测速", "warning")
             return
         if not self._proxy_subscription_nodes:
             message = "请先拉取订阅，再对 SSH 目标测速"
             self._set_proxy_status(message, "warning")
             show_toast(self.winfo_toplevel(), message, is_error=True)
             return
-        server_names = self._require_selected_servers(self._set_proxy_status)
-        if not server_names:
-            return
 
         target_label = self._format_server_target(server_names)
         self._sync_proxy_latency_target_context(server_names)
         target_signature = self._proxy_latency_source_signature(server_names)
         target_generation = getattr(self, "_proxy_latency_target_generation", 0)
-        scope_nodes = tuple(self._proxy_subscription_nodes if all_nodes else self._proxy_subscription_batch_nodes())
-        scope_label = (
-            f"当前订阅全部 {len(scope_nodes)} 个节点（忽略筛选与勾选）"
-            if all_nodes else self._proxy_subscription_batch_scope_label()
-        )
+        if missing_only:
+            scope_nodes = subscription_view.missing_nodes(self._proxy_subscription_nodes, self._proxy_latency_results)
+            if not scope_nodes:
+                self._set_proxy_status("当前订阅已全部测完且结果未过期，无需补测。")
+                return
+            scope_label = f"补测当前订阅 {len(scope_nodes)} 个节点（忽略筛选与勾选，按当前服务器组重测）"
+        else:
+            scope_nodes = tuple(self._proxy_subscription_nodes if all_nodes else self._proxy_subscription_batch_nodes())
+            scope_label = (
+                f"当前订阅全部 {len(scope_nodes)} 个节点（忽略筛选与勾选）"
+                if all_nodes else self._proxy_subscription_batch_scope_label()
+            )
         if not scope_nodes:
             message = "当前节点分组没有可测速的节点"
             self._set_proxy_status(message, "warning")
@@ -5146,6 +5183,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                     latency_ms=int(sum(latencies) / len(latencies)),
                     detail=label,
                     attempts=attempts,
+                    partial_coverage=bool(cancelled or incomplete),
                 )
             else:
                 if incomplete:

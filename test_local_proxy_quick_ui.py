@@ -114,6 +114,38 @@ def test_quick_covers_scope_preserves_selection_and_never_enters_deep_gate(quick
     assert calls.toasts[-1] == {"severity": "success", "title": "快测已结束"}
 
 
+def test_fill_gaps_skips_completed_verdicts_even_when_unreachable(quick_tab):
+    tab, calls = quick_tab
+    a, b, c = tab._subscription_nodes
+    ka, kb, kc = map(remote_proxy.proxy_subscription_node_key, (a, b, c))
+    good = result(a)
+    bad = remote_proxy.ProxyNodeLatencyResult(kb, False, detail="connection refused")
+    tab._latency_results = {ka: good, kb: bad}
+    tab._subscription_nodes.append(c)
+    tab._measure_subscription_latencies(missing_only=True)
+    flush(calls)
+    assert list(calls.saved[0][0]) == [kc]  # Outside the current filter, exactly once.
+    assert tab._latency_results[ka] is good and tab._latency_results[kb] is bad
+    tab._measure_subscription_latencies(missing_only=True)
+    assert len(calls.saved) == 1 and calls.busy == [True, False]
+    assert "无需补测" in calls.status[-1][0]
+
+
+@pytest.mark.parametrize("previous", [
+    {"ok": False, "measured_at": "2000-01-01T00:00:00Z"},
+    {"ok": True, "latency_ms": -2},
+    {"ok": False, "cancelled": True},
+    {"ok": False, "incomplete": True},
+])
+def test_fill_gaps_includes_interrupted_expired_invalid_and_both_transports(quick_tab, previous):
+    tab, calls = quick_tab
+    tab._latency_results = {remote_proxy.proxy_subscription_node_key(item): previous for item in tab._subscription_nodes}
+    tab._measure_subscription_latencies(missing_only=True)
+    flush(calls)
+    assert len(calls.options) == 2 and len(calls.saved[0][0]) == 3
+    assert all(value.ok for value in tab._latency_results.values())
+
+
 def test_tcp_and_https_groups_overlap(quick_tab, monkeypatch):
     tab, calls = quick_tab
     barrier = threading.Barrier(2)

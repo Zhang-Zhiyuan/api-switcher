@@ -577,6 +577,8 @@ class ProxyNodeLatencyResult:
     measured_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     cancelled: bool = False
     incomplete: bool = False
+    # SSH-only aggregate: a usable latency can coexist with missing hosts.
+    partial_coverage: bool = False
 
     def label(self) -> str:
         if proxy_node_latency_invalid(self):
@@ -3455,6 +3457,16 @@ def proxy_node_latency_incomplete(result: ProxyNodeLatencyResult | dict | None) 
     if isinstance(result, dict):
         return result.get("incomplete") is True
     return False
+
+
+def proxy_node_latency_needs_test(result: ProxyNodeLatencyResult | dict | None) -> bool:
+    """A timely negative verdict counts as tested. Unfinished probes do not."""
+    return (
+        result is None or proxy_node_latency_invalid(result)
+        or proxy_node_latency_cancelled(result) or proxy_node_latency_incomplete(result)
+        or getattr(result, "partial_coverage", False) is True
+        or not proxy_node_latency_fresh(result)
+    )
 
 
 def _proxy_latency_integer(value, *, minimum: int = 0) -> int | None:

@@ -110,6 +110,35 @@ def complete(obj):
     obj.callbacks.clear()
 
 
+def test_fill_gaps_rechecks_partial_node_only_and_accounts_for_changed_hosts(monkeypatch):
+    obj = view(monkeypatch, ("a", "b"))
+    obj._sync_proxy_latency_target_context(["a", "b"])
+    one, two = obj._proxy_subscription_nodes
+    k1, k2 = map(remote_proxy.proxy_subscription_node_key, (one, two))
+    obj._proxy_latency_results = obj._aggregate_proxy_latency_results({
+        "a": {k1: result(one), k2: result(two)},
+        "b": {k1: result(one, ok=False), k2: result(two, cancelled=True)},
+    }, 2)
+    assert not obj._proxy_latency_results[k1].partial_coverage
+    assert obj._proxy_latency_results[k2].ok and obj._proxy_latency_results[k2].partial_coverage
+    probes = []
+
+    def measure(name, items, **kwargs):
+        probes.append((name, tuple(item.index for item in items)))
+        return {value.node_key: value for value in map(result, items)}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", measure)
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    complete(obj)
+    assert sorted(probes) == [("a", (2,)), ("b", (2,))]
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    assert not obj.tasks and "无需补测" in obj.messages[-1]
+    obj._selected_server_names = {"new"}
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    complete(obj)
+    assert probes[-1] == ("new", (1, 2))
+
+
 def test_ui_requests_single_quick_attempt_and_keeps_selection(monkeypatch):
     obj = view(monkeypatch)
     calls = []

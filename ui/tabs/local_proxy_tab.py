@@ -12,7 +12,7 @@ from core.local_proxy_constants import (
     LOCAL_PROXY_BUILTIN_SITES,
     LOCAL_PROXY_CUSTOM_ROUTE_ID,
 )
-from ui import subscription_fetch
+from ui import subscription_fetch, subscription_view
 from ui.async_progress import CoalescedProgress
 from ui.dialogs.confirm_dialog import ConfirmDialog
 from ui.feedback import infer_feedback_severity, safe_feedback_text
@@ -119,6 +119,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._hot_update_node_button = None
         self._latency_button = None
         self._latency_all_button = None
+        self._latency_missing_button = None
         self._stability_button = None
         self._latency_cancel_event = None
         self._quality_button = None
@@ -623,6 +624,12 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             **button_style("secondary", compact=True),
         )
         self._latency_all_button.pack(anchor="e", pady=(0, 6))
+        self._latency_missing_button = ctk.CTkButton(
+            node_actions, text="补测缺项", width=118,
+            command=lambda: self._measure_subscription_latencies(missing_only=True),
+            state="disabled", **button_style("secondary", compact=True),
+        )
+        self._latency_missing_button.pack(anchor="e", pady=(0, 6))
         self._stability_button = ctk.CTkButton(
             node_actions,
             text="AI 稳定验证",
@@ -694,7 +701,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             node_actions,
             text=(
                 "勾选/筛选范围: -\n"
-                "快测全部覆盖当前订阅；其他检测按勾选/筛选范围\n"
+                "全部和补测忽略勾选与筛选。补测只查未测、过期或未完成的节点。\n"
                 "快测不切节点；AI 稳定验证较慢\n"
                 "质量源: -"
             ),
@@ -1183,7 +1190,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         return str(options.get(label) or "")
 
     def _sync_shared_subscription_profile(self) -> bool:
-        """Reload the profile another proxy tab activated without fetching it."""
+        """Load the saved version another tab activated or refreshed, without fetching."""
 
         if (
             getattr(self, "_busy", False)
@@ -1197,15 +1204,17 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         except Exception:
             return False
         active_id = str(state.get("active_profile_id") or "")
-        if active_id == self._current_subscription_profile_id():
+        same_profile = active_id == self._current_subscription_profile_id()
+        if same_profile and not subscription_view.cache_changed(self, state, self._saved_subscription_load_generation):
             return False
 
         self._refresh_subscription_profile_options(state)
         self._apply_subscription_profile_inputs(state)
-        self._latency_results = {}
-        self._quality_results = {}
-        self._prefer_quality_sort = False
-        self._set_subscription_nodes(())
+        if not (same_profile and state.get("saved_path") and subscription_view.same_source(self, state)):
+            self._latency_results = {}
+            self._quality_results = {}
+            self._prefer_quality_sort = False
+            self._set_subscription_nodes(())
         self._saved_subscription_load_generation += 1
         generation = self._saved_subscription_load_generation
         if str(state.get("saved_path") or "").strip():
@@ -1290,6 +1299,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             getattr(self, "_manual_hot_update_button", None),
             self._latency_button,
             getattr(self, "_latency_all_button", None),
+            getattr(self, "_latency_missing_button", None),
             getattr(self, "_stability_button", None),
             self._quality_button,
             self._use_node_button,
@@ -1323,6 +1333,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     self._hot_update_node_button,
                     self._latency_button,
                     getattr(self, "_latency_all_button", None),
+                    getattr(self, "_latency_missing_button", None),
                     getattr(self, "_stability_button", None),
                     self._quality_button,
                     self._ping0_button,
@@ -1987,6 +1998,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
 
     def _apply_subscription_profile_inputs(self, state: dict):
         active_id = str(state.get("active_profile_id") or "")
+        if not state.get("saved_path"):
+            subscription_view.mark_snapshot(self, state)
         switch_node_draft_source(
             self, self.__dict__.get("_node_text"), active_id,
             self._set_selected_summary, "待启动节点",
@@ -2603,6 +2616,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             return
         self._set_cache_status("本机缓存: 正在后台恢复订阅...", "info")
         self._set_status("正在后台恢复本机缓存订阅；页面可先操作。")
+        read = subscription_view.begin_read(self, state, generation)
         completed = False
         initial_latencies = dict(self._latency_results)
 
@@ -2616,6 +2630,11 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             except Exception:
                 return
             completed = True
+            if not subscription_view.finish_read(self, read):
+                # A newer fetch has already updated this view.
+                if schedule_periodic:
+                    self._schedule_periodic_update(initial=True)
+                return
             if error:
                 # Publish failures without partially replacing the current nodes,
                 # measurements, selection or unsaved subscription inputs.
@@ -2639,8 +2658,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     )
                     self._quality_results = payload["qualities"]
                     self._prefer_quality_sort = bool(self._quality_results)
-                    selected_key = str(state.get("selected_node_key") or "")
+                    selected_key = subscription_view.selection_for_restore(self, state, getattr(self, "_subscription_picker", None))
                     self._set_subscription_nodes(cached_result.nodes, preserve_key=selected_key)
+                    subscription_view.mark_snapshot(self, state)
                     self._select_subscription_node_by_key(selected_key)
                     self._use_selected_subscription_node(
                         show_message=False, persist_selection=False, preserve_manual=True,
@@ -3051,6 +3071,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                             or self._selected_subscription_node_key()
                         )
                         self._set_subscription_nodes(result.nodes, preserve_key=selected_key)
+                        subscription_view.mark_displayed_cache(self, current_profiles, profile_id, result)
                         self._set_cache_status(*cache_feedback(
                             f"本机缓存: {mode}热更新已保存 {len(result.nodes)} 个节点", result,
                         ))
@@ -3154,6 +3175,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             self._latency_button.configure(state="normal" if options and not self._busy else "disabled")
         if getattr(self, "_latency_all_button", None):
             self._latency_all_button.configure(state="normal" if options and not self._busy else "disabled")
+        if getattr(self, "_latency_missing_button", None):
+            self._latency_missing_button.configure(state="normal" if options and not self._busy else "disabled")
         if getattr(self, "_stability_button", None):
             self._stability_button.configure(state="normal" if options and not self._busy else "disabled")
         if self._quality_button:
@@ -3193,7 +3216,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._subscription_action_hint_label.configure(
             text=(
                 f"勾选/筛选范围: {scope}\n"
-                "快测全部覆盖当前订阅；其他检测按勾选/筛选范围\n"
+                "全部和补测忽略勾选与筛选。补测只查未测、过期或未完成的节点。\n"
                 "快测不切节点；AI 稳定验证较慢\n"
                 f"{source_text}"
             ),
@@ -3372,6 +3395,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                         self._prefer_quality_sort = bool(self._quality_results)
                         selected_key = str(cached_state.get("selected_node_key") or "")
                         self._set_subscription_nodes(cached.nodes, preserve_key=selected_key)
+                        subscription_view.mark_displayed_cache(self, {profile_id: cached_state}, profile_id, cached)
                         self._select_subscription_node_by_key(selected_key)
                         self._use_selected_subscription_node(
                             show_message=False,
@@ -3404,6 +3428,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 self._prefer_quality_sort = bool(self._quality_results)
                 selected_key = str(state.get("selected_node_key") or "")
                 self._set_subscription_nodes(result.nodes, preserve_key=selected_key)
+                subscription_view.mark_displayed_cache(self, state.get("profiles") or {}, profile_id, result)
                 if not self._select_subscription_node_by_key(selected_key):
                     self._use_selected_subscription_node(show_message=False, profile_id=profile_id, preserve_manual=True)
                 else:
@@ -3542,6 +3567,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 self._prefer_quality_sort = bool(self._quality_results)
                 selected_key = str(state.get("selected_node_key") or "")
                 self._set_subscription_nodes(result.nodes, preserve_key=selected_key)
+                subscription_view.mark_snapshot(self, state)
                 if not self._select_subscription_node_by_key(selected_key):
                     self._use_selected_subscription_node(
                         show_message=False,
@@ -3594,18 +3620,30 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             self._set_status(message, "error")
             show_toast(self.winfo_toplevel(), message, is_error=True)
 
-    def _measure_subscription_latencies(self, *, all_nodes: bool = False):
+    def _measure_subscription_latencies(self, *, all_nodes: bool = False, missing_only: bool = False):
         """Quick coverage only: never silently run AI deep probes or change selection."""
         if self._busy:
             show_toast(self.winfo_toplevel(), "本机代理操作正在进行中，请稍等", is_error=True)
             return
-        nodes = tuple(self._subscription_nodes if all_nodes else self._subscription_batch_nodes())
+        if self.__dict__.get("_displayed_subscription_cache"):
+            self._sync_shared_subscription_profile()
+        if subscription_view.loading(self, self._saved_subscription_load_generation):
+            self._set_status("正在同步最新订阅，请在节点加载完成后测速", "warning")
+            return
+        if missing_only and self._subscription_nodes:
+            nodes = subscription_view.missing_nodes(self._subscription_nodes, self._latency_results)
+            if not nodes:
+                self._set_status("当前订阅已全部测完且结果未过期，无需补测。")
+                return
+        else:
+            nodes = tuple(self._subscription_nodes if all_nodes else self._subscription_batch_nodes())
         if not nodes:
             message = ("当前范围没有可测速的节点，请调整筛选或点击「快测全部节点」"
                        if self._subscription_nodes else "没有可测速的节点，请先拉取订阅")
             self._set_status(message, "warning")
             return
         scope_label = (
+            f"补测当前订阅 {len(nodes)} 个节点（忽略筛选与勾选）" if missing_only else
             f"当前订阅全部 {len(nodes)} 个节点（忽略筛选与勾选）"
             if all_nodes else self._subscription_batch_scope_label()
         )

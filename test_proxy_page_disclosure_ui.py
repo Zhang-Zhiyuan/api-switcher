@@ -81,6 +81,11 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
         interval = getattr(tab, f"_{prefix}periodic_update_entry")
         advanced = getattr(tab, "_node_tools_toggle" if kind == "win" else "_proxy_node_tools_toggle")
         all_test = getattr(tab, f"_{prefix}latency_all_button")
+        missing = getattr(tab, f"_{prefix}latency_missing_button")
+        assert missing.cget("text") == "补测缺项" and missing.cget("state") == "disabled"
+        requests = []
+        monkeypatch.setattr(tab, f"_measure_{prefix}subscription_latencies", lambda **kwargs: requests.append(kwargs))
+        missing.configure(state="normal")
         scoped_test = getattr(tab, f"_{prefix}latency_button")
         cancel = getattr(tab, f"_{prefix}quality_cancel_button")
         name_entry.insert(0, "尚未保存的订阅名称")
@@ -106,6 +111,9 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
             assert disclosure.health.cget("text") == "订阅状态"
             assert disclosure.health.winfo_rootx() + disclosure.health.winfo_width() <= tab.winfo_rootx() + tab.winfo_width() + 2
             assert all_test.winfo_viewable()
+            assert missing.winfo_viewable()
+            assert missing.winfo_rootx() + missing.winfo_width() <= tab.winfo_rootx() + tab.winfo_width() + 2
+            missing.invoke()
             assert not scoped_test.winfo_viewable()
             assert cancel.winfo_viewable()
             cancel.invoke()
@@ -140,6 +148,7 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
             settle(tk_root)
         assert editor.get("1.0", "end") == before
         assert calls == ["cancel", "all", "cancel", "all"]
+        assert requests == [{"missing_only": True}, {"missing_only": True}]
         # Exercise the actual button, off-thread read, and delivery through
         # the same thread-safe queue interface as the real top-level window.
         from core import remote_proxy, subscription_auto_refresh
@@ -167,6 +176,10 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
             canvas.yview_moveto(canvas.yview()[0] + offset / canvas.bbox("all")[3])
             settle(tk_root)
             capture_window_image(window).save(folder / f"subscription-{kind}-{scale}.png")
+            offset = missing.winfo_rooty() - canvas.winfo_rooty() - canvas.winfo_height() // 2
+            canvas.yview_moveto(canvas.yview()[0] + offset / canvas.bbox("all")[3])
+            settle(tk_root)
+            capture_window_image(window).save(folder / f"quick-{kind}-{scale}.png")
         disclosure.set_context("")
         settle(tk_root)
         assert name_entry.winfo_viewable()  # New subscriptions reveal their editor.

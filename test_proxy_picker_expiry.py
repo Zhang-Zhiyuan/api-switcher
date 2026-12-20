@@ -50,6 +50,12 @@ def picker(records):
     obj._filter_cache_key = None
     obj._filter_cache_nodes = ()
     obj._visible_checkboxes = {}
+    obj._checked_keys = set()
+    obj._visible_group_headers = []
+    obj._scope_label = obj._on_scope_change = None
+    obj._destroyed = False
+    obj._render_after_id = None
+    obj._render_deferred = False
     obj._summary_label = None
     obj._search_entry = obj._region_combo = obj._quality_combo = None
     mode = {"value": "全部"}
@@ -62,6 +68,17 @@ def picker(records):
 def matches(obj, name):
     obj.mode["value"] = name
     return obj._filtered_nodes()
+
+
+def test_partial_ssh_coverage_keeps_latency_visible_and_pending(clock):
+    result = remote_proxy.ProxyNodeLatencyResult(
+        "synthetic", True, latency_ms=21, partial_coverage=True, measured_at=clock["now"].isoformat(),
+    )
+    obj = picker([result])
+    assert matches(obj, "未完成") == matches(obj, "可连") == obj._nodes
+    assert not matches(obj, "不可连")
+    label, color = obj._row_presentation(obj._nodes[0])[3:5]
+    assert "21ms" in label and "部分未测" in label and color == COLORS["warning"]
 
 
 def test_fresh_failed_expired_cancelled_and_missing_have_distinct_filters(clock):
@@ -151,6 +168,53 @@ def test_backward_clock_adjustment_revalidates_expired_cache(clock):
     assert matches(obj, "已过期") == []
 
 
+@pytest.mark.parametrize("action", ["check", "batch", "scope"])
+def test_filter_action_after_expiry_requests_one_repaint(clock, monkeypatch, action):
+    obj = picker([record(clock, age=1799), record(clock)])
+    assert matches(obj, "可连") == obj._nodes
+    renders = []
+    obj._request_render_nodes = renders.append
+    monkeypatch.setattr(module, "is_active_tab", lambda _: True)
+    clock["now"] += timedelta(seconds=2)
+    if action == "check":
+        obj._set_matching_checked(True)
+        assert obj.checked_items() == obj._nodes[1:]
+    elif action == "batch":
+        assert obj.batch_items() == obj._nodes[1:]
+    else:
+        assert obj.batch_scope_label() == "当前筛选 1 个节点"
+    assert obj.filtered_items() == obj._nodes[1:]
+    assert renders == [20]
+
+
+def test_hidden_expiry_consumed_by_scope_is_painted_on_resume(clock, monkeypatch):
+    obj = picker([record(clock, age=1799)])
+    renders = []
+    obj._request_render_nodes = renders.append
+    monkeypatch.setattr(module, "is_active_tab", lambda _: False)
+    clock["now"] += timedelta(seconds=2)
+    obj.filtered_items()
+    assert obj._render_deferred and not renders
+    monkeypatch.setattr(module, "is_active_tab", lambda _: True)
+    obj._resume_background_work()
+    obj._resume_background_work()
+    assert renders == [20]
+
+
+@pytest.mark.parametrize("state", ["pending", "destroyed", "rendering"])
+def test_expiry_does_not_schedule_redundant_or_late_render(clock, state):
+    obj = picker([record(clock, age=1799)])
+    obj._render_after_id = "pending" if state == "pending" else None
+    obj._destroyed = state == "destroyed"
+    obj._request_render_nodes = lambda *_: pytest.fail("unexpected render request")
+    clock["now"] += timedelta(seconds=2)
+    if state == "rendering":
+        obj._filtered_nodes()  # The renderer itself consumes this snapshot.
+    else:
+        obj.filtered_items()
+    assert obj._summary_counts["expired"] == 1
+
+
 def test_future_timestamp_transitions_into_core_tolerance_on_interaction(clock):
     obj = picker([record(clock, age=-600)])
     assert matches(obj, "可连") == []
@@ -184,6 +248,63 @@ def parsed_picker(records):
                   for item in obj._nodes]
     obj._build_node_metadata()
     return obj
+
+
+def test_reparsed_subscription_reuses_only_unchanged_unexpired_metadata(clock, monkeypatch):
+    obj = parsed_picker([record(clock, age=1799)] + [record(clock) for _ in range(99)])
+    previous = obj._nodes
+    rebuilt = []
+    build = obj._build_item_metadata
+
+    def spy(item):
+        rebuilt.append(item)
+        return build(item)
+
+    def reparse():
+        obj._nodes = [replace(item, node=dict(item.node)) for item in obj._nodes]
+        obj._build_node_metadata()
+
+    monkeypatch.setattr(obj, "_build_item_metadata", spy)
+    reparse()
+    assert not rebuilt
+    assert not set(map(id, previous)).intersection(obj._node_meta)
+    assert list(map(id, matches(obj, "可连"))) == list(map(id, obj._nodes))
+    assert obj.group_items(obj._nodes[0].region)[0] is obj._nodes[0]
+
+    obj._latency_results[obj._nodes[-1].node_key]["ok"] = False
+    reparse()
+    assert rebuilt == obj._nodes[-1:] and matches(obj, "不可连") == obj._nodes[-1:]
+    rebuilt.clear()
+    clock["now"] += timedelta(seconds=2)
+    reparse()
+    assert rebuilt == obj._nodes[:1] and matches(obj, "已过期") == obj._nodes[:1]
+    clock["now"] -= timedelta(seconds=10)
+    reparse()
+    assert matches(obj, "可连") == obj._nodes[:-1]
+
+
+def test_reparsed_duplicate_keys_check_slot_name_and_mutable_result_identity(clock):
+    obj = parsed_picker([record(clock)])
+    first, = obj._nodes
+    second = replace(first, index=1, node=dict(first.node, name="duplicate"))
+    obj._nodes = [first, second]
+    obj._build_node_metadata()
+    first_meta, second_meta = map(obj._metadata_for, obj._nodes)
+    obj._nodes = [replace(second), replace(first, node=dict(first.node, name="renamed"))]
+    obj._build_node_metadata()
+    assert obj._metadata_for(obj._nodes[0]) is second_meta
+    assert obj._metadata_for(obj._nodes[1]) is not first_meta
+    assert "duplicate" in obj._search_blob(obj._nodes[0])
+    assert "renamed" in obj._search_blob(obj._nodes[1])
+    assert obj._summary_counts["measured"] == 2
+
+    retired = obj._latency_results[first.node_key]
+    current = obj._latency_results[first.node_key] = dict(retired)
+    obj._nodes = [replace(item) for item in obj._nodes]
+    obj._build_node_metadata()
+    retired["ok"] = False
+    assert all(obj._latency_for(item) is current for item in obj._nodes)
+    assert matches(obj, "可连") == obj._nodes
 
 
 def test_ranked_progress_recomputes_only_changed_and_expiring_nodes(clock, monkeypatch):

@@ -4,13 +4,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from core import remote_proxy
+from core import remote_proxy, subscription_auto_refresh as worker
 from test_proxy_cache_restore_async import cache_restore as _cache_restore
+from test_subscription_auto_refresh import timer as _timer
 from test_subscription_fetch_async import fetch_task as _fetch_task, _install_thread
 
 
 cache_restore = _cache_restore
 fetch_task = _fetch_task
+timer = _timer
 
 
 def node(number):
@@ -106,3 +108,61 @@ def test_latency_batch_save_merges_into_captured_profile(monkeypatch, tmp_path):
         assert not state["profiles"][second["id"]]["node_latencies"]
     finally:
         remote_proxy.clear_proxy_subscription_state_cache()
+
+
+@pytest.mark.parametrize("case", ["unchanged", "ssh_endpoint_changed", "dirty", "superseded"])
+def test_saved_refresh_limits_measurements_to_verified_nodes_and_source(timer, monkeypatch, case):
+    from ui import subscription_view
+
+    tab = timer.tab
+    items = (node(1), node(2), node(3), node(4))
+    kept, live = measurement(items[0])
+    restored, _ = measurement(items[1])
+    invalid, _ = measurement(items[2])
+    another, _ = measurement(items[3])
+    removed, old = measurement(node(5))
+    existing = {kept: live, removed: old}
+    latency_attr = timer.prefix + "latency_results"
+    setattr(tab, latency_attr, existing)
+    if timer.kind == "ssh":
+        set_source(tab)
+        if case == "ssh_endpoint_changed":
+            tab._server_profile_map["synthetic-server"] = SimpleNamespace(host="changed.example.test")
+    timer.calls.dirty = case == "dirty"
+    saved = {
+        "a": {"id": "a", "url": "https://example.test/a", "cache_revision": "first", "node_latencies": {
+            kept: {"ok": True, "latency_ms": 90},
+            restored: {"ok": True, "latency_ms": 21},
+            invalid: {"ok": True, "latency_ms": -1},
+        }},
+        "b": {"id": "b", "node_latencies": {another: {"ok": True, "latency_ms": 30}}},
+    }
+    identity = worker.subscription_source_identity("a", saved["a"])
+    if case == "superseded":
+        saved["a"]["cache_revision"] = "newer"
+    state = {"profiles": saved, "active_profile_id": "b", "node_latencies": saved["b"]["node_latencies"]}
+    result = SimpleNamespace(nodes=items)
+    monkeypatch.setattr(remote_proxy, "load_proxy_subscription_state", lambda: state)
+    monkeypatch.setattr(worker, "refresh_saved_subscriptions", lambda *_a, **_kw: {
+        "results": {"a": result}, "result_sources": {"a": identity},
+    })
+    marks = []
+    monkeypatch.setattr(subscription_view, "mark_displayed_cache", lambda *args: marks.append(args))
+    timer.start()
+    displayed = getattr(tab, latency_attr)
+    assert timer.calls.delays[-1] == (60000 if case == "superseded" else 30 * 60000)
+    assert timer.calls.busy[-1] is False
+    if case in ("dirty", "superseded"):
+        assert not timer.calls.nodes and not marks
+        assert displayed is existing and removed in displayed
+        return
+    assert timer.calls.nodes == [((items,), {"preserve_key": "selected"})]
+    assert marks == [(tab, saved, "a", result)]
+    if timer.kind == "local":
+        assert set(displayed) == {kept, restored}
+        assert displayed[kept] is live and displayed[restored]["latency_ms"] == 21
+    elif case == "ssh_endpoint_changed":
+        assert not displayed and tab._proxy_latency_server_count == 0
+    else:
+        assert displayed == {kept: live} and tab._proxy_latency_server_count == 1
+    assert saved["a"]["node_latencies"][kept]["latency_ms"] == 90

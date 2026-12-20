@@ -485,7 +485,17 @@ class ProxyNodePicker(ctk.CTkFrame):
         return [item for item in self._nodes if self._node_key(item) in self._checked_keys]
 
     def filtered_items(self) -> list:
-        return list(self._filtered_nodes())
+        # A scope query can be the first interaction after a result expires.
+        # If it consumes that boundary, activation alone won't see it again.
+        # _render_nodes reads _filtered_nodes directly to avoid self-scheduling.
+        version = self._metadata_version
+        matches = self._filtered_nodes()
+        if version != self._metadata_version and not self._destroyed:
+            if not is_active_tab(self):
+                self._render_deferred = True
+            elif not self._render_after_id:
+                self._request_render_nodes(20)
+        return matches
 
     def group_items(self, region: str) -> list:
         """Return every node in a region, independent of filters and pagination."""
@@ -1505,7 +1515,7 @@ class ProxyNodePicker(ctk.CTkFrame):
     def _set_matching_checked(self, checked: bool):
         if not self._node_action_is_current():
             return
-        keys = [self._node_key(item) for item in self._filtered_nodes()]
+        keys = [self._node_key(item) for item in self.filtered_items()]
         if checked:
             self._checked_keys.update(keys)
         else:
@@ -1780,7 +1790,7 @@ class ProxyNodePicker(ctk.CTkFrame):
 
     def _current_filtered_count(self) -> int:
         try:
-            return len(self._filtered_nodes())
+            return len(self.filtered_items())
         except Exception:
             return int(self._last_match_count or 0)
 
@@ -1839,6 +1849,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         next_expiry = None
         checked = self.__dict__.get("_metadata_checked_at")
         previous = self.__dict__.get("_node_meta", {}) if checked is not None and now >= checked else {}
+        previous_by_slot = None
         self._node_meta = {}
         self._region_items = {}
         self._region_counts = {}
@@ -1857,6 +1868,16 @@ class ProxyNodePicker(ctk.CTkFrame):
             # while only a few results changed. Retain at most one generation.
             stamp = self._metadata_stamp(item)
             meta = previous.get(id(item)) if stamp is not None else None
+            if meta is None and stamp is not None and previous:
+                # Revalidating a subscription can parse identical nodes into
+                # new objects. Build this index only on an identity miss, not
+                # for each in-place latency update. Include the source index
+                # for duplicate keys, then check the entire stamp and expiry.
+                if previous_by_slot is None:
+                    previous_by_slot = {
+                        old["stamp"][:3]: old for old in previous.values() if old.get("stamp") is not None
+                    }
+                meta = previous_by_slot.pop(stamp[:3], None)
             if (meta is None or meta.get("stamp") != stamp
                     or (meta["transition"] is not None and now >= meta["transition"])):
                 meta = self._build_item_metadata(item)
@@ -1914,11 +1935,14 @@ class ProxyNodePicker(ctk.CTkFrame):
         # region. Ad-hoc entries must still be normalized on each refresh.
         key = getattr(item, "node_key", "")
         region = getattr(item, "region", "")
-        if not key or not region:
+        if (not isinstance(key, str) or not key or not isinstance(region, str) or not region
+                or type(item.index) is not int):
             return None
         node = item.node
+        # The first three fields identify a slot across independent parses.
         return (
-            key, region, item.index, node.get("name"), node.get("type"), node.get("server"),
+            key, region, item.index, str(node.get("name") or ""), str(node.get("type") or ""),
+            str(node.get("server") or ""), str(node.get("port") or ""),
             _result_stamp(self._latency_results.get(key)), _result_stamp(self._quality_results.get(key)),
         )
 
@@ -1939,6 +1963,9 @@ class ProxyNodePicker(ctk.CTkFrame):
         latency_cancelled = remote_proxy.proxy_node_latency_cancelled(latency)
         latency_incomplete = remote_proxy.proxy_node_latency_incomplete(latency)
         latency_label = remote_proxy.proxy_node_latency_label(latency)
+        if latency_fresh and getattr(latency, "partial_coverage", False) is True:
+            latency_incomplete = True
+            latency_label += "\n部分未测"
         latency_detail = remote_proxy.proxy_node_latency_detail(latency)
         quality_label = remote_proxy.proxy_node_quality_label(quality)
         quality_confidence = remote_proxy.proxy_node_quality_confidence(quality)
@@ -2059,7 +2086,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         return text[:70] + ("..." if len(text) > 70 else "")
 
     def _latency_color(self, result, *, fresh=None) -> str:
-        if remote_proxy.proxy_node_latency_incomplete(result):
+        if remote_proxy.proxy_node_latency_incomplete(result) or getattr(result, "partial_coverage", False) is True:
             return COLORS["warning"]
         if fresh is None:
             fresh = remote_proxy.proxy_node_latency_fresh(result)

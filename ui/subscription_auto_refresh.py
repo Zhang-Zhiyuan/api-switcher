@@ -55,6 +55,24 @@ def _feedback_count(value):
         return 0
 
 
+def _retain_local_latencies(tab, nodes, profile):
+    """Limit the displayed measurements to this list without changing disk state."""
+    current = getattr(tab, "_latency_results", {}) or {}
+    stored = profile.get("node_latencies") or {}
+    if not current and not stored:
+        return
+    keys = {remote_proxy.proxy_subscription_node_key(node) for node in nodes}
+    retained = {key: current[key] for key in keys if key in current}
+    # A node can reappear after a provider temporarily omits it. Recover only
+    # missing keys from the verified profile, never from the active mirror
+    # (which can already belong to a different tab). Keep unsaved live probes.
+    if isinstance(stored, dict):
+        missing = {key: stored[key] for key in keys - retained.keys() if key in stored}
+        if missing:
+            retained.update(remote_proxy.load_proxy_subscription_latencies({"node_latencies": missing}))
+    tab._latency_results = retained
+
+
 def _progress_message(event, label):
     """Render fixed progress fields only, never worker-supplied URLs or text."""
     if not isinstance(event, dict):
@@ -179,6 +197,7 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
                 refresh(preserve_editor=True)
                 if scope == "local":
                     tab._request_route_catalog_refresh()
+                saved = {}
                 if has_source_identity:
                     # A saved edit can occur after the worker queues completion.
                     # Validate at the point of UI consumption, retaining healthy
@@ -200,10 +219,19 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
                 current_id = tab._current_subscription_profile_id() if scope == "local" else tab._current_proxy_subscription_profile_id()
                 if current_id in results and not dirty():
                     selected = tab._selected_subscription_node_key() if scope == "local" else tab._selected_proxy_subscription_node_key()
+                    nodes = results[current_id].nodes
                     if scope == "local":
-                        tab._set_subscription_nodes(results[current_id].nodes, preserve_key=selected)
+                        _retain_local_latencies(tab, nodes, saved.get(current_id, {}))
+                        tab._set_subscription_nodes(nodes, preserve_key=selected)
                     else:
-                        tab._set_proxy_subscription_nodes(results[current_id].nodes, preserve_key=selected)
+                        # SSH measurements belong to the targets on screen,
+                        # not the saved timer allowlist or the Win11 cache.
+                        if getattr(tab, "_proxy_latency_results", None):
+                            tab._retain_proxy_subscription_latencies(nodes)
+                        tab._set_proxy_subscription_nodes(nodes, preserve_key=selected)
+                    if has_source_identity:
+                        from ui.subscription_view import mark_displayed_cache
+                        mark_displayed_cache(tab, saved, current_id, results[current_id])
                     set_cache = getattr(tab, "_set_cache_status" if scope == "local" else "_set_proxy_cache_status", None)
                     if set_cache:
                         failed = any(step.get("stage") == "download" and step.get("profile_id") == current_id
