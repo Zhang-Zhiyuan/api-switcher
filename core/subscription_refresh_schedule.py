@@ -13,7 +13,7 @@ import json
 import math
 import threading
 import time
-from typing import Callable, Literal
+from typing import Callable, Iterable, Literal
 
 
 Consumer = str | tuple[str, ...]
@@ -61,6 +61,7 @@ class RefreshDecision:
 class _ConsumerState:
     applied: bool = False
     applied_at: float | None = None
+    applied_tag: str = ""
     failures: int = 0
     retry_at: float = 0.0
     proven_current_key: str | None = None
@@ -73,6 +74,10 @@ class _SourceState:
     downloaded_at: float | None = None
     failures: int = 0
     retry_at: float = 0.0
+    # Display provenance only. A manual cache replacement must hide stale
+    # health without changing the scheduler's content-based retry policy.
+    download_tag: str = ""
+    failure_tag: str = ""
     reservation: RefreshToken | None = None
     consumers: OrderedDict[str, _ConsumerState] = field(default_factory=OrderedDict)
 
@@ -196,6 +201,35 @@ class SubscriptionRefreshSchedule:
                 return 0.0
             return self._decide(state, consumer_key, interval, self._clock()).retry_after
 
+    def health(self, key: str, consumers: Iterable[Consumer], interval_seconds: float,
+               *, cache_tag: str = "") -> dict:
+        """Read this source and only the requested consumers, without touching either LRU."""
+        self._check_key(key)
+        interval = _positive_seconds(interval_seconds, "interval")
+        keys = {_consumer_key(consumer) for consumer in consumers}
+        with self._lock:
+            state = self._sources.get(key)
+            result = {"fetching": bool(state and state.reservation), "apply_failures": 0}
+            if state is None:
+                return result
+            now = self._clock()
+            if state.failures and cache_tag == state.failure_tag:
+                # A faster scope may have failed before this scope's download was due.
+                due = now if state.downloaded_at is None else state.downloaded_at + interval
+                result["fetch_retry_seconds"] = max(0, math.ceil(max(due, state.retry_at) - now))
+            if state.downloaded_at is None or cache_tag != state.download_tag:
+                return result
+            known = [state.consumers[k] for k in keys if k in state.consumers]
+            retries = [item.retry_at for item in known if item.failures]
+            if retries:
+                result["apply_failures"] = len(retries)
+                result["apply_retry_seconds"] = max(0, math.ceil(min(retries) - now))
+            # Skipped, stale or evicted acknowledgements say nothing about runtime.
+            confirmed = sum(item.applied and item.applied_tag == cache_tag for item in known)
+            if cache_tag and keys and confirmed + len(retries) == len(keys):
+                result.update(applied_targets=confirmed, targets=len(keys))
+            return result
+
     def _decide(self, state: _SourceState, consumer_key: str, interval: float, now: float) -> RefreshDecision:
         """Pure decision formula shared by reserving and read-only callers."""
         due = now if state.downloaded_at is None else state.downloaded_at + interval
@@ -228,7 +262,7 @@ class SubscriptionRefreshSchedule:
         return RefreshDecision("wait", state.revision, state.version,
                                next_due=next_due, retry_after=max(0, next_due - now), reason=reason)
 
-    def finish_success(self, token: RefreshToken, revision: str) -> int | None:
+    def finish_success(self, token: RefreshToken, revision: str, *, cache_tag: str = "") -> int | None:
         """Accept the current fetch and return its cache version for acknowledgement.
 
         Repeated content fingerprints preserve version and consumer health
@@ -245,19 +279,22 @@ class SubscriptionRefreshSchedule:
                 state.version = self._next_serial()
                 state.consumers.clear()
             state.downloaded_at = self._clock()
+            state.download_tag = cache_tag
+            state.failure_tag = ""
             state.failures = 0
             state.retry_at = 0.0
             state.reservation = None
             self._sources.move_to_end(token.key)
             return state.version
 
-    def finish_failure(self, token: RefreshToken) -> float | None:
+    def finish_failure(self, token: RefreshToken, *, cache_tag: str = "") -> float | None:
         """Retain any usable cache and return retry deadline: 1/2/4/.../30 min."""
         with self._lock:
             state = self._reserved_state(token)
             if state is None:
                 return None
             state.failures = min(state.failures + 1, 31)
+            state.failure_tag = cache_tag
             delay = min(self._max_retry, self._base_retry * 2 ** (state.failures - 1))
             state.retry_at = self._clock() + delay
             state.reservation = None
@@ -281,7 +318,9 @@ class SubscriptionRefreshSchedule:
             state = self._current_revision_state(key, revision, version)
             if state is None:
                 return False
-            self._set_consumer(state, consumer_key, _ConsumerState(applied=True, applied_at=self._clock()))
+            self._set_consumer(state, consumer_key, _ConsumerState(
+                applied=True, applied_at=self._clock(), applied_tag=state.download_tag,
+            ))
             self._sources.move_to_end(key)
             return True
 

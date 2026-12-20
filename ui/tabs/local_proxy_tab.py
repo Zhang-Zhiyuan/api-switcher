@@ -26,6 +26,7 @@ from ui.ui_dispatch import dispatch_ui_callback
 from ui.theme import COLORS, bind_wraplength, button_style, card_frame_kwargs, combo_style, font, input_style, recent_user_scroll, textbox_style
 from ui.widgets.proxy_node_picker import ProxyNodePicker
 from ui.widgets.action_group import wrap_action_group
+from ui.subscription_health import cache_feedback, saved_cache_feedback, show_subscription_health
 from ui.widgets.subscription_disclosure import SubscriptionDisclosure
 from ui.widgets.service_route_overview import ServiceRouteOverview
 from ui.widgets.toast import show_toast
@@ -132,6 +133,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._periodic_update_check = None
         self._periodic_update_entry = None
         self._periodic_update_after_id = None
+        self._periodic_update_deadline = None
         self._periodic_update_poll_after_id = None
         self._periodic_update_interval_saved = 60
         self._periodic_update_running = False
@@ -548,6 +550,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             fields=(self._subscription_name_label, self._subscription_name_entry,
                     self._profile_actions, self._subscription_link_label, self._subscription_entry),
             items=self._subscription_action_items, refresh=self._manual_hot_update_button,
+            health_command=lambda: show_subscription_health(self, "local"),
         )
         self._cache_label = ctk.CTkLabel(
             controls,
@@ -1246,7 +1249,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._status_label.configure(text=safe_feedback_text(message), text_color=color)
 
     def _set_cache_status(self, message: str, severity: str = "info"):
-        if not self._cache_label:
+        if not getattr(self, "_cache_label", None):
             return
         color = {
             "busy": COLORS["accent"],
@@ -2644,10 +2647,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     )
                     source_label = "本地 YAML" if state.get("source_path") and not url else "订阅"
                     updated_at = state.get("last_fetched_at") or "-"
-                    self._set_cache_status(
-                        f"本机缓存: {len(cached_result.nodes)} 个节点；{source_label}更新 {updated_at}",
-                        "success",
-                    )
+                    self._set_cache_status(*saved_cache_feedback(cached_result, state=state))
                     self._set_status(
                         f"已加载{source_label}缓存: {len(cached_result.nodes)} 个节点；更新时间 {updated_at}"
                     )
@@ -2797,12 +2797,15 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         delay_minutes = 1 if initial or retry else interval_minutes
         from ui.subscription_auto_refresh import periodic_refresh_delay_ms
 
-        replacement = self.after(periodic_refresh_delay_ms(delay_minutes * 60, delay_seconds), self._run_periodic_update)
+        delay_ms = periodic_refresh_delay_ms(delay_minutes * 60, delay_seconds)
+        replacement = self.after(delay_ms, self._run_periodic_update)
         # Retain the existing timer if Tk cannot create its replacement.
         self._cancel_periodic_update()
         self._periodic_update_after_id = replacement
+        self._periodic_update_deadline = time.monotonic() + delay_ms / 1000
 
     def _cancel_periodic_update(self):
+        self._periodic_update_deadline = None
         if not self._periodic_update_after_id:
             return
         try:
@@ -2816,6 +2819,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
 
     def _run_periodic_update(self):
         self._periodic_update_after_id = None
+        self._periodic_update_deadline = None
         if getattr(self, "_destroyed", False) or not bool(self._periodic_update_var.get()):
             return
         try:
@@ -3047,10 +3051,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                             or self._selected_subscription_node_key()
                         )
                         self._set_subscription_nodes(result.nodes, preserve_key=selected_key)
-                        self._set_cache_status(
-                            f"本机缓存: {mode}热更新已保存 {len(result.nodes)} 个节点",
-                            "success",
-                        )
+                        self._set_cache_status(*cache_feedback(
+                            f"本机缓存: {mode}热更新已保存 {len(result.nodes)} 个节点", result,
+                        ))
                         if payload["apply_error"]:
                             message = (
                                 "Win11 代理订阅已刷新；运行中代理热更新失败，已保留原节点: "
@@ -3380,7 +3383,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                         prefix = "自动刷新" if auto else "订阅拉取"
                         message = f"{prefix}失败，已保留本机缓存: {payload['error']}"
                         severity = "warning"
-                        self._set_cache_status("本机缓存: 拉取失败，继续使用已有节点", "warning")
+                        self._set_cache_status(*cache_feedback(
+                            "本机缓存: 拉取失败，继续使用已有节点", cached, "warning",
+                        ))
                     else:
                         self._set_subscription_nodes(())
                         message = f"订阅拉取失败: {payload['error']}"
@@ -3403,10 +3408,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     self._use_selected_subscription_node(show_message=False, profile_id=profile_id, preserve_manual=True)
                 else:
                     self._use_selected_subscription_node(show_message=False, persist_selection=False, preserve_manual=True)
-                self._set_cache_status(
-                    f"本机缓存: 已保存 {len(result.nodes)} 个节点；刚刚拉取",
-                    "success",
-                )
+                self._set_cache_status(*cache_feedback(
+                    f"本机缓存: 已保存 {len(result.nodes)} 个节点", result,
+                ))
                 selected = self._subscription_picker.selected_item() if self._subscription_picker else None
                 if selected:
                     message = f"订阅已保存到本机缓存；识别到 {len(result.nodes)} 个节点，已填入当前选择。"

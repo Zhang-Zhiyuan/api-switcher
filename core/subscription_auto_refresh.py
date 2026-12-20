@@ -110,6 +110,51 @@ def _binding_ids(routes: dict) -> set[str]:
     return {str(value) for value in (routes.get("service_profile_bindings") or {}).values() if value}
 
 
+def _schedule_key(profile_id: str, profile: dict, allow_direct: bool) -> str:
+    return make_source_key(profile_id, **{key: profile.get(key, "") for key in _SOURCE_FIELDS},
+                           privacy_policy={"allow_direct_fallback": allow_direct})
+
+
+def _cache_context(profile: dict) -> dict:
+    # Legacy sources have no commit identifier. Never store arbitrary profile
+    # fields in the scheduler, even when a saved state was edited by hand.
+    revision = profile.get("cache_revision")
+    return {"cache_tag": hashlib.sha256(str(revision).encode()).hexdigest()} if revision else {}
+
+
+def saved_refresh_health(state: dict, scope: str, *, server_names=(), interval_seconds=3600,
+                         schedule=None) -> dict[str, dict]:
+    """Inspect saved timer targets on a worker, with no node, credential or SSH reads.
+
+    Retry delays are per-source eligibility, not the exact next UI timer. Missing
+    counters are unknown. Acknowledgements describe scheduled work, not a live probe.
+    """
+    if scope not in {"local", "ssh"}:
+        raise ValueError("未知订阅刷新范围")
+    names = ("local",) if scope == "local" else saved_server_names(server_names)
+    if not names:
+        return {}
+    scheduler = _SCHEDULE if schedule is None else schedule
+    active_id = str(state.get("active_profile_id") or "")
+    profiles = state.get("profiles") or {}
+    interested = {}
+    for name in names:
+        routes = (local_proxy._load_local_proxy_routing_preferences_strict() if scope == "local"
+                  else proxy_routing.load_ssh_routes(name))
+        consumer = _consumer_identity(scope, name, routes, active_id)
+        for profile_id in {active_id} | _binding_ids(routes):
+            if profile_id:
+                interested.setdefault(profile_id, []).append(consumer)
+    allow_direct = local_proxy.local_proxy_subscription_direct_fallback_allowed()
+    result = {}
+    for profile_id, consumers in interested.items():
+        profile = profiles.get(profile_id)
+        if isinstance(profile, dict) and str(profile.get("url") or "").strip():
+            key = _schedule_key(profile_id, profile, allow_direct)
+            result[profile_id] = scheduler.health(key, consumers, interval_seconds, **_cache_context(profile))
+    return result
+
+
 def _cached_node_keys(profile: dict) -> set[str]:
     try:
         cached = remote_proxy.load_cached_proxy_subscription(profile)
@@ -191,9 +236,7 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
         interested = [name for name, bound in scopes.items() if profile_id == active_id or profile_id in bound]
         if not interested:
             continue
-        key = make_source_key(profile_id, url=url, source_path=profile.get("source_path", ""),
-                              source_revision=profile.get("source_revision", ""),
-                              privacy_policy={"allow_direct_fallback": allow_direct})
+        key = _schedule_key(profile_id, profile, allow_direct)
         contexts[profile_id] = (key, interested)
         downloads.append(_RefreshDownload(profile_id, profile, url, key, interested, len(downloads) + 1))
 
@@ -239,7 +282,7 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
                     raise RuntimeError("下载后订阅缓存再次更新，已丢弃旧结果")
                 if scheduled:
                     revision = _content_revision(fetched)
-                    version = scheduler.finish_success(token, revision)
+                    version = scheduler.finish_success(token, revision, **_cache_context(current))
                     token = None
                     if version is None:
                         raise RuntimeError("本轮刷新已取消，未采用过期结果")
@@ -282,7 +325,7 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
             outcome = "failed"
             failed_fetch = token is not None
             if token is not None:
-                scheduler.finish_failure(token)
+                scheduler.finish_failure(token, **_cache_context(profile))
             results.pop(profile_id, None)
             result_sources.pop(profile_id, None)
             for available in ready.values():

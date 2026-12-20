@@ -7,6 +7,7 @@ import math
 
 from core import subscription_auto_refresh
 from core.lazy_imports import LazyModule
+from ui.subscription_health import saved_cache_feedback
 
 remote_proxy = LazyModule("core.remote_proxy")
 
@@ -203,6 +204,11 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
                         tab._set_subscription_nodes(results[current_id].nodes, preserve_key=selected)
                     else:
                         tab._set_proxy_subscription_nodes(results[current_id].nodes, preserve_key=selected)
+                    set_cache = getattr(tab, "_set_cache_status" if scope == "local" else "_set_proxy_cache_status", None)
+                    if set_cache:
+                        failed = any(step.get("stage") == "download" and step.get("profile_id") == current_id
+                                     and step.get("outcome") == "failed" for step in (steps or ()))
+                        set_cache(*saved_cache_feedback(results[current_id], failed=failed))
             apply_messages = _feedback_messages(payload.get("apply_messages"))
             warnings = [str(step.get("message") or "") for step in (steps or ()) if step.get("warning")]
             details = list(dict.fromkeys(message for message in [*errors, *warnings, *apply_messages] if message))

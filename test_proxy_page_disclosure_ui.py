@@ -1,6 +1,7 @@
 """Native progressive-disclosure checks using synthetic drafts and no I/O."""
 import os
 from pathlib import Path
+import queue
 import socket
 import time
 
@@ -38,6 +39,8 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
     errors = []
     monkeypatch.setattr(tk_root, "report_callback_exception", lambda *error: errors.append(error))
     window = ctk.CTkToplevel(tk_root)
+    callbacks = queue.SimpleQueue()
+    window._run_on_ui_thread = callbacks.put
     window.title("合成代理页面检查")
     window.geometry("1040x760")
     tab = cls(window)
@@ -99,6 +102,9 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
             ctk.set_widget_scaling(scale)
             settle(tk_root)
             assert not name_entry.winfo_viewable() and not url_entry.winfo_viewable()
+            assert disclosure.health.winfo_viewable()
+            assert disclosure.health.cget("text") == "订阅状态"
+            assert disclosure.health.winfo_rootx() + disclosure.health.winfo_width() <= tab.winfo_rootx() + tab.winfo_width() + 2
             assert all_test.winfo_viewable()
             assert not scoped_test.winfo_viewable()
             assert cancel.winfo_viewable()
@@ -112,6 +118,7 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
             disclosure.toggle.invoke()
             settle(tk_root)
             assert name_entry.winfo_viewable() and url_entry.winfo_viewable()
+            assert disclosure.health.winfo_viewable()
             assert name_entry.get() == "尚未保存的订阅名称"
             assert url_entry.get() == "https://subscription.example.invalid/synthetic"
             assert auto_var.get() and periodic_var.get() and interval.get() == "45"
@@ -133,22 +140,79 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
             settle(tk_root)
         assert editor.get("1.0", "end") == before
         assert calls == ["cancel", "all", "cancel", "all"]
-        disclosure.set_context("")
+        # Exercise the actual button, off-thread read, and delivery through
+        # the same thread-safe queue interface as the real top-level window.
+        from core import remote_proxy, subscription_auto_refresh
+        from ui.dialogs.feedback_detail_dialog import FeedbackDetailDialog
+        monkeypatch.setattr(remote_proxy, "load_proxy_subscription_state", lambda: {"profiles": {}})
+        monkeypatch.setattr(subscription_auto_refresh, "saved_refresh_health", lambda *_a, **_kw: {})
+        disclosure.health.invoke()
+        while tab._reading_subscription_health:
+            callbacks.get(timeout=3)()
         settle(tk_root)
-        assert name_entry.winfo_viewable()  # New subscriptions reveal their editor.
-        assert url_entry.get() == "https://subscription.example.invalid/synthetic"
-        assert not errors
+        [detail] = [widget for widget in window.winfo_children() if isinstance(widget, FeedbackDetailDialog)]
+        expected = "Win11" if kind == "win" else "SSH"
+        assert detail._text.get("1.0", "end").startswith(expected + " 订阅状态")
+        assert "synthetic" not in detail._text.get("1.0", "end")
+        detail.destroy()
+        assert interval.get() == "45" and not errors
         destination = os.environ.get("API_SWITCHER_PROXY_PAGE_CAPTURE_DIR")
         if destination:
             from tools.ui_visual_audit import capture_window_image
             folder = Path(destination).resolve()
             assert (Path(__file__).resolve().parent / "dist") in folder.parents
             folder.mkdir(parents=True, exist_ok=True)
+            canvas = tab._parent_canvas
+            offset = disclosure.health.winfo_rooty() - canvas.winfo_rooty() - 160
+            canvas.yview_moveto(canvas.yview()[0] + offset / canvas.bbox("all")[3])
+            settle(tk_root)
+            capture_window_image(window).save(folder / f"subscription-{kind}-{scale}.png")
+        disclosure.set_context("")
+        settle(tk_root)
+        assert name_entry.winfo_viewable()  # New subscriptions reveal their editor.
+        assert url_entry.get() == "https://subscription.example.invalid/synthetic"
+        assert not errors
+        if destination:
             tab._parent_canvas.yview_moveto(1)
             settle(tk_root)
             capture_window_image(window).save(folder / f"proxy-{kind}-scale-{scale}.png")
     finally:
         window.destroy()
+        ctk.set_widget_scaling(1)
+
+
+@pytest.mark.parametrize("scale", [1, 2.5])
+def test_subscription_health_report_fits_and_can_be_copied(tk_root, scale):
+    from ui.dialogs.feedback_detail_dialog import FeedbackDetailDialog
+    from ui.subscription_health import status_report
+
+    details, level = status_report(
+        [dict(id="a", name="合成家宽", active=True, url="https://example.invalid/a", saved_path="test.yaml",
+              node_count=18, last_fetched_at="2026-09-12T10:05:11",
+              subscription_usage=dict(upload=0, download=3 * 1024**3, total=10 * 1024**3)),
+         dict(id="b", name="合成备用", url="https://example.invalid/b")],
+        {"a": dict(apply_failures=1, apply_retry_seconds=15), "b": dict(fetch_retry_seconds=120)},
+        scope="ssh", enabled=True, interval=60, server_count=2, running=False, deadline=time.monotonic() + 119,
+    )
+    parent = ctk.CTkToplevel(tk_root)
+    try:
+        ctk.set_widget_scaling(scale)
+        parent.geometry("900x650")
+        settle(tk_root)
+        dialog = FeedbackDetailDialog(parent, details, level)
+        settle(tk_root)
+        assert dialog._copy_button.winfo_viewable() and dialog._close_button.winfo_viewable()
+        assert dialog._text.winfo_height() > 120 * dialog._text._get_widget_scaling()
+        assert "剩余 7 GiB" in dialog._text.get("1.0", "end")
+        destination = os.environ.get("API_SWITCHER_PROXY_PAGE_CAPTURE_DIR")
+        if destination:
+            from tools.ui_visual_audit import capture_window_image
+            folder = Path(destination).resolve()
+            assert (Path(__file__).resolve().parent / "dist") in folder.parents
+            folder.mkdir(parents=True, exist_ok=True)
+            capture_window_image(dialog).save(folder / f"subscription-report-{scale}.png")
+    finally:
+        parent.destroy()
         ctk.set_widget_scaling(1)
 
 

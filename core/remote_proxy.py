@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import copy
+from email.message import Message
 from email.utils import parsedate_to_datetime
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 import errno
@@ -36,6 +37,8 @@ from core.proxy_update_result import update_result, with_update_message
 from core.proxy_probe_diagnostics import CORE_DIAGNOSTIC_READER, candidate_failure_details
 from core.redaction import redact_sensitive_text
 from core.subscription_transport import SubscriptionRedirectHandler, subscription_error_message
+from core.subscription_http_cache import conditional_cache, normalize_validator, response_validator
+from core.subscription_usage import normalize_subscription_usage, parse_subscription_usage
 from core.lazy_imports import LazyAttribute, LazyModule
 from core.local_proxy_constants import LOCAL_PROXY_AI_SERVICES, LOCAL_PROXY_BUILTIN_SITES
 
@@ -209,6 +212,7 @@ _PROXY_SUBSCRIPTION_PROFILE_FIELDS = {
     "source_path",
     "saved_path",
     "last_fetched_at",
+    "subscription_usage",
     "node_count",
     "content_type",
     "charset",
@@ -671,11 +675,13 @@ class ProxySubscriptionResult:
     # Set only by a download that committed its own cache. The coordinator
     # can receive the result after a manual refresh has replaced that cache.
     committed_cache_revision: str = field(default="", compare=False, repr=False)
+    subscription_usage: dict[str, int] = field(default_factory=dict, compare=False)
+    not_modified: bool = field(default=False, compare=False)
 
 
 @dataclass
 class _ProxySubscriptionDownloadTrace:
-    """Internal, credential-free transport feedback for one subscription fetch."""
+    """Per-fetch results. Never render transport metadata in warnings."""
 
     recovery_proxy_attempted: bool = False
     recovery_proxy_used: bool = False
@@ -684,6 +690,11 @@ class _ProxySubscriptionDownloadTrace:
     recovery_signatures_attempted: int = 0
     direct_used: bool = False
     system_proxy_used: bool = False
+    cache_profile: dict = field(default_factory=dict, repr=False)
+    http_validator: dict = field(default_factory=dict, repr=False)
+    subscription_usage: dict[str, int] = field(default_factory=dict)
+    validated_nodes: tuple[ProxySubscriptionNode, ...] = field(default=(), repr=False)
+    not_modified: bool = False
 
     def warning(self) -> str:
         if self.system_proxy_used:
@@ -877,6 +888,10 @@ def fetch_proxy_subscription(
     )
 
     download_trace = _ProxySubscriptionDownloadTrace()
+    if persist and initial_profile and initial_profile.get("http_validator"):
+        download_trace.cache_profile = {key: initial_profile.get(key) for key in (
+            "url", "saved_path", "http_validator", "subscription_usage", "content_type", "charset",
+        )}
     try:
         payload, content_type, charset = _download_proxy_subscription(
             request=request,
@@ -893,8 +908,11 @@ def fetch_proxy_subscription(
         raise ValueError(subscription_error_message(exc, url=normalized_url)) from None
     except Exception as exc:
         raise RuntimeError(subscription_error_message(exc, url=normalized_url)) from None
-    text = _decode_subscription_bytes(payload, charset)
-    nodes = parse_proxy_subscription_content(text)
+    # Each route already validates its response before it can win the fallback
+    # chain. Reuse that parse, including for large YAML documents.
+    nodes = download_trace.validated_nodes or parse_proxy_subscription_content(
+        _decode_subscription_bytes(payload, charset)
+    )
     saved_path = (
         _proxy_subscription_cache_path(normalized_url, payload, content_type)
         if persist
@@ -915,6 +933,8 @@ def fetch_proxy_subscription(
                     "url": normalized_url,
                     "saved_path": str(saved_path),
                     "last_fetched_at": fetched_at,
+                    "subscription_usage": download_trace.subscription_usage,
+                    "http_validator": download_trace.http_validator,
                     "cache_revision": uuid.uuid4().hex,
                     "node_count": len(nodes),
                     "content_type": content_type,
@@ -936,6 +956,8 @@ def fetch_proxy_subscription(
         url=normalized_url,
         last_fetched_at=fetched_at,
         committed_cache_revision=profile["cache_revision"] if persist else "",
+        subscription_usage=download_trace.subscription_usage,
+        not_modified=download_trace.not_modified,
         proxy_warning="；".join(
             item
             for item in (
@@ -1128,6 +1150,7 @@ def load_cached_proxy_subscription(state: dict | None = None) -> ProxySubscripti
         saved_path=str(path),
         url=str(state.get("url") or ""),
         last_fetched_at=str(state.get("last_fetched_at") or ""),
+        subscription_usage=normalize_subscription_usage(state.get("subscription_usage")),
     )
 
 
@@ -1400,6 +1423,13 @@ def _persist_proxy_subscription_state(state: dict) -> dict:
             # A unique revision also detects delete/recreate and A -> B -> A
             # edits without invalidating downloads on unrelated UI changes.
             profile["source_revision"] = uuid.uuid4().hex
+            if previous:
+                # A replaced URL may intentionally keep a previous cache as a
+                # fallback. Do not transfer quota or validators to the new URL.
+                profile.pop("http_validator", None)
+                profile.pop("subscription_usage", None)
+                if state.get("active_profile_id") == profile_id:
+                    state.pop("subscription_usage", None)
         elif previous.get("source_revision"):
             profile["source_revision"] = previous["source_revision"]
     state["updated_at"] = _now_iso()
@@ -1461,6 +1491,13 @@ def _normalize_proxy_subscription_profile(profile: dict, fallback_id: str = "") 
     item["source_path"] = str(item.get("source_path") or "").strip()
     item["saved_path"] = str(item.get("saved_path") or "").strip()
     item["last_fetched_at"] = str(item.get("last_fetched_at") or "").strip()
+    for key, clean in (("subscription_usage", normalize_subscription_usage), ("http_validator", normalize_validator)):
+        if key in item:
+            value = clean(item[key]) if url else {}
+            if value:
+                item[key] = value
+            else:
+                del item[key]
     item["content_type"] = str(item.get("content_type") or "").strip()
     item["charset"] = str(item.get("charset") or "utf-8-sig").strip() or "utf-8-sig"
     item["selected_node_key"] = str(item.get("selected_node_key") or "").strip()
@@ -7519,6 +7556,7 @@ def _download_proxy_subscription(
     primary_is_direct = bool(force_direct or (allow_direct_fallback and not proxy_configured))
     direct_recovery_active = False
     trace = download_trace if download_trace is not None else _ProxySubscriptionDownloadTrace()
+    request._subscription_trace = trace
     recovery_discovery_attempted = False
     system_proxy_discovery_attempted = False
     strict_proxy_map: dict[str, str] | None = None
@@ -7815,12 +7853,12 @@ def _open_proxy_subscription_request(
         raise
     with response:
         status = _int_or_default(getattr(response, "status", getattr(response, "code", 200)), 200)
-        if status >= 400:
+        if status == 304 or status >= 400:
             # Keep the status and response headers available to the retry layer.
             # In particular, 429 providers commonly return Retry-After and
             # should not be treated like a permanently invalid subscription.
             raise HTTPError(
-                request.full_url,
+                getattr(response, "url", request.full_url),
                 status,
                 f"订阅服务器返回 HTTP {status}",
                 getattr(response, "headers", None),
@@ -7864,7 +7902,58 @@ def _open_proxy_subscription_request(
             content_encoding=_header_value(headers, "Content-Encoding"),
             max_bytes=limit,
         )
-        return bytes(payload), _response_content_type(headers), _response_charset(headers) or "utf-8"
+        payload = bytes(payload)
+        request._subscription_usage = _response_subscription_usage(headers)
+        request._http_validator = response_validator(
+            request.full_url, request.get_header("User-agent", ""), getattr(response, "url", ""), headers, payload,
+        ) if status == 200 else {}
+        return payload, _response_content_type(headers), _response_charset(headers) or "utf-8"
+
+
+def _response_subscription_usage(headers):
+    try:
+        get_all = getattr(headers, "get_all", None)
+        if callable(get_all):
+            values = get_all("Subscription-Userinfo") or ()
+            if values:
+                return parse_subscription_usage(";".join(str(item) for item in values))
+        return parse_subscription_usage(_header_value(headers, "Subscription-Userinfo"))
+    except (AttributeError, TypeError, ValueError):
+        return {}  # Optional counters must never invalidate a usable body.
+
+
+def _reuse_validated_subscription(profile, request, cached, response, trace):
+    """Treat 304 as success only for the representation that made this request."""
+    etag, payload = cached
+    url = request.full_url
+    headers = response.headers or {}
+    if response.url != url:
+        return None
+    # A 304 may omit validators but may also change Vary or prohibit reuse.
+    policy = Message()
+    try:
+        for name, value in headers.items():
+            if name.lower() in {"vary", "cache-control", "etag"}:
+                policy[name] = value
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if "ETag" not in policy:
+        policy["ETag"] = etag
+    validator = response_validator(url, request.get_header("User-agent", ""), url, policy, payload)
+    if not validator or validator["etag"] != etag:
+        return None
+    charset = profile.get("charset") or "utf-8"
+    try:
+        nodes = parse_proxy_subscription_content(_decode_subscription_bytes(payload, charset))
+    except Exception:
+        return None  # As with a failed 200 parse, try the next usable response.
+    trace.subscription_usage = (_response_subscription_usage(headers)
+                                if _header_value(headers, "Subscription-Userinfo")
+                                else normalize_subscription_usage(profile.get("subscription_usage")))
+    trace.validated_nodes = nodes
+    trace.http_validator = validator
+    trace.not_modified = True
+    return payload, profile.get("content_type") or "", charset
 
 
 def _open_validated_proxy_subscription_request(
@@ -7878,18 +7967,38 @@ def _open_validated_proxy_subscription_request(
 ) -> tuple[bytes, str, str]:
     """Download and reject HTTP-200 block/error pages before route fallback ends."""
 
-    result = _open_proxy_subscription_request(
-        request,
-        timeout=timeout,
-        deadline=deadline,
-        max_bytes=max_bytes,
-        direct=direct,
-        proxy_map=proxy_map,
-    )
+    trace = getattr(request, "_subscription_trace", None)
+    options = dict(timeout=timeout, deadline=deadline, max_bytes=max_bytes, direct=direct, proxy_map=proxy_map)
+    cached = None
+    if trace and trace.cache_profile:
+        agent = request.get_header("User-agent", "")
+        cached = conditional_cache(trace.cache_profile, request.full_url, agent,
+                                   _proxy_subscription_dir(), _normalize_subscription_max_bytes(max_bytes))
+    if cached:
+        # Never attach the validator to the template shared by retries or
+        # redirects. A 412 or unusable 304 gets a normal GET on the SAME route.
+        conditional = _proxy_subscription_request_with_user_agent(request, agent)
+        conditional.add_unredirected_header("If-None-Match", cached[0])
+        end = deadline if deadline is not None else time.monotonic() + timeout
+        try:
+            result = _open_proxy_subscription_request(conditional, **options)
+            request = conditional
+        except HTTPError as exc:
+            if exc.code not in (304, 400, 412, 428):
+                raise
+            if exc.code == 304:
+                reused = _reuse_validated_subscription(trace.cache_profile, conditional, cached, exc, trace)
+                if reused is not None:
+                    return reused
+            trace.cache_profile = {}
+            options.update(timeout=min(timeout, _subscription_request_timeout(end)), deadline=end)
+            result = _open_proxy_subscription_request(request, **options)
+    else:
+        result = _open_proxy_subscription_request(request, **options)
     payload, content_type, charset = result
     text = _decode_subscription_bytes(payload, charset)
     try:
-        parse_proxy_subscription_content(text)
+        nodes = parse_proxy_subscription_content(text)
     except Exception as exc:
         normalized_type = str(content_type or "").casefold()
         prefix = text.lstrip()[:256].casefold()
@@ -7913,6 +8022,10 @@ def _open_validated_proxy_subscription_request(
         else:
             message = str(exc).strip() or "订阅内容无法识别"
         raise _ProxySubscriptionPayloadError(message) from exc
+    if trace is not None:
+        trace.validated_nodes = nodes
+        trace.subscription_usage = getattr(request, "_subscription_usage", {})
+        trace.http_validator = getattr(request, "_http_validator", {})
     return result
 
 
@@ -8020,12 +8133,14 @@ def _proxy_subscription_request_with_user_agent(
 ) -> urlrequest.Request:
     headers = dict(request.header_items())
     headers["User-Agent"] = str(user_agent or PROXY_SUBSCRIPTION_USER_AGENTS[0])
-    return urlrequest.Request(
+    clone = urlrequest.Request(
         request.full_url,
         data=request.data,
         headers=headers,
         method=request.get_method(),
     )
+    clone._subscription_trace = getattr(request, "_subscription_trace", None)
+    return clone
 
 
 def _proxy_subscription_user_agents_for_request(
@@ -8793,6 +8908,12 @@ def _commit_proxy_subscription_cache_and_state(
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_existed = cache_path.is_file()
     previous_payload = cache_path.read_bytes() if cache_existed else None
+    if previous_payload == payload and not cache_path.is_symlink():
+        # Still commit the new verification time, revision and counters. No
+        # need to invalidate the parsed-node cache or rewrite the same YAML.
+        persisted_state = _persist_proxy_subscription_state(state)
+        _prune_unreferenced_proxy_subscription_caches(persisted_state)
+        return
     _write_proxy_subscription_cache(cache_path, payload)
     try:
         persisted_state = _persist_proxy_subscription_state(state)

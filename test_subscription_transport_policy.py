@@ -52,6 +52,15 @@ def test_relative_signed_redirect_is_preserved_without_draining_body():
     assert response.closed
 
 
+@pytest.mark.parametrize("target", ["/next", "https://other.example.test/next"])
+def test_redirect_drops_validator_for_previous_resource(target):
+    _result, calls, _response = _redirect(
+        "https://subscription.example.test/old", target,
+        request_headers={"If-None-Match": '"synthetic-test"'},
+    )
+    assert calls[0][0].get_header("If-none-match") is None
+
+
 def test_cross_origin_does_not_forward_credentials():
     _result, calls, _response = _redirect(
         "https://subscription.example.test/old", "https://other.example.test/new",

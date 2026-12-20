@@ -78,6 +78,7 @@ class SubscriptionRedirectHandler(urlrequest.HTTPRedirectHandler):
             visited[target] = visited.get(target, 0) + 1
             new.redirect_dict = visited
             new.remove_header("Proxy-authorization")
+            new.remove_header("If-none-match")
             if target_origin != original_origin:
                 for name in ("Authorization", "Cookie"):
                     new.remove_header(name)
