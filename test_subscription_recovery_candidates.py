@@ -356,7 +356,7 @@ def test_real_core_recovers_from_one_incompatible_cached_node():
     good = _node("loopback-one", server="127.0.0.1") | {"port": 9}
     other = _node("loopback-two", server="127.0.0.1") | {"port": 19}
     directories_before = set(local_proxy._ISOLATED_MIHOMO_DIRECTORIES)
-    processes_before = set(local_proxy._ISOLATED_MIHOMO_PROCESSES)
+    processes_before = dict(local_proxy._ISOLATED_MIHOMO_PROCESSES)
 
     # Startup/config compatibility only: no outbound request, DNS resolution,
     # live proxy integration, or developer subscription is involved.

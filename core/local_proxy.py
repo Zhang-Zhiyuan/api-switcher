@@ -134,7 +134,7 @@ _LOCAL_PROXY_STATE_LOCK = threading.RLock()
 _LOCAL_PROXY_STATE_CACHE: dict | None = None
 _LOCAL_PROXY_STATE_CACHE_SIGNATURE: tuple[str, int | None, int | None, str] | None = None
 _ISOLATED_MIHOMO_LOCK = threading.RLock()
-_ISOLATED_MIHOMO_PROCESSES: set[object] = set()
+_ISOLATED_MIHOMO_PROCESSES: dict[object, Path] = {}
 _ISOLATED_MIHOMO_DIRECTORIES: set[Path] = set()
 _ISOLATED_MIHOMO_SHUTTING_DOWN = threading.Event()
 _MIHOMO_BINARY_LOCK = threading.RLock()
@@ -3578,12 +3578,27 @@ def measure_proxy_node_data_plane_latencies(
             attempts=attempts,
         )
 
+    cleanup_errors = []
+    stop_launches = threading.Event()
+
+    def guarded_measure(key, item):
+        if stop_launches.is_set():
+            raise RuntimeError("临时内核清理失败，已停止后续检测")
+        try:
+            return measure(key, item)
+        except IsolatedMihomoCleanupError as exc:
+            # Stop here, before this worker can take the next queued node.
+            # Waiting for the main thread to collect the future is too late.
+            stop_launches.set()
+            cleanup_errors.append(exc)
+            raise
+
     futures = {}
     try:
         with ThreadPoolExecutor(max_workers=min(len(items), max(1, min(4, int(max_workers))))) as executor:
             for key, item in items.items():
                 try:
-                    futures[executor.submit(measure, key, item)] = key
+                    futures[executor.submit(guarded_measure, key, item)] = key
                 except Exception as exc:
                     publish(key, failure(key, exc))
             for future in as_completed(futures):
@@ -3607,6 +3622,10 @@ def measure_proxy_node_data_plane_latencies(
         for key in items:
             if key not in results:
                 publish(key, failure(key, exc))
+    if cleanup_errors:
+        # Progress already delivered the other nodes. Do not launch the next
+        # fallback batch or AI verification after a failed teardown.
+        raise cleanup_errors[0]
     return results
 
 
@@ -3617,8 +3636,8 @@ class _IsolatedMihomoBatchSession:
     route_names: tuple[str, ...]
 
 
-class _IsolatedMihomoBatchCleanupError(RuntimeError):
-    pass
+class IsolatedMihomoCleanupError(RuntimeError):
+    """A temporary core or its private working directory could not be reclaimed."""
 
 
 class _IsolatedMihomoProbeFailed(RuntimeError):
@@ -3716,7 +3735,7 @@ def _isolated_mihomo_batch_session(binary_path: Path, proxy_nodes, *, cancel_eve
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            _ISOLATED_MIHOMO_PROCESSES.add(process)
+            _ISOLATED_MIHOMO_PROCESSES[process] = probe_dir
         try:
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
@@ -3736,18 +3755,9 @@ def _isolated_mihomo_batch_session(binary_path: Path, proxy_nodes, *, cancel_eve
             yield session
         finally:
             if not _terminate_isolated_mihomo_process(process):
-                raise _IsolatedMihomoBatchCleanupError("临时 mihomo 无法确认已退出，凭据目录暂未删除")
+                raise IsolatedMihomoCleanupError("临时 mihomo 无法确认已退出，凭据目录暂未删除")
     finally:
-        with _ISOLATED_MIHOMO_LOCK:
-            if process is not None and process.poll() is not None:
-                _ISOLATED_MIHOMO_PROCESSES.discard(process)
-        if process is None or process.poll() is not None:
-            removed = _remove_isolated_mihomo_directory(probe_dir)
-            with _ISOLATED_MIHOMO_LOCK:
-                if removed:
-                    _ISOLATED_MIHOMO_DIRECTORIES.discard(probe_dir)
-            if not removed:
-                raise _IsolatedMihomoBatchCleanupError("临时 mihomo 已退出，但凭据目录清理失败；应用退出时会再次清理")
+        _release_isolated_mihomo_directory(process, probe_dir)
 
 
 def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, max_workers,
@@ -3765,14 +3775,14 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
 
     fallback_cancel = FallbackCancellation()
 
-    def failure(key, error, *, incomplete=True):
+    def failure(key, error, *, failed_attempt=0):
         # No controller response bodies, credentials or subscription URLs are
         # included. Connection details from normalizers are not needed here.
         detail = str(error).strip() or type(error).__name__
         was_cancelled = detail == "检测已取消"
-        return remote_proxy.ProxyNodeLatencyResult(key, False, attempts=0 if was_cancelled or incomplete else attempts,
+        return remote_proxy.ProxyNodeLatencyResult(key, False, attempts=0 if was_cancelled else failed_attempt,
                                                    cancelled=was_cancelled,
-                                                   incomplete=incomplete and not was_cancelled,
+                                                   incomplete=not failed_attempt and not was_cancelled,
                                                    detail="HTTPS 快测失败: " + detail.splitlines()[0][:140])
 
     def publish(key, result):
@@ -3784,6 +3794,11 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
                 progress_callback(len(results), len(items), results[key])
             except Exception:
                 pass
+
+    def report_stopped():
+        for key in items:
+            if key not in results:
+                publish(key, failure(key, "临时内核清理失败，已停止后续检测"))
 
     connections = {}
     for key, item in items.items():
@@ -3817,7 +3832,7 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
             except Exception as exc:
                 return failure(
                     key, "检测已取消" if cancelled() else exc,
-                    incomplete=not isinstance(exc, _IsolatedMihomoProbeFailed),
+                    failed_attempt=_attempt + 1 if isinstance(exc, _IsolatedMihomoProbeFailed) else 0,
                 )
         return remote_proxy.ProxyNodeLatencyResult(
             key, True, latency_ms=sorted(delays)[len(delays) // 2], attempts=attempts,
@@ -3857,9 +3872,10 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
                         for key in entry["keys"]:
                             publish(key, result)
         except Exception as exc:
-            if isinstance(exc, _IsolatedMihomoBatchCleanupError):
+            if isinstance(exc, IsolatedMihomoCleanupError):
                 # A cleanup failure must remain visible, even when probes
                 # already published their results before teardown.
+                report_stopped()
                 raise
             if not started and not cancelled():
                 # One unsupported/bad node must not prevent every valid node
@@ -3886,10 +3902,14 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
                     for key in aliases.get(result.node_key, ()):
                         publish(key, result)
 
-                fallback = measure_proxy_node_data_plane_latencies(
-                    pending, timeout=timeout, attempts=attempts, max_workers=min(4, max_workers),
-                    cancel_event=fallback_cancel, progress_callback=fallback_progress,
-                )
+                try:
+                    fallback = measure_proxy_node_data_plane_latencies(
+                        pending, timeout=timeout, attempts=attempts, max_workers=min(4, max_workers),
+                        cancel_event=fallback_cancel, progress_callback=fallback_progress,
+                    )
+                except IsolatedMihomoCleanupError:
+                    report_stopped()
+                    raise
                 for entry in batch:
                     first = entry["keys"][0]
                     for key in entry["keys"]:
@@ -3992,6 +4012,8 @@ def select_stable_local_proxy_node(
                     rounds=rounds,
                     timeout=timeout,
                 )
+        except IsolatedMihomoCleanupError:
+            raise
         except Exception as exc:
             result = LocalProxyNodeStabilityResult(
                 node_key=key,
@@ -4036,6 +4058,8 @@ def select_stable_local_proxy_node(
                     session.proxy_url,
                     timeout=timeout,
                 )
+        except IsolatedMihomoCleanupError:
+            raise
         except Exception as exc:
             deep = LocalProxyDeepTransportProbeResult(
                 ok=False,
@@ -4485,7 +4509,7 @@ def _isolated_mihomo_session(
                 stderr=subprocess.DEVNULL,
                 creationflags=creationflags,
             )
-            _ISOLATED_MIHOMO_PROCESSES.add(process)
+            _ISOLATED_MIHOMO_PROCESSES[process] = probe_dir
         try:
             while time.monotonic() < startup_deadline:
                 if process.poll() is not None:
@@ -4510,20 +4534,9 @@ def _isolated_mihomo_session(
             )
         finally:
             if not _terminate_isolated_mihomo_process(process):
-                raise RuntimeError("临时 mihomo 无法确认已退出，凭据目录暂未删除")
+                raise IsolatedMihomoCleanupError("临时 mihomo 无法确认已退出，凭据目录暂未删除")
     finally:
-        with _ISOLATED_MIHOMO_LOCK:
-            if process is not None and process.poll() is not None:
-                _ISOLATED_MIHOMO_PROCESSES.discard(process)
-        if process is None or process.poll() is not None:
-            removed = _remove_isolated_mihomo_directory(probe_dir)
-            with _ISOLATED_MIHOMO_LOCK:
-                if removed:
-                    _ISOLATED_MIHOMO_DIRECTORIES.discard(probe_dir)
-            if not removed:
-                raise RuntimeError(
-                    "临时 mihomo 已退出，但凭据目录清理失败；应用退出时会再次清理"
-                )
+        _release_isolated_mihomo_directory(process, probe_dir)
 
 
 def _build_isolated_mihomo_probe_config(
@@ -4631,24 +4644,38 @@ def _remove_isolated_mihomo_directory(directory: Path, *, attempts: int = 3) -> 
     return not directory.exists()
 
 
+def _release_isolated_mihomo_directory(process, directory: Path) -> None:
+    with _ISOLATED_MIHOMO_LOCK:
+        if process is not None:
+            if process.poll() is None:
+                return  # Shutdown will retry termination before touching this directory.
+            _ISOLATED_MIHOMO_PROCESSES.pop(process, None)
+    if not _remove_isolated_mihomo_directory(directory):
+        raise IsolatedMihomoCleanupError("临时 mihomo 已退出，但凭据目录清理失败；应用退出时会再次清理")
+    with _ISOLATED_MIHOMO_LOCK:
+        _ISOLATED_MIHOMO_DIRECTORIES.discard(directory)
+
+
 def cleanup_isolated_mihomo_sessions_for_shutdown() -> None:
     """Cancel future probe candidates and synchronously reap disposable mihomo."""
 
     with _ISOLATED_MIHOMO_LOCK:
         _ISOLATED_MIHOMO_SHUTTING_DOWN.set()
-        processes = tuple(_ISOLATED_MIHOMO_PROCESSES)
+        processes = dict(_ISOLATED_MIHOMO_PROCESSES)
         directories = tuple(_ISOLATED_MIHOMO_DIRECTORIES)
     for process in processes:
         _terminate_isolated_mihomo_process(process, timeout_seconds=1.5)
-    any_process_alive = any(process.poll() is None for process in processes)
+    # One stuck process must not retain other sessions' credential files.
+    active_dirs = {directory for process, directory in processes.items() if process.poll() is None}
     removed_directories = {
         directory
         for directory in directories
-        if not any_process_alive and _remove_isolated_mihomo_directory(directory)
+        if directory not in active_dirs and _remove_isolated_mihomo_directory(directory)
     }
     with _ISOLATED_MIHOMO_LOCK:
-        stopped = {process for process in _ISOLATED_MIHOMO_PROCESSES if process.poll() is not None}
-        _ISOLATED_MIHOMO_PROCESSES.difference_update(stopped)
+        for process in processes:
+            if process.poll() is not None:
+                _ISOLATED_MIHOMO_PROCESSES.pop(process, None)
         _ISOLATED_MIHOMO_DIRECTORIES.difference_update(removed_directories)
         missing_directories = {
             directory

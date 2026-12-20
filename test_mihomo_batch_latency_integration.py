@@ -75,10 +75,20 @@ def binary_path():
     return binary
 
 
+def assert_complete_progress(nodes, reports, results):
+    keys = [remote_proxy.proxy_subscription_node_key(item) for item in nodes]
+    assert len(set(keys)) == len(nodes)
+    assert set(results) == set(keys)
+    assert [done for done, _, _ in reports] == list(range(1, len(keys) + 1))
+    assert all(total == len(keys) for _, total, _ in reports)
+    assert Counter(value.node_key for _, _, value in reports) == Counter(keys)
+    assert all(results[value.node_key] == value for _, _, value in reports)
+
+
 def test_real_batch_alias_probes_are_authenticated_and_never_select_direct(monkeypatch):
     binary = binary_path()
     monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_SHUTTING_DOWN", threading.Event())
-    before_processes = set(local_proxy._ISOLATED_MIHOMO_PROCESSES)
+    before_processes = dict(local_proxy._ISOLATED_MIHOMO_PROCESSES)
     before_directories = set(local_proxy._ISOLATED_MIHOMO_DIRECTORIES)
     with ExitStack() as stack:
         upstreams = [LoopbackProxy(stack) for _ in range(6)]
@@ -179,17 +189,76 @@ def test_real_batch_reduces_core_startups_for_full_node_list(monkeypatch):
             for key, result in baseline.items() if not result.ok
         }
         assert baseline_starts == len(nodes)
+        baseline_hits = [sum(proxy.hits.values()) for proxy in upstreams]
+        assert all(baseline_hits)
+        reports = []
         started = time.monotonic()
-        quick = local_proxy.measure_proxy_node_data_plane_latencies(nodes, quick=True, attempts=1, max_workers=16)
+        quick = local_proxy.measure_proxy_node_data_plane_latencies(
+            nodes, quick=True, attempts=1, max_workers=16, progress_callback=lambda *args: reports.append(args),
+        )
         quick_seconds = time.monotonic() - started
         assert len(starts) - baseline_starts == 1, "quick mode must not silently use the per-node fallback"
         assert set(quick) == set(baseline)
+        assert_complete_progress(nodes, reports, quick)
         assert all(result.ok for result in quick.values()), {
             key: (result.detail, result.incomplete, result.cancelled)
             for key, result in quick.items() if not result.ok
         }
-        assert all(proxy.hits for proxy in upstreams)
+        assert all(sum(proxy.hits.values()) > before for proxy, before in zip(upstreams, baseline_hits))
         assert not sentinel.hits
         # Do not encode a flaky wall-time ratio as a correctness assertion.
         print(f"\nloopback 24-node probe: legacy={old_seconds:.3f}s/24 cores, "
               f"quick={quick_seconds:.3f}s/1 core, speedup={old_seconds / quick_seconds:.2f}x")
+
+
+def test_real_quick_crosses_batch_boundary_with_aliases_and_refused_upstream(monkeypatch):
+    binary = binary_path()
+    monkeypatch.setattr(local_proxy, "_ensure_local_dirs", lambda: None)
+    monkeypatch.setattr(local_proxy, "_ensure_mihomo_binary", lambda: binary)
+    monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_SHUTTING_DOWN", threading.Event())
+    monkeypatch.setattr(local_proxy, "_isolated_mihomo_session",
+                        lambda *a, **kw: pytest.fail("must not fall back to individual cores"))
+    before_processes = dict(local_proxy._ISOLATED_MIHOMO_PROCESSES)
+    before_directories = set(local_proxy._ISOLATED_MIHOMO_DIRECTORIES)
+    open_batch = local_proxy._isolated_mihomo_batch_session
+    probe = local_proxy._probe_isolated_mihomo_batch_delay
+    batches, reports = [], []
+
+    def tracked_batch(binary_path, candidates, **kwargs):
+        batches.append(len(candidates))
+        return open_batch(binary_path, candidates, **kwargs)
+
+    monkeypatch.setattr(local_proxy, "_isolated_mihomo_batch_session", tracked_batch)
+    with ExitStack() as stack:
+        upstreams = [LoopbackProxy(stack) for _ in range(65)]
+        sentinel = LoopbackProxy(stack)
+        url = f"http://127.0.0.1:{sentinel.server.server_port}/health"
+        monkeypatch.setattr(local_proxy, "_probe_isolated_mihomo_batch_delay",
+                            lambda session, name, timeout: probe(session, name, timeout, probe_url=url))
+        # Keep the port bound but not listening so another process cannot take it.
+        closed = stack.enter_context(socket.socket())
+        closed.bind(("127.0.0.1", 0))
+        dead = {**upstreams[0].node, "port": closed.getsockname()[1]}
+        endpoints = [upstream.node for upstream in upstreams]
+        endpoints.insert(63, dead)
+        endpoints.extend([endpoints[0], dead])  # Aliases after the 64th unique connection.
+        nodes = [remote_proxy.ProxySubscriptionNode(i, {**endpoint, "name": f"node-{i}"})
+                 for i, endpoint in enumerate(endpoints)]
+        results = local_proxy.measure_proxy_node_data_plane_latencies(
+            nodes, quick=True, attempts=1, max_workers=16, progress_callback=lambda *args: reports.append(args),
+        )
+        assert batches == [64, 2]
+        assert_complete_progress(nodes, reports, results)
+        values = [results[remote_proxy.proxy_subscription_node_key(item)] for item in nodes]
+        for index, value in enumerate(values):
+            if index in (63, len(nodes) - 1):
+                assert remote_proxy.proxy_node_latency_explicitly_unreachable(value), value
+            else:
+                assert remote_proxy.proxy_node_latency_ok(value), value
+        assert values[-2].measured_at == values[0].measured_at
+        assert values[-2].latency_ms == values[0].latency_ms
+        assert values[-1].measured_at == values[63].measured_at
+        assert all(upstream.hits for upstream in upstreams)
+        assert not sentinel.hits
+    assert local_proxy._ISOLATED_MIHOMO_PROCESSES == before_processes
+    assert local_proxy._ISOLATED_MIHOMO_DIRECTORIES == before_directories

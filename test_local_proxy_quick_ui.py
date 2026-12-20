@@ -576,6 +576,22 @@ def test_resource_cleanup_error_is_visible_even_after_all_results_returned(quick
     assert "可连 2，失败 0，取消 0" in calls.status[-1][0]
 
 
+def test_stability_saves_completed_probes_but_stops_after_core_cleanup_failure(quick_tab, monkeypatch):
+    tab, calls = quick_tab
+    tab._quality_results = {}
+
+    def failed_cleanup(items, **kwargs):
+        kwargs["progress_callback"](1, 1, result(items[0]))
+        raise local_proxy.IsolatedMihomoCleanupError("临时内核清理失败")
+
+    monkeypatch.setattr(local_proxy, "measure_proxy_node_data_plane_latencies", failed_cleanup)
+    tab._verify_subscription_stability()
+    flush(calls)
+    assert not tab._busy and len(calls.saved[0][0]) == 2
+    assert all(value.ok for value in calls.saved[0][0].values())
+    assert calls.status[-1][1] == "warning" and "临时内核清理失败" in calls.status[-1][0]
+
+
 @pytest.mark.parametrize("stages,feedback", [
     ((), "没有符合条件的候选节点"),
     (("short", "short"), "AI 短测 0/2，长传输未执行，压缩预检未执行"),

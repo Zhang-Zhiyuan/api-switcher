@@ -174,6 +174,23 @@ def test_cancellation_during_inflight_failure_does_not_mark_node_unreachable(mon
     assert result.cancelled and not remote_proxy.proxy_node_latency_explicitly_unreachable(result)
 
 
+@pytest.mark.parametrize("fail_on", (1, 2, 3))
+def test_quick_rejection_reports_only_attempts_actually_made(monkeypatch, fail_on):
+    fake_batches(monkeypatch)
+    calls = []
+
+    def probe(*_args):
+        calls.append(True)
+        if len(calls) == fail_on:
+            raise local_proxy._IsolatedMihomoProbeFailed("expected HTTP 204")
+        return 15
+
+    monkeypatch.setattr(local_proxy, "_probe_isolated_mihomo_batch_delay", probe)
+    value = local_proxy.measure_proxy_node_data_plane_latencies([node(0)], quick=True, attempts=3)["key-0"]
+    assert remote_proxy.proxy_node_latency_explicitly_unreachable(value)
+    assert value.attempts == len(calls) == fail_on
+
+
 def test_single_node_delay_failure_does_not_erase_peers(monkeypatch):
     fake_batches(monkeypatch)
 
@@ -374,6 +391,71 @@ def test_cancel_during_failed_batch_does_not_launch_later_batches(monkeypatch, c
     assert sum(result.cancelled for result in results.values()) == 130 - completed
 
 
+@pytest.mark.parametrize("quick", [False, True])
+def test_individual_cleanup_error_stops_queued_launches_and_future_batches(monkeypatch, quick):
+    basics(monkeypatch)
+    batches, sessions, reports = [], [], []
+
+    @contextmanager
+    def unsupported(_binary, candidates, **kwargs):
+        batches.append(len(candidates))
+        raise RuntimeError("unsupported batch")
+        yield  # pragma: no cover
+
+    @contextmanager
+    def session(_binary, candidate):
+        sessions.append(candidate["name"])
+        yield SimpleNamespace(proxy_url="http://127.0.0.1:1")
+        if len(sessions) == 2:
+            raise local_proxy.IsolatedMihomoCleanupError("synthetic teardown failure")
+
+    monkeypatch.setattr(local_proxy, "_isolated_mihomo_batch_session", unsupported)
+    monkeypatch.setattr(local_proxy, "_isolated_mihomo_session", session)
+    monkeypatch.setattr(local_proxy, "_probe_ai_url_through_explicit_http_proxy",
+                        lambda *_: local_proxy.LocalAIProxyProbeResult("synthetic", True, elapsed_ms=11))
+    with pytest.raises(local_proxy.IsolatedMihomoCleanupError, match="synthetic teardown failure"):
+        local_proxy.measure_proxy_node_data_plane_latencies(
+            [node(i) for i in range(65)], quick=quick, attempts=1, max_workers=1,
+            progress_callback=lambda *args: reports.append(args),
+        )
+    assert batches == ([64] if quick else [])
+    assert sessions == ["node-0", "node-1"]
+    values = {result.node_key: result for _, _, result in reports}
+    assert len(values) == len(reports) == 65 and all(total == 65 for _, total, _ in reports)
+    assert values.pop("key-0").ok
+    assert all(value.incomplete and not value.cancelled and not value.ok for value in values.values())
+
+
+def test_shutdown_releases_only_directories_whose_cores_have_exited(monkeypatch, tmp_path):
+    basics(monkeypatch)
+    stopped, running, retry = (tmp_path / key for key in ("stopped", "running", "retry"))
+    for directory in (stopped, running, retry):
+        directory.mkdir()
+        (directory / "config.yaml").write_text("synthetic", encoding="utf-8")
+
+    class Process:
+        def __init__(self, code):
+            self.code = code
+
+        def poll(self):
+            return self.code
+
+    first, second = Process(0), Process(None)
+    monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_PROCESSES", {first: stopped, second: running})
+    monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_DIRECTORIES", {stopped, running, retry})
+    monkeypatch.setattr(local_proxy, "_terminate_isolated_mihomo_process",
+                        lambda proc, **kw: proc.poll() is not None)
+    local_proxy.cleanup_isolated_mihomo_sessions_for_shutdown()
+    assert not stopped.exists() and not retry.exists()
+    assert (running / "config.yaml").is_file()
+    assert local_proxy._ISOLATED_MIHOMO_PROCESSES == {second: running}
+    assert local_proxy._ISOLATED_MIHOMO_DIRECTORIES == {running}
+    second.code = 0
+    local_proxy.cleanup_isolated_mihomo_sessions_for_shutdown()
+    assert not running.exists()
+    assert not local_proxy._ISOLATED_MIHOMO_DIRECTORIES and not local_proxy._ISOLATED_MIHOMO_PROCESSES
+
+
 def test_failed_batch_startup_cleanup_error_never_launches_fallback_or_later_batches(monkeypatch):
     basics(monkeypatch)
     starts = []
@@ -381,12 +463,12 @@ def test_failed_batch_startup_cleanup_error_never_launches_fallback_or_later_bat
     @contextmanager
     def broken(*_args, **_kwargs):
         starts.append(True)
-        raise local_proxy._IsolatedMihomoBatchCleanupError("synthetic startup cleanup failed")
+        raise local_proxy.IsolatedMihomoCleanupError("synthetic startup cleanup failed")
         yield  # pragma: no cover
 
     monkeypatch.setattr(local_proxy, "_isolated_mihomo_batch_session", broken)
     monkeypatch.setattr(local_proxy, "_isolated_mihomo_session", lambda *_: pytest.fail("cleanup must not be hidden"))
-    with pytest.raises(local_proxy._IsolatedMihomoBatchCleanupError, match="startup cleanup failed"):
+    with pytest.raises(local_proxy.IsolatedMihomoCleanupError, match="startup cleanup failed"):
         local_proxy.measure_proxy_node_data_plane_latencies([node(i) for i in range(130)], quick=True)
     assert len(starts) == 1
 
@@ -397,11 +479,11 @@ def test_cleanup_failure_is_not_swallowed_after_successful_batch_probes(monkeypa
     @contextmanager
     def session(*_args, **_kwargs):
         yield local_proxy._IsolatedMihomoBatchSession(1234, "synthetic", ("one",))
-        raise local_proxy._IsolatedMihomoBatchCleanupError("synthetic cleanup failed")
+        raise local_proxy.IsolatedMihomoCleanupError("synthetic cleanup failed")
 
     monkeypatch.setattr(local_proxy, "_isolated_mihomo_batch_session", session)
     monkeypatch.setattr(local_proxy, "_probe_isolated_mihomo_batch_delay", lambda *_: 21)
-    with pytest.raises(local_proxy._IsolatedMihomoBatchCleanupError, match="cleanup failed"):
+    with pytest.raises(local_proxy.IsolatedMihomoCleanupError, match="cleanup failed"):
         local_proxy.measure_proxy_node_data_plane_latencies([node(1)], quick=True)
 
 
@@ -510,7 +592,7 @@ def test_batch_process_and_secret_directory_cleanup(monkeypatch, tmp_path, stage
     created = {}
     event = threading.Event()
     monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_DIRECTORIES", set())
-    monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_PROCESSES", set())
+    monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_PROCESSES", {})
     monkeypatch.setattr(local_proxy, "_select_isolated_mihomo_ports", lambda **_: (1234, 1235))
     monkeypatch.setattr(local_proxy, "_is_port_listening", lambda _: True)
 

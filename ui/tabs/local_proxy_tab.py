@@ -3974,8 +3974,10 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
 
         def run():
             group_errors = []
+            cleanup_error = None
 
             def measure_group(items, action, label):
+                nonlocal cleanup_error
                 try:
                     returned = action() or {}
                     with result_lock:
@@ -3983,6 +3985,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                             if key in scope_keys:
                                 results.setdefault(key, result)
                 except Exception as exc:
+                    if isinstance(exc, local_proxy.IsolatedMihomoCleanupError):
+                        cleanup_error = exc
                     detail = (str(exc).strip() or type(exc).__name__).splitlines()[0][:140]
                     group_errors.append(f"{label}检测任务失败: {detail}")
                     with result_lock:
@@ -4073,8 +4077,10 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                             "结果已显示，正在对有限候选进行 AI 稳定性验证，不代表其余节点未测。"
                         )
 
-                self._run_on_ui_thread(show_connectivity_results)
                 try:
+                    if cleanup_error:
+                        raise cleanup_error
+                    self._run_on_ui_thread(show_connectivity_results)
                     stable_node, stability_results = local_proxy.select_stable_local_proxy_node(
                         scope_nodes,
                         results,

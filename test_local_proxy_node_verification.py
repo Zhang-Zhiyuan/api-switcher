@@ -60,6 +60,33 @@ def _deep_transport(ok: bool = True, detail: str = ""):
     )
 
 
+@pytest.mark.parametrize("stage", ["short", "deep"])
+def test_failed_teardown_stops_remaining_stability_candidates(monkeypatch, stage):
+    items = [_node(i, f"美国-{i}", f"test-{i}.example.test") for i in range(2)]
+    by_key = {remote_proxy.proxy_subscription_node_key(item): item for item in items}
+    latencies = {key: _latency(item, item.index + 10) for key, item in by_key.items()}
+    fail_at = 1 if stage == "short" else len(items) + 1
+    sessions = []
+
+    @contextmanager
+    def session(_binary, candidate):
+        sessions.append(candidate)
+        yield SimpleNamespace(proxy_url="http://127.0.0.1:1")
+        if len(sessions) == fail_at:
+            raise local_proxy.IsolatedMihomoCleanupError("synthetic teardown failure")
+
+    monkeypatch.setattr(local_proxy, "_ensure_local_dirs", lambda: None)
+    monkeypatch.setattr(local_proxy, "_ensure_mihomo_binary", lambda: Path("mihomo.exe"))
+    monkeypatch.setattr(local_proxy, "_isolated_mihomo_session", session)
+    monkeypatch.setattr(local_proxy, "_probe_local_proxy_node_stability",
+                        lambda url, key, **kw: _stability(by_key[key], True))
+    monkeypatch.setattr(local_proxy, "_probe_local_proxy_node_deep_transport",
+                        lambda *_a, **kw: _deep_transport(True))
+    with pytest.raises(local_proxy.IsolatedMihomoCleanupError, match="synthetic teardown failure"):
+        local_proxy.select_stable_local_proxy_node(items, latencies)
+    assert len(sessions) == fail_at
+
+
 def test_select_stable_node_tries_next_tcp_ranked_candidate(monkeypatch):
     first = _node(1, "美国-fast", "fast.example.com")
     second = _node(2, "美国-stable", "stable.example.com")
@@ -1256,7 +1283,7 @@ def test_exit_cleanup_stops_registered_process_and_removes_secret_directory(
     secret_dir.mkdir()
     (secret_dir / "config.yaml").write_text("uuid: secret", encoding="utf-8")
     with local_proxy._ISOLATED_MIHOMO_LOCK:
-        local_proxy._ISOLATED_MIHOMO_PROCESSES.add(process)
+        local_proxy._ISOLATED_MIHOMO_PROCESSES[process] = secret_dir
         local_proxy._ISOLATED_MIHOMO_DIRECTORIES.add(secret_dir)
 
     local_proxy.cleanup_isolated_mihomo_sessions_for_shutdown()

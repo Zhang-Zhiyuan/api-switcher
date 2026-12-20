@@ -13,15 +13,31 @@ from pathlib import Path
 import subprocess
 import threading
 import time
+from unittest.mock import Mock
 from urllib import error, request
+from urllib.parse import urlsplit
 
 import pytest
 import yaml
 
 from core import local_proxy, proxy_routing, remote_proxy
+from core.local_proxy_constants import LOCAL_PROXY_AI_SERVICES, LOCAL_PROXY_BUILTIN_SITES
 from core.subscription_routing_policy import suggest_tagged_routes
 from test_local_proxy_service_routing import _patch_profiles
 from test_mihomo_service_routes_integration import _port_pair, _wait_for_mihomo_ready
+
+
+class _LoopbackServer(ThreadingHTTPServer):
+    # Several service groups can probe the same outbound simultaneously.
+    request_queue_size = 64
+
+    def finish_request(self, request, client_address):
+        try:
+            super().finish_request(request, client_address)
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            # The core can cancel an in-flight probe when a node goes away.
+            # Do not synthesize a successful response or suppress other errors.
+            return
 
 
 class _LoopbackOutbound:
@@ -30,6 +46,7 @@ class _LoopbackOutbound:
     def __init__(self, name, stack):
         self.name = name
         self.hits = Counter()
+        self.health_status = {}
         self.stopped = False
         owner = self
 
@@ -39,9 +56,13 @@ class _LoopbackOutbound:
 
             def do_GET(self):
                 owner.hits[self.path] += 1
-                health = self.path.endswith("/health")
+                path = urlsplit(self.path).path
+                health = path.endswith("/health")
+                if health:
+                    # Keep successful loopback measurements above 0 ms.
+                    time.sleep(0.005)
                 content = b"" if health else owner.name.encode("ascii")
-                self.send_response(204 if health else 200)
+                self.send_response(owner.health_status.get(path, 503) if health else 200)
                 self.send_header("Content-Length", str(len(content)))
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -52,7 +73,7 @@ class _LoopbackOutbound:
             def do_CONNECT(self):
                 # Acknowledge CONNECT then process the nested plain HTTP request
                 # locally; no socket is ever opened to its requested target.
-                self.connection.settimeout(2)
+                self.connection.settimeout(5)
                 self.send_response(200, "Connection established")
                 self.end_headers()
                 self.close_connection = True
@@ -61,10 +82,10 @@ class _LoopbackOutbound:
             def log_message(self, *_args):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = _LoopbackServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.node = {"name": name, "type": "http", "server": "127.0.0.1", "port": self.server.server_port}
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()
         stack.callback(self.stop)
 
@@ -77,9 +98,9 @@ class _LoopbackOutbound:
         self.thread.join(timeout=2)
 
 
-def _proxies(port):
+def _proxies(port, *, timeout):
     # http.client never consults the real process/system proxy environment.
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request("GET", "/proxies")
         response = connection.getresponse()
@@ -89,13 +110,59 @@ def _proxies(port):
         connection.close()
 
 
-def _wait_until(predicate, message, timeout=10):
+def _wait_until(controller, predicate, message, timeout=10):
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.05)
-    pytest.fail(message() if callable(message) else message)
+    current = {}
+    timeouts = 0
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            current = _proxies(controller, timeout=min(2.0, remaining))
+        except TimeoutError:
+            timeouts += 1
+        else:
+            if time.monotonic() <= deadline and predicate(current):
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
+    # Use the last valid snapshot. A fresh GET here would exceed the deadline
+    # and could mask the actual failure with yet another socket timeout.
+    reason = message(current) if callable(message) else message
+    if timeouts:
+        reason += f" (controller GET /proxies timed out {timeouts} time(s) within {timeout}s)"
+    pytest.fail(reason)
+
+
+def test_wait_until_retries_only_controller_timeouts(monkeypatch):
+    read = Mock(side_effect=[TimeoutError(), {"ready": False}, {"ready": True}, ConnectionRefusedError()])
+    monkeypatch.setitem(globals(), "_proxies", read)
+    _wait_until(1234, lambda snapshot: snapshot["ready"], "never ready")
+    assert read.call_count == 3
+    with pytest.raises(ConnectionRefusedError):
+        _wait_until(1234, lambda snapshot: True, "controller refused")
+
+
+def test_wait_until_persistent_timeouts_respect_deadline(monkeypatch):
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+
+    def advance(seconds):
+        clock.monotonic.return_value += seconds
+
+    clock.sleep.side_effect = advance
+    monkeypatch.setitem(globals(), "time", clock)
+
+    def timed_out(port, *, timeout):
+        advance(timeout)
+        raise TimeoutError()
+
+    read = Mock(side_effect=timed_out)
+    monkeypatch.setitem(globals(), "_proxies", read)
+    with pytest.raises(pytest.fail.Exception, match="never ready.*GET /proxies timed out 2"):
+        _wait_until(1234, lambda snapshot: True, lambda snapshot: "never ready", timeout=3)
+    assert read.call_count == 2
+    assert clock.monotonic() == 3
 
 
 @pytest.mark.parametrize("primary_dead_at_start", [False, True])
@@ -154,14 +221,25 @@ def test_real_mihomo_pool_fails_over_only_within_authorized_candidates(
             assert all(name not in {"DIRECT", "REJECT", "AI-PROXY"} for name in group["proxies"])
             aliases[group_name] = tuple(group["proxies"])
 
-        # Change only the test environment's health endpoint/timing. The actual
-        # generated rules, outbound membership and fallback types stay intact.
-        health_url = f"http://127.0.0.1:{direct.node['port']}/health"
+        # Retain the real expected statuses and the distinction between probes
+        # even when two services share exactly the same upstream candidates.
+        probe_services = {s["health_check_url"]: s["id"]
+                          for s in (*LOCAL_PROXY_AI_SERVICES, *LOCAL_PROXY_BUILTIN_SITES)}
+        service_to_group = dict(zip(service_hosts, service_groups))
+        for service, group_name in service_to_group.items():
+            assert probe_services[groups[group_name]["url"]] == service
         for group in groups.values():
             if "url" in group:
-                group.update({"url": health_url,
-                              "expected-status": "204", "interval": 1,
-                              "timeout": 500, "lazy": False})
+                service = probe_services[group["url"]]
+                path = f"/{service}/health"
+                status = {"openai": 401, "claude": 401, "google_ai": 403,
+                          "youtube": 204, "google": 204}.get(service, 200)
+                for upstream in (primary, backup, home):
+                    upstream.health_status[path] = status
+                # Windows can take over a second to surface an actively refused
+                # TCP connection. Give each probe a full interval to finish.
+                group.update({"url": f"http://127.0.0.1:{direct.node['port']}{path}",
+                              "interval": 2, "timeout": 2000, "lazy": False})
         config["dns"] = {"enable": False}
         config["hosts"] = {host: "127.0.0.1" for host in service_hosts.values()}
         config["ipv6"] = False
@@ -184,21 +262,24 @@ def test_real_mihomo_pool_fails_over_only_within_authorized_candidates(
             controller = remote_proxy.mihomo_controller_port(port)
 
             def fetch(host):
-                with opener.open(f"http://{host}:{direct.node['port']}/traffic", timeout=2) as response:
+                with opener.open(f"http://{host}:{direct.node['port']}/traffic", timeout=5) as response:
                     return response.read(1024).decode("ascii")
 
             if not primary_dead_at_start:
-                def primary_ready():
-                    current = _proxies(controller)
+                def routes_ready(current, failed_group=None):
                     for group, (first, secondary) in aliases.items():
-                        if current[group]["now"] != first:
+                        switched = group == failed_group
+                        if current[group]["now"] != (secondary if switched else first):
                             return False
                         for name in (first, secondary):
                             node = current[name]
-                            health = node.get("extra", {}).get(health_url, node)
+                            # A rejected HTTP status can leave the node's generic
+                            # TCP health green. Only the group's own URL counts.
+                            health = node.get("extra", {}).get(groups[group]["url"], {})
                             history = health.get("history", [])
-                            if (health.get("alive") is not True or not history
-                                    or history[-1].get("delay", 0) <= 0):
+                            healthy = not (switched and name == first)
+                            if (health.get("alive") is not healthy or not history
+                                    or (healthy and history[-1].get("delay", 0) <= 0)):
                                 return False
                     return True
 
@@ -208,18 +289,44 @@ def test_real_mihomo_pool_fails_over_only_within_authorized_candidates(
                 # for real successful probes of both authorized candidates and
                 # selection of the preferred node; do not accept a backup as
                 # equivalent or weaken the traffic/fail-closed assertions below.
-                _wait_until(primary_ready, lambda: "initial primary health did not converge: " + repr({
-                    "proxies": {key: value for key, value in _proxies(controller).items()
+                _wait_until(controller, routes_ready, lambda current: "initial primary health did not converge: " + repr({
+                    "proxies": {key: value for key, value in current.items()
                                 if key in aliases or any(key in names for names in aliases.values())},
                     "primary_hits": primary.hits,
                     "backup_hits": backup.hits,
                 }))
                 for host in service_hosts.values():
                     assert fetch(host) == "dc-primary"
+
+                # Keep the primary accepting connections. Only one service
+                # rejects its exit, while the other services must stay put.
+                failed_service, status = ("openai", 403) if route_mode == "selected_ai" else ("youtube", 503)
+                path = f"/{failed_service}/health"
+                normal_status = primary.health_status[path]
+                primary.health_status[path] = status
+                def failure_summary(current):
+                    routes = {}
+                    for service, group in service_to_group.items():
+                        url = groups[group]["url"]
+                        health = [current.get(name, {}).get("extra", {}).get(url, {}).get("alive")
+                                  for name in aliases[group]]
+                        routes[service] = current.get(group, {}).get("now"), health
+                    return f"{failed_service} HTTP {status} did not trigger isolated failover: {routes}"
+
+                _wait_until(controller, lambda current: routes_ready(current, service_to_group[failed_service]),
+                            failure_summary)
+                for service, host in service_hosts.items():
+                    assert fetch(host) == ("dc-backup" if service == failed_service else "dc-primary")
+
+                primary.health_status[path] = normal_status
+                _wait_until(controller, routes_ready, f"{failed_service} did not return to the recovered primary")
+                for host in service_hosts.values():
+                    assert fetch(host) == "dc-primary"
+
+                # Follow with a full transport outage and then total pool loss.
                 primary.stop()
 
-            def using_backup():
-                current = _proxies(controller)
+            def using_backup(current):
                 return all(
                     current[group]["now"] == secondary
                     and current[secondary].get("alive") is True
@@ -227,8 +334,8 @@ def test_real_mihomo_pool_fails_over_only_within_authorized_candidates(
                     for group, (first, secondary) in aliases.items()
                 )
 
-            _wait_until(using_backup, lambda: "authorized backup was not selected: " + repr({
-                "proxies": {key: value for key, value in _proxies(controller).items()
+            _wait_until(controller, using_backup, lambda current: "authorized backup was not selected: " + repr({
+                "proxies": {key: value for key, value in current.items()
                             if key in aliases or any(key in names for names in aliases.values())},
                 "backup_hits": backup.hits,
             }))
@@ -237,12 +344,11 @@ def test_real_mihomo_pool_fails_over_only_within_authorized_candidates(
 
             backup.stop()
 
-            def all_dead():
-                current = _proxies(controller)
+            def all_dead(current):
                 return all(current[name].get("alive") is False
                            for group_aliases in aliases.values() for name in group_aliases)
 
-            _wait_until(all_dead, "failed subscription nodes were not marked unavailable")
+            _wait_until(controller, all_dead, "failed subscription nodes were not marked unavailable")
             for host in service_hosts.values():
                 with pytest.raises((error.URLError, ConnectionError, TimeoutError)):
                     fetch(host)
