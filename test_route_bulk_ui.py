@@ -373,6 +373,21 @@ def test_bulk_ui_starts_without_targets_and_groups_select_only_expected_targets(
     assert not bulk.applied and dialog.winfo_exists()
 
 
+def test_alias_pool_shows_no_backup_in_bulk_editor_and_overview(bulk):
+    dialog = bulk.dialog
+    dialog._catalog[0]["nodes"][1]["alias_of"] = "one"
+    _select_bulk_profile(dialog, "home")
+    dialog._choose_pool(["two", "one"], profile_id="home")
+    prefs = _preferences()
+    row = next(row for row in proxy_routing.route_rows(prefs) if row["id"] == "openai")
+    description = route_description(row, prefs, dialog._catalog)
+    assert description["warning"] and "暂无备用" in description["hint"]
+    assert "暂无备用" in description["short_node"]
+    assert description["short_node"] in dialog._node_button.cget("text")
+    assert "家宽二 → 家宽一" in description["node"]
+    assert not bulk.applied
+
+
 def test_bulk_ui_pool_selection_is_draft_and_subscription_change_clears_strategy(bulk):
     dialog = bulk.dialog
     _select_bulk_profile(dialog, "home")

@@ -6404,7 +6404,8 @@ def test_build_remote_probe_command_covers_python_and_curl_fallbacks():
     assert "TIMEOUT=9" in command
     assert "urllib.request.ProxyHandler" in command
     assert "command -v curl" in command
-    assert "env -u NO_PROXY -u no_proxy curl --noproxy '' -x \"$PROXY\"" in command
+    assert "env -u NO_PROXY -u no_proxy curl -q --noproxy '' -x \"$PROXY\"" in command
+    assert 'if [ "$rc" -eq 0 ] && [ "$http_code" -gt 0 ]' in command
     assert "OpenAI/ChatGPT" in command
     assert "Gemini/Google AI" in command
 

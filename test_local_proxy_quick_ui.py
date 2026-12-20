@@ -406,6 +406,38 @@ def test_resource_cleanup_error_is_visible_even_after_all_results_returned(quick
     assert "可连 2，失败 0，取消 0" in calls.status[-1][0]
 
 
+@pytest.mark.parametrize("stages,feedback", [
+    ((), "没有符合条件的候选节点"),
+    (("short", "short"), "AI 短测 0/2，长传输未执行，压缩预检未执行"),
+    (("short", "transfer"), "AI 短测 1/2，长传输 0/1，压缩预检未执行"),
+    (("transfer", "compact"), "AI 短测 2/2，长传输 1/2，压缩预检 0/1"),
+    (("skipped", "transfer"), "AI 短测 2/2，长传输 0/1，压缩预检未执行"),
+])
+def test_stability_failure_summary_counts_only_nodes_that_reached_each_stage(
+    quick_tab, monkeypatch, stages, feedback,
+):
+    tab, calls = quick_tab
+    tab._quality_results = {}
+    verdicts = {}
+    for item, stage in zip(tab._subscription_nodes, stages):
+        key = remote_proxy.proxy_subscription_node_key(item)
+        verdicts[key] = local_proxy.LocalProxyNodeStabilityResult(
+            key, False, short_stable=stage != "short",
+            deep_transport_attempts=2 if stage in {"transfer", "compact"} else 0,
+            deep_transport_successes=2 if stage == "compact" else 0,
+            deep_transport_ok=stage == "compact",
+            codex_compact_attempts=int(stage == "compact"),
+            detail="synthetic private diagnostic",
+        )
+    monkeypatch.setattr(local_proxy, "select_stable_local_proxy_node", lambda *_a, **_kw: (None, verdicts))
+    tab._verify_subscription_stability()
+    flush(calls)
+    message, severity = calls.status[-1]
+    assert feedback in message
+    assert severity == "warning" and "已保留原选择" in message
+    assert "synthetic private diagnostic" not in message
+
+
 @pytest.mark.parametrize("count,interval", [(12, 0.25), (255, 0.25), (256, 1.0), (1000, 1.0)])
 def test_large_batches_throttle_repaints_without_truncating_final_coverage(quick_tab, monkeypatch, count, interval):
     tab, calls = quick_tab

@@ -9,7 +9,7 @@ from core import proxy_routing
 from core.subscription_routing_policy import preferred_network_type, suggest_tagged_routes
 from ui.dialogs.route_selection_dialogs import DraftChoiceDialog, NO_AI_CANDIDATES, RouteNodeDialog, node_picker_options
 from ui.feedback import safe_feedback_text
-from ui.route_labels import DEFAULT_PROFILE, DIRECT_PROFILE, ORIGINAL_RULES, RESUME_ROUTE
+from ui.route_labels import DEFAULT_PROFILE, DIRECT_PROFILE, ORIGINAL_RULES, RESUME_ROUTE, node_connections, summarize_pool
 from ui.theme import COLORS, bind_wraplength, button_style, center_window, combo_style, font
 from ui.widgets.action_group import wrap_action_group
 
@@ -312,7 +312,8 @@ class RouteBulkDialog(DraftChoiceDialog):
 
     def _update_node_label(self):
         if self._node_keys:
-            text = f"自选 {len(self._node_keys)} 个候选 · 自动切换 ›"
+            profile = next((item for item in self._catalog if item["id"] == self._profile_id), {})
+            text = summarize_pool(self._node_keys, node_connections(profile.get("nodes", ()))).label + " ›"
         elif self._node_key:
             text = "固定节点 · 不自动切换 ›"
         else:

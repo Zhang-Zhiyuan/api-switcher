@@ -451,8 +451,22 @@ def import_account_login(
                 except (OSError, ValueError):
                     continue
             chosen_profile = None
+            matched = []
             for candidate, profile in candidates:
-                if (_same_login(profile_type, incoming, candidate)
+                if not _same_login(profile_type, incoming, candidate):
+                    continue
+                # Older packages may have an email/subject but no workspace
+                # ID. Both A and B can then match the package while being
+                # incompatible with each other. Check even older matches:
+                # timestamps and profile order cannot resolve that ambiguity.
+                if any(profile_manager._account_snapshot_identity_conflict(other, candidate)
+                       for other in matched):
+                    raise ValueError(
+                        "Codex 登录包同时匹配本机多个不同的账号或工作区，无法确认归属，已停止导入。"
+                        "请在源电脑切换到目标工作区，重新登录后导出，或在本机直接登录。"
+                    )
+                matched.append(candidate)
+                if ((credentials is incoming or _same_login(profile_type, credentials, candidate))
                         and auth_parser.codex_auth_is_newer(candidate, credentials)):
                     credentials, chosen_profile = candidate, profile
             if credentials != incoming:

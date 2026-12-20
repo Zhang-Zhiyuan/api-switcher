@@ -40,6 +40,31 @@ LOCAL_YAML_NODE_ONLY_NOTICE = "本地 YAML 只导入 proxies 节点，不继承�
 NEW_SUBSCRIPTION_PROFILE_LABEL = "＋ 新建订阅"
 
 
+def _stability_failure_summary(results: dict) -> str:
+    """Count candidates per stage, excluding checks that never ran."""
+    if not results:
+        return "没有符合条件的候选节点，请调整勾选范围或更换订阅再验证。"
+
+    candidates = list(results.values())
+    short_ok = sum(bool(getattr(item, "short_stable", False)) for item in candidates)
+    transfers = [item for item in candidates if getattr(item, "deep_transport_attempts", 0)]
+    transfer_ok = sum(bool(item.deep_transport_ok) for item in transfers)
+    compacts = [item for item in candidates if getattr(item, "codex_compact_attempts", 0)]
+    compact_ok = sum(bool(item.codex_compact_ok) for item in compacts)
+    counts = (
+        f"按节点统计通过数，AI 短测 {short_ok}/{len(candidates)}，"
+        + (f"长传输 {transfer_ok}/{len(transfers)}" if transfers else "长传输未执行")
+        + (f"，压缩预检 {compact_ok}/{len(compacts)}。" if compacts else "，压缩预检未执行。")
+    )
+    if not short_ok:
+        return counts + "请换一组可连的节点重试。"
+    if transfers and not transfer_ok:
+        return counts + "长传输不完整，请换节点重试。"
+    if compacts and not compact_ok:
+        return counts + "请换节点重试 Codex 压缩预检。"
+    return counts + "请重新验证或调整候选节点。"
+
+
 def _local_proxy_tab_layout(width: int) -> tuple[bool, int, int, int, bool]:
     """Return outer stacking and inner column counts for the proxy form."""
 
@@ -4060,18 +4085,14 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     return
 
                 if not stable_verified:
-                    message = (
-                        f"{coverage_label}。测试完成: TCP 连续 3 次通过 "
-                        f"{ok_count}/{len(tcp_scope_nodes)} 个；"
-                        f"UDP/其他传输 {len(data_plane_scope_nodes)} 个已进行 HTTPS 实际转发测速；"
-                        f"已验证的 {verified_count} 个非香港候选均未同时通过 3 轮 AI 短探针"
-                        "与 Codex 长会话网络近似，"
-                        "已保留原选择。"
-                        "近似测试不代表真实账号 compact 执行；"
-                        "本次测试未改动系统代理或当前运行节点。"
+                    diagnosis = (
+                        f"稳定验证失败: {payload['error']}。" if payload.get("error")
+                        else _stability_failure_summary(stability_results)
                     )
-                    if payload.get("error"):
-                        message += f" 稳定验证失败: {payload['error']}"
+                    message = (
+                        f"{diagnosis}已保留原选择，未改动系统代理或当前运行节点。"
+                        f"\n{coverage_label}。Codex 长会话网络近似不执行真实账号压缩。"
+                    )
                     if save_error:
                         message += f" 测速结果缓存失败: {save_error}"
                     self._set_status(message, "warning")

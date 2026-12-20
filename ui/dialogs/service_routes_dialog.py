@@ -865,7 +865,7 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
             node_label = description["node"]
         row["nodes"] = nodes
         row["node"].set("无需代理节点" if mode == "direct" else
-                        f"自选 {len(pool)} 个候选 · 自动切换" if pool else node_label if profile_id else label)
+                        description["short_node"] if pool else node_label if profile_id else label)
         _configure_changed(row["node"], state="normal" if active and profile_id and not self._busy else "disabled", text_color_disabled=COLORS["muted"])
         row["description"] = description
         dirty = self._row_changed(service)

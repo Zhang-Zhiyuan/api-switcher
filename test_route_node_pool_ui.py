@@ -156,6 +156,20 @@ def test_return_or_double_click_does_not_prematurely_commit_pool(pool_picker):
     assert not case.pools and not case.singles
 
 
+def test_aliases_of_an_unselected_node_do_not_create_fake_backups(pool_picker):
+    nodes = _nodes(4)
+    for item in nodes[1:3]:
+        item["alias_of"] = "node-0"
+    case = pool_picker(nodes=nodes, selected_keys=["node-2", "node-1"])
+    dialog = case.dialog
+    assert "暂无备用" in dialog._selection.cget("text")
+    assert "1 条连接" in dialog._pool_caption.cget("text")
+    _choose_visible(dialog, 1, 2, 3)
+    assert "2 条连接" in dialog._selection.cget("text")
+    dialog._commit()
+    assert case.pools == [["node-2", "node-1", "node-3"]]
+
+
 def test_single_pool_candidate_explains_lack_of_backup(pool_picker):
     case = pool_picker(selected_keys=["node-1"])
     assert "暂无备用" in case.dialog._selection.cget("text")

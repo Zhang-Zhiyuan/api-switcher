@@ -52,6 +52,8 @@ def _deep_transport(ok: bool = True, detail: str = ""):
         uploaded_bytes=successes * local_proxy.LOCAL_PROXY_DEEP_UPLOAD_BYTES,
         median_ms=500,
         codex_compact_ok=ok,
+        codex_compact_attempts=int(ok),
+        codex_compact_successes=int(ok),
         codex_compact_elapsed_ms=120,
         codex_compact_detail="compact path 401" if ok else "compact path failed",
         detail=detail or ("deep passed" if ok else "deep failed"),
@@ -686,6 +688,7 @@ def test_deep_transport_requires_two_complete_rounds_and_compact_path():
     assert result.transfer_ok is True
     assert result.transfer_successes == result.transfer_attempts == 2
     assert result.codex_compact_ok is True
+    assert result.codex_compact_successes == result.codex_compact_attempts == 1
     # Slow links are allowed: byte completeness, not bandwidth, is the gate.
     assert result.median_ms == 20_000
 
@@ -717,6 +720,72 @@ def test_deep_transport_does_not_preflight_compact_after_incomplete_transfer():
     assert result.ok is False
     assert result.transfer_ok is False
     assert compact_calls == []
+    assert result.codex_compact_attempts == result.codex_compact_successes == 0
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_deep_transport_distinguishes_failed_preflight_from_skipped_preflight(monkeypatch, shutdown):
+    calls = []
+    monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_SHUTTING_DOWN", SimpleNamespace(
+        is_set=lambda: shutdown and len(calls) == 2,
+    ))
+
+    def transfer(*args, **kwargs):
+        calls.append("transfer")
+        return local_proxy.LocalProxyTransferRoundResult(
+            True, local_proxy.LOCAL_PROXY_DEEP_DOWNLOAD_BYTES, local_proxy.LOCAL_PROXY_DEEP_UPLOAD_BYTES,
+        )
+
+    def compact(*args, **kwargs):
+        calls.append("compact")
+        raise TimeoutError("synthetic preflight timeout")
+
+    deep = local_proxy._probe_local_proxy_node_deep_transport(
+        "synthetic", transfer_probe=transfer, compact_probe=compact,
+    )
+    assert deep.transfer_ok and not deep.ok and not deep.codex_compact_ok
+    assert deep.codex_compact_attempts == calls.count("compact") == int(not shutdown)
+    assert deep.codex_compact_successes == 0
+    assert ("未执行 compact" in deep.detail) is shutdown
+
+
+@pytest.mark.parametrize("completed", [0, 1])
+def test_deep_transport_counts_only_rounds_started_before_shutdown(monkeypatch, completed):
+    calls = []
+    monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_SHUTTING_DOWN", SimpleNamespace(
+        is_set=lambda: len(calls) >= completed,
+    ))
+
+    def transfer(*args, **kwargs):
+        calls.append(True)
+        return local_proxy.LocalProxyTransferRoundResult(
+            True, local_proxy.LOCAL_PROXY_DEEP_DOWNLOAD_BYTES, local_proxy.LOCAL_PROXY_DEEP_UPLOAD_BYTES,
+        )
+
+    deep = local_proxy._probe_local_proxy_node_deep_transport(
+        "synthetic", transfer_probe=transfer,
+        compact_probe=lambda *_a, **_kw: pytest.fail("cancelled transfer must not run compact"),
+    )
+    assert not deep.ok and not deep.transfer_ok
+    assert deep.transfer_attempts == deep.transfer_successes == len(calls) == completed
+    assert deep.codex_compact_attempts == 0 and "已取消深度传输验证" in deep.detail
+
+
+@pytest.mark.parametrize("completed", [0, 1])
+def test_compact_counts_only_probes_started_before_shutdown(monkeypatch, completed):
+    calls = []
+    monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_SHUTTING_DOWN", SimpleNamespace(
+        is_set=lambda: len(calls) >= completed,
+    ))
+
+    def post(*args, **kwargs):
+        calls.append(True)
+        return local_proxy.LocalAIProxyProbeResult("synthetic", True, elapsed_ms=30)
+
+    monkeypatch.setattr(local_proxy, "_post_unauthenticated_json_through_explicit_http_proxy", post)
+    probe = local_proxy._probe_codex_compact_transport_quality("synthetic", attempts=3)
+    assert not probe.ok
+    assert probe.attempts == probe.successes == len(calls) == completed
 
 
 def test_selection_tries_next_application_ranked_candidate_after_deep_failure(monkeypatch):
@@ -759,6 +828,8 @@ def test_selection_tries_next_application_ranked_candidate_after_deep_failure(mo
     assert deep_order == ["first.example.com", "second.example.com"]
     assert results[remote_proxy.proxy_subscription_node_key(first)].stable is False
     assert results[remote_proxy.proxy_subscription_node_key(second)].stable is True
+    assert results[remote_proxy.proxy_subscription_node_key(first)].codex_compact_attempts == 0
+    assert results[remote_proxy.proxy_subscription_node_key(second)].codex_compact_attempts == 1
 
 
 def test_selection_preserves_none_when_every_deep_candidate_fails(monkeypatch):

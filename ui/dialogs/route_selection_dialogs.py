@@ -10,6 +10,7 @@ from core.proxy_routing import MAX_SERVICE_NODE_POOL_SIZE
 from core.subscription_routing_policy import ai_route_candidate_count, auto_route_unavailable_reason, route_candidate_count
 from ui.dialogs.modal_dialog import RestoreGrabDialog
 from ui.feedback import safe_feedback_text
+from ui.route_labels import node_connections, summarize_pool
 from ui.theme import COLORS, bind_wraplength, button_style, center_window, font, input_style
 
 
@@ -84,7 +85,8 @@ class RouteNodeDialog(DraftChoiceDialog):
         self.minsize(480, 540 if on_select_pool or selected_keys else 410)
         self.configure(fg_color=COLORS["app_bg"])
         self._nodes = [dict(item) for item in nodes]
-        self._keys = {item["key"] for item in self._nodes}
+        self._connections = node_connections(self._nodes)
+        self._keys = self._connections.keys()
         self._node_labels = {item["key"]: safe_feedback_text(str(item["label"])) for item in self._nodes}
         self._candidate_count = route_candidate_count({
             "nodes": self._nodes, "auto_route_candidate_count": auto_route_candidate_count,
@@ -280,7 +282,8 @@ class RouteNodeDialog(DraftChoiceDialog):
             selected_index = max(0, min(selected_index, len(self._selected_keys) - 1))
             self._pool_list.selection_set(selected_index)
             self._pool_list.see(selected_index)
-        self._pool_caption.configure(text=f"已选 {len(self._selected_keys)}/{MAX_POOL_NODES} · 第 1 项首选，其余依次备用")
+        summary = summarize_pool(self._selected_keys, self._connections)
+        self._pool_caption.configure(text=f"已选 {summary.selected}/{MAX_POOL_NODES} · {summary.connections} 条连接，按优先顺序排列")
         self._update_pool_actions()
 
     def _update_pool_actions(self, _event=None):
@@ -377,7 +380,8 @@ class RouteNodeDialog(DraftChoiceDialog):
             if widening:
                 text += "\n原固定节点 / 自选名单将被解除，刷新后可能跨国家。"
         elif self._mode == POOL_MODE:
-            missing = sum(key not in self._keys for key in self._selected_keys)
+            summary = summarize_pool(self._selected_keys, self._connections)
+            missing = summary.missing
             valid = bool(self._selected_keys) and not missing and len(self._selected_keys) <= MAX_POOL_NODES and callable(self._on_select_pool)
             text = f"已选 {len(self._selected_keys)} 个候选 · 按顺序切换"
             if not self._selected_keys:
@@ -388,6 +392,8 @@ class RouteNodeDialog(DraftChoiceDialog):
                 text = f"已选数量超过 {MAX_POOL_NODES} 个，请移除多余候选；不会静默截断原列表。"
             elif len(self._selected_keys) == 1:
                 text = "仅选 1 个候选，暂无备用可切换；可继续勾选同订阅节点。"
+            elif summary.aliases:
+                text = f"{summary.label}。部署时会合并重复连接。"
             if self._pool_feedback:
                 text = self._pool_feedback + " " + text
         else:

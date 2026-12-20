@@ -109,25 +109,23 @@ def _proxy_probe_feedback(payload) -> tuple[str, str]:
     batch = payload.get("result") or {}
     results = list(batch.get("results") or ())
     failures = list(batch.get("failures") or ())
-    count = max(len(batch.get("server_names") or ()), len(results) + len(failures))
-    # A successful SSH command is not evidence that its AI targets are usable.
-    # Require the complete current probe contract, not a generic success word.
-    expected = len(remote_proxy.REMOTE_AI_PROBE_TARGETS)
-    complete_marker = f"AI 连通性 {expected}/{expected} 可达"
-    healthy = sum(
-        remote_proxy._probe_summary_all_ok(str(result))
-        and complete_marker in str(result)
-        and "探测结果不完整" not in str(result)
-        for result in results
-    )
+    names = set(batch.get("server_names") or ())
+    count = max(len(names), len(results) + len(failures))
+    # A status line from the old transport-only test is never proof that
+    # all services responded as expected. Count each requested host once.
+    healthy = len({
+        result.server for result in results
+        if isinstance(result, remote_proxy.RemoteAIServiceCheck) and result.server in names and result.passed
+    })
     if failures and not results:
         summary, severity = "AI 代理连通性测试失败", "error"
     elif healthy and healthy == count:
-        summary, severity = f"AI 代理连通性全部通过（{healthy} 台）", "success"
+        summary, severity = f"AI 服务预检通过（{healthy} 台）", "success"
     else:
-        summary, severity = f"AI 代理连通性需检查（全部目标可达 {healthy}/{count} 台）", "warning"
+        summary, severity = f"AI 服务预检需检查（通过 {healthy}/{count} 台）", "warning"
+    summary += "。未使用账号，登录和长连接仍需单独确认。"
     details = " | ".join(str(item) for item in (*results, *failures))
-    return summary + (f": {details}" if details else "；未得到有效测试结果，请重试"), severity
+    return summary + (details or "未得到有效测试结果，请重试。"), severity
 
 
 def _run_parallel_server_actions(
@@ -1598,7 +1596,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._proxy_remote_core_button.pack(anchor="e", pady=(0, 6))
         self._proxy_remote_test_button = ctk.CTkButton(
             common_actions,
-            text="测试远端",
+            text="测试 AI 服务",
             width=96,
             command=self._probe_ai_proxy,
             **button_style("secondary", compact=True),
@@ -2681,12 +2679,12 @@ class SSHTab(ctk.CTkScrollableFrame):
                 failures.append(f"{server_name}: {e}")
         return {"results": results, "failures": failures, "server_names": server_names}
 
-    def _run_server_batch_parallel(self, server_names: list[str], action):
+    def _run_server_batch_parallel(self, server_names: list[str], action, *, format_results=True):
         """Parallelize only read-only status/connectivity checks."""
 
         outcomes = _run_parallel_server_actions(server_names, action)
         results = [
-            _format_server_batch_item(server_name, value)
+            _format_server_batch_item(server_name, value) if format_results else value
             for server_name, ok, value in outcomes
             if ok
         ]
@@ -5471,23 +5469,49 @@ class SSHTab(ctk.CTkScrollableFrame):
         )
 
     def _open_route_diagnostics(self):
+        if self._destroyed:
+            return
         if self._proxy_busy or self._ssh_busy:
             self._set_proxy_status("SSH 操作正在进行，请完成后再检查分流。", "warning")
             return
+        existing = self.__dict__.get("_proxy_route_diagnostics_dialog")
+        opened = existing is not None and existing.winfo_exists()
         server_names = self._require_selected_servers(self._set_proxy_status)
         if not server_names:
+            if opened:
+                existing.destroy()
             return
-        existing = getattr(self, "_proxy_route_diagnostics_dialog", None)
-        if existing and existing.winfo_exists():
-            existing.lift()
-            existing.focus()
-            return
+        # The dialog is non-modal. Bind it to this exact selection, including
+        # endpoint edits and A -> B -> A changes, until the user opens it again.
+        state = self.__dict__
+        target = (state.get("_proxy_latency_target_generation", 0),
+                  self._proxy_latency_source_signature(server_names))
+        if opened:
+            if state.get("_proxy_route_diagnostics_target") == target:
+                existing.lift()
+                existing.focus()
+                return
+            existing.destroy()
         from ui.dialogs.route_diagnostics_dialog import RouteDiagnosticsDialog
+
+        def read_guard(scope):
+            # Also called immediately before worker I/O. Use Python state only,
+            # never Tk or a profile reload to decide whether a read is allowed.
+            selected = state.get("_selected_server_names", ())
+            if (state.get("_destroyed") or scope not in selected
+                    or target[0] != state.get("_proxy_latency_target_generation", 0)
+                    or target[1] != self._proxy_latency_source_signature(selected)):
+                return "SSH 目标已变化，请在服务器页重新打开分流检查。"
+            if state.get("_proxy_busy") or state.get("_ssh_busy"):
+                return "SSH 操作正在进行，请完成后刷新运行状态。"
+            return ""
 
         self._proxy_route_diagnostics_dialog = RouteDiagnosticsDialog(
             self.winfo_toplevel(), scopes={name: name for name in server_names},
+            read_guard=read_guard,
             on_read_started=self._begin_proxy_runtime_read, on_loaded=self._accept_proxy_runtime_summary,
         )
+        self._proxy_route_diagnostics_target = target
 
     def _invalidate_proxy_runtime(self, message="已保存分流可能变化，请重新检查运行状态"):
         overview = self.__dict__.get("_proxy_runtime_overview")
@@ -5503,13 +5527,22 @@ class SSHTab(ctk.CTkScrollableFrame):
 
     def _accept_proxy_runtime_summary(self, scope, summary, context):
         overview = self.__dict__.get("_proxy_runtime_overview")
-        if self._destroyed or self._proxy_busy or self._ssh_busy or overview is None or context is None:
+        if self._destroyed or overview is None or context is None:
             return
         token, requested_scope, signature = context
+        if scope != requested_scope:
+            return
+        if summary is None:
+            # Only clear this read's pending indicator. The overview rejects
+            # old tokens, including those invalidated by a selection change.
+            overview.set_runtime_summary(None, token)
+            return
+        if self._proxy_busy or self._ssh_busy:
+            return
         selected = self._selected_sync_server_names()
-        if (scope != requested_scope or scope not in selected
+        if (scope not in selected
                 or signature != self._proxy_latency_source_signature(selected)
-                or (summary is not None and summary.scope != scope)):
+                or summary.scope != scope):
             return
         overview.set_runtime_summary(summary, token)
 
@@ -5591,10 +5624,9 @@ class SSHTab(ctk.CTkScrollableFrame):
             show_toast(self.winfo_toplevel(), message, severity=severity)
 
         self._run_proxy_ssh_task(
-            f"正在通过 {target_label} 的 AI 代理并行测试 OpenAI/Claude/Gemini 连通性...",
+            f"正在通过 {target_label} 的代理预检 AI 服务和 Codex 压缩路径（不使用账号）…",
             lambda: self._run_server_batch_parallel(
-                server_names,
-                lambda server_name: remote_proxy.probe_ai_proxy(server_name),
+                server_names, remote_proxy.check_ai_services, format_results=False,
             ),
             on_done=done,
         )

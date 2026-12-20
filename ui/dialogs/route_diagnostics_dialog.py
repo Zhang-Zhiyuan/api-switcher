@@ -17,6 +17,15 @@ def _error_text(error):
     return safe_feedback_text(str(error).strip() or type(error).__name__)
 
 
+def _read_blocker(guard, scope):
+    if guard is None:
+        return ""
+    try:
+        return guard(scope)
+    except Exception:
+        return "无法确认 SSH 目标，请在服务器页重新打开分流检查。"
+
+
 @dataclass(frozen=True)
 class _ReportPresentation:
     text: str
@@ -58,7 +67,8 @@ def _prepare_report(snapshot, query_host):
 
 
 class RouteDiagnosticsDialog(ctk.CTkToplevel):
-    def __init__(self, master, *, scopes=None, loader=None, on_read_started=None, on_loaded=None):
+    def __init__(self, master, *, scopes=None, loader=None, read_guard=None,
+                 on_read_started=None, on_loaded=None):
         super().__init__(master)
         self.title("分流检查 · 运行状态与网址去向")
         self.geometry("960x740")
@@ -68,6 +78,7 @@ class RouteDiagnosticsDialog(ctk.CTkToplevel):
         self._scopes = scopes or {"Win11 本机（含共享 WSL）": None}
         self._scope = next(iter(self._scopes))
         self._loader = loader or diagnostics.load_snapshot
+        self._read_guard = read_guard
         self._on_read_started = on_read_started
         self._on_loaded = on_loaded
         self._read_context = None
@@ -181,11 +192,23 @@ class RouteDiagnosticsDialog(ctk.CTkToplevel):
         self._scope_combo.set(scope)
         self.refresh()
 
+    def _reject_changed_target(self):
+        reason = _read_blocker(self._read_guard, self._scopes[self._scope])
+        if not reason:
+            return False
+        self._generation += 1
+        self._publish_overview(None)
+        self._snapshot = self._read_context = None
+        self._set_busy(False)
+        self._set_report(reason)
+        self._status.configure(text=reason, text_color=COLORS["warning"])
+        return True
+
     def refresh(self):
         if self._start_id is not None:
             self.after_cancel(self._start_id)
         self._start_id = None
-        if self._closed or self._busy:
+        if self._closed or self._busy or self._reject_changed_target():
             return
         self._reading = True
         self._snapshot = None
@@ -205,10 +228,16 @@ class RouteDiagnosticsDialog(ctk.CTkToplevel):
                     pass  # Overview integration must never prevent read-only diagnostics.
         self._set_busy(True)
         results, loader, cancelled = self._queue, self._loader, self._cancelled
+        guard = self._read_guard
         current_snapshot, query_host = self._snapshot, self._query_host
 
         def worker():
+            if cancelled.is_set():
+                return
             try:
+                reason = _read_blocker(guard, scope) if read else ""
+                if reason:
+                    raise RuntimeError(reason)
                 snapshot = loader(scope) if read else current_snapshot
                 presentation = _prepare_report(snapshot, query_host)
                 payload = (generation, snapshot, presentation, "")
@@ -234,7 +263,7 @@ class RouteDiagnosticsDialog(ctk.CTkToplevel):
         except queue.Empty:
             pass
         else:
-            if generation == self._generation:
+            if generation == self._generation and not self._reject_changed_target():
                 self._snapshot = snapshot
                 self._set_busy(False)
                 if error or not isinstance(snapshot, diagnostics.RouteSnapshot) or not isinstance(presentation, _ReportPresentation):
@@ -249,8 +278,11 @@ class RouteDiagnosticsDialog(ctk.CTkToplevel):
                     except Exception as exc:
                         self._show_failure(exc)
         try:
-            if not self._busy and self._snapshot and self._snapshot.stale() != self._stale:
-                self._render()
+            if not self._busy and self._snapshot:
+                if self._reject_changed_target():
+                    return
+                if self._snapshot.stale() != self._stale:
+                    self._render()
         except Exception as exc:
             self._show_failure(exc)
         if self._poll_id is None:

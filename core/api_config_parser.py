@@ -73,7 +73,9 @@ _URL_RE = re.compile(
 )
 _HEADER_RE = re.compile(
     r"(?i)(?:x-api-key|authorization|api[-_ ]?key|auth[-_ ]?token)[ \t]*:[ \t]*"
-    r"(?:bearer[ \t]+)?(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,}\]]+)"
+    # In curl -H "Authorization: Bearer ...", the quote encloses the
+    # entire header. The unquoted token must stop before that closing quote.
+    r"(?:bearer[ \t]+)?(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,}\]\"']+)"
 )
 _CLI_OPTION_RE = re.compile(
     r"(?i)(?:^|\s)--?(base[-_]?url|endpoint|api[-_]?key|auth[-_]?token|model)"
@@ -82,7 +84,7 @@ _CLI_OPTION_RE = re.compile(
 )
 _INLINE_OPTION_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_?&-])(base[ _-]?url|endpoint|api[ _-]?key|auth[ _-]?token|model)"
-    r"[ \t]*[:=](?![ \t]+\#)[ \t]*(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;)}\]]+)"
+    r"[ \t]*[:=](?![ \t]+\#)[ \t]*(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;)}\]\"']+)"
 )
 _FISH_SET_RE = re.compile(
     r"(?:^|[\r\n;&])[ \t]*set[ \t]+(?:-[A-Za-z]+[ \t]+)?"

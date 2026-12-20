@@ -6,7 +6,7 @@ import socket
 import pytest
 
 from core import account_transfer, auth_parser, profile_manager, sync_manager, toml_parser
-from test_account_transfer import account_env as _account_env_fixture, _save, _write_current
+from test_account_transfer import PASSWORD, account_env as _account_env_fixture, _save, _write_bundle, _write_current
 from test_account_transfer_activation import _credentials
 from test_remote_sync_transactions import _install_remote
 
@@ -97,6 +97,63 @@ def test_sparse_requested_identity_does_not_bridge_conflicting_saved_workspaces(
     _save("codex", "first-newer", first)
     _save("codex", "second-conflicting", second)
     assert profile_manager.newest_saved_codex_account_auth(original) == first
+
+
+@pytest.mark.parametrize("scenario", ["saved", "reversed", "live", "newer-package", "sparse-first"])
+def test_sparse_codex_import_rejects_conflicting_workspaces_before_writing(account_env, scenario):
+    directory, secrets = account_env
+    incoming, first = _snapshots()
+    incoming["tokens"].pop("account_id")
+    first["tokens"]["account_id"] = "workspace-a"
+    second = _credentials("codex", revision="newest")
+    second["tokens"]["account_id"] = "workspace-b"
+    second["last_refresh"] = "2026-10-03T00:00:00Z"
+    if scenario == "newer-package":
+        incoming["last_refresh"] = "2026-10-04T00:00:00Z"
+    if scenario == "reversed":
+        first, second = second, first
+    if scenario == "sparse-first":
+        _save("codex", "sparse", incoming)
+    if scenario == "live":
+        _write_current("codex", first)
+    else:
+        _save("codex", "one", first)
+        _write_current("codex", _credentials("codex", identity="other-person"))
+    _save("codex", "two", second)
+    package = _write_bundle(directory, "codex", incoming)
+
+    def snapshot():
+        return (dict(secrets), profile_manager.PROFILES_FILE.read_bytes(),
+                auth_parser.CODEX_AUTH.read_bytes(), toml_parser.CODEX_CONFIG.read_bytes())
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="工作区") as error:
+        account_transfer.import_account_login(package, PASSWORD, "codex")
+    assert snapshot() == before
+    for sensitive in ("@example.test", "synthetic-refresh", "workspace-a", "workspace-b"):
+        assert sensitive not in str(error.value)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_codex_import_retains_newest_unambiguous_workspace(account_env, sparse):
+    directory, secrets = account_env
+    incoming, first = _snapshots()
+    if sparse:
+        incoming["tokens"].pop("account_id")
+    else:
+        other = _credentials("codex", revision="other-workspace")
+        other["tokens"]["account_id"] = "workspace-b"
+        other["last_refresh"] = "2026-10-05T00:00:00Z"
+        _save("codex", "other", other)
+    _save("codex", "one", first)
+    newer = _credentials("codex", revision="newest")
+    newer["last_refresh"] = "2026-10-03T00:00:00Z"
+    _save("codex", "two", newer)
+    before = dict(secrets)
+    package = _write_bundle(directory, "codex", incoming)
+    imported = account_transfer.import_account_login(package, PASSWORD, "codex")
+    assert imported.account_name == "two" and not imported.created_new
+    assert imported.warnings and secrets == before
 
 
 def test_display_name_alone_does_not_choose_another_saved_bundle(account_env):

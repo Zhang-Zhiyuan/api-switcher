@@ -387,7 +387,7 @@ def load_route_catalog() -> list[dict]:
                 # Node keys include display names; aliases of one connection
                 # are not separate fallback exits. Count only independent,
                 # normalized connections using the already loaded cache.
-                nodes, connection_keys, ai_connection_keys = [], set(), set()
+                nodes, connection_keys, ai_connection_keys = [], {}, set()
                 for index, item in enumerate(cached.nodes, 1):
                     if str(item.node.get("dialer-proxy") or "").strip():
                         continue
@@ -400,7 +400,11 @@ def load_route_catalog() -> list[dict]:
                     })
                     try:
                         connection_key = remote_proxy._proxy_node_connection_key(item.node)
-                        connection_keys.add(connection_key)
+                        # Keep the connection fingerprint private. Aliases only
+                        # point to an existing display key in this subscription.
+                        first_key = connection_keys.setdefault(connection_key, key)
+                        if first_key != key:
+                            nodes[-1]["alias_of"] = first_key
                         if eligible:
                             ai_connection_keys.add(connection_key)
                     except (TypeError, ValueError):

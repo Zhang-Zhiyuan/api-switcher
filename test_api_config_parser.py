@@ -136,6 +136,23 @@ def test_bearer_header_type_is_independent_of_token_contents():
     assert parsed.token == "fixture-api-key"
 
 
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize("client,header,scheme", [
+    ("claude", "x-api-key: ", "api_key"),
+    ("claude", "Authorization: Bearer ", "auth_token"),
+    ("codex", "Authorization: Bearer ", "auth_token"),
+    ("codex", "api-key: ", "auth_token"),
+])
+def test_curl_header_quotes_are_not_part_of_the_credential(client, header, scheme, quote):
+    path = "messages" if client == "claude" else "responses"
+    snippet = (f"curl https://relay.example.test/v1/{path} "
+               f"-H {quote}{header}fixture-key.123=={quote} -H 'Content-Type: application/json'")
+    parsed = parse_api_config_text(snippet, client)
+    assert parsed.token == "fixture-key.123=="
+    assert parsed.auth_scheme == scheme
+    assert parsed.base_url == "https://relay.example.test" + ("/v1" if client == "codex" else "")
+
+
 @pytest.mark.parametrize("field", ["endpoint: ", "OPENAI_BASE_URL="])
 def test_remote_domain_starting_with_localhost_preserves_host_and_query(field):
     parsed = parse_api_config_text(

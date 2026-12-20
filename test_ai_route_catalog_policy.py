@@ -174,6 +174,9 @@ def test_alias_connections_do_not_advertise_nonexistent_ai_backup(load_catalog):
     assert len(ai_route_candidate_nodes(entry)) == 2
     assert entry["auto_route_candidate_count"] == entry["ai_auto_route_candidate_count"] == 1
     assert ai_route_candidate_count(entry) == 1
+    assert entry["nodes"][1]["alias_of"] == entry["nodes"][0]["key"]
+    assert "hidden-" not in json.dumps(entry)
+    assert remote_proxy._proxy_node_connection_key(first.node) not in json.dumps(entry)
 
 
 def test_tagged_ai_suggestion_does_not_advertise_a_hong_kong_node_as_backup(load_catalog):

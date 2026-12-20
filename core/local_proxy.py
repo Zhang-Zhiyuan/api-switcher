@@ -407,6 +407,8 @@ class LocalProxyDeepTransportProbeResult:
     codex_compact_elapsed_ms: int | None = None
     codex_compact_detail: str = ""
     detail: str = ""
+    codex_compact_attempts: int = 0
+    codex_compact_successes: int = 0
 
 
 @dataclass(frozen=True)
@@ -4037,7 +4039,7 @@ def select_stable_local_proxy_node(
         except Exception as exc:
             deep = LocalProxyDeepTransportProbeResult(
                 ok=False,
-                transfer_attempts=LOCAL_PROXY_DEEP_PROBE_ROUNDS,
+                transfer_attempts=0,
                 detail=(str(exc).strip() or type(exc).__name__).splitlines()[0][:240],
             )
         previous = results[key]
@@ -4048,8 +4050,8 @@ def select_stable_local_proxy_node(
             stable=bool(short_probe_ok and deep.ok),
             short_stable=short_probe_ok,
             codex_compact_ok=deep.codex_compact_ok,
-            codex_compact_successes=1 if deep.codex_compact_ok else 0,
-            codex_compact_attempts=1,
+            codex_compact_successes=deep.codex_compact_successes,
+            codex_compact_attempts=deep.codex_compact_attempts,
             codex_compact_median_ms=deep.codex_compact_elapsed_ms,
             codex_compact_jitter_ms=None,
             codex_compact_detail=deep.codex_compact_detail,
@@ -4197,10 +4199,12 @@ def _probe_codex_compact_transport_quality(
     payload = prefix + (b"x" * (payload_bytes - len(prefix) - len(suffix))) + suffix
     elapsed_values = []
     failure_details = []
+    started_attempts = 0
     for _attempt in range(attempts):
         if _ISOLATED_MIHOMO_SHUTTING_DOWN.is_set():
             failure_details.append("应用正在退出，已取消 compact 路径预检")
             break
+        started_attempts += 1
         probe = _post_unauthenticated_json_through_explicit_http_proxy(
             proxy_url,
             LOCAL_CODEX_COMPACT_PROBE_URL,
@@ -4223,6 +4227,8 @@ def _probe_codex_compact_transport_quality(
             f"{attempts}/{attempts} 收到完整结构化 401，中位 {median_ms}ms；"
             "未使用账号或执行真实 compact"
         )
+    elif not started_attempts:
+        detail = "应用正在退出，未执行 compact 路径预检"
     else:
         detail = f"官方 compact 路径无认证预检仅 {len(ordered)}/{attempts} 完整返回"
         if failure_details:
@@ -4230,7 +4236,7 @@ def _probe_codex_compact_transport_quality(
     return CodexCompactTransportProbeResult(
         ok=ok,
         successes=len(ordered),
-        attempts=attempts,
+        attempts=started_attempts,
         median_ms=median_ms,
         jitter_ms=jitter_ms,
         detail=detail[:700],
@@ -4253,12 +4259,6 @@ def _probe_local_proxy_node_deep_transport(
     transfer_results = []
     for _round in range(rounds):
         if _ISOLATED_MIHOMO_SHUTTING_DOWN.is_set():
-            transfer_results.append(
-                LocalProxyTransferRoundResult(
-                    ok=False,
-                    detail="应用正在退出，已取消深度传输验证",
-                )
-            )
             break
         try:
             result = transfer_probe(proxy_url, timeout=timeout)
@@ -4287,8 +4287,9 @@ def _probe_local_proxy_node_deep_transport(
     compact = CodexCompactTransportProbeResult(
         ok=False,
         successes=0,
-        attempts=LOCAL_CODEX_COMPACT_PROBE_ATTEMPTS,
-        detail="大文件传输不完整，未执行 compact 路径预检",
+        attempts=0,
+        detail=("应用正在退出，未执行 compact 路径预检" if transfer_ok
+                else "大文件传输不完整，未执行 compact 路径预检"),
     )
     if transfer_ok and not _ISOLATED_MIHOMO_SHUTTING_DOWN.is_set():
         try:
@@ -4302,11 +4303,13 @@ def _probe_local_proxy_node_deep_transport(
             compact = CodexCompactTransportProbeResult(
                 ok=False,
                 successes=0,
-                attempts=LOCAL_CODEX_COMPACT_PROBE_ATTEMPTS,
+                attempts=1,
                 detail=(str(exc).strip() or type(exc).__name__).splitlines()[0][:200],
             )
 
     failed_details = [result.detail for result in transfer_results if not result.ok and result.detail]
+    if len(transfer_results) < rounds:
+        failed_details.insert(0, "应用正在退出，已取消深度传输验证")
     if transfer_ok and compact.ok:
         detail = (
             f"Codex 长会话网络近似通过：{rounds}/{rounds} 轮 "
@@ -4321,6 +4324,8 @@ def _probe_local_proxy_node_deep_transport(
         )
         if failed_details:
             detail += "；" + "；".join(failed_details[:2])
+    elif not compact.attempts:
+        detail = f"{rounds}/{rounds} 轮大文件传输完整，{compact.detail}"
     else:
         detail = (
             f"{rounds}/{rounds} 轮大文件传输完整，但官方 compact 路径预检失败；"
@@ -4330,12 +4335,14 @@ def _probe_local_proxy_node_deep_transport(
         ok=bool(transfer_ok and compact.ok),
         transfer_ok=transfer_ok,
         transfer_successes=successes,
-        transfer_attempts=rounds,
+        transfer_attempts=len(transfer_results),
         downloaded_bytes=downloaded_bytes,
         uploaded_bytes=uploaded_bytes,
         median_ms=median_ms,
         jitter_ms=jitter_ms,
         codex_compact_ok=compact.ok,
+        codex_compact_attempts=compact.attempts,
+        codex_compact_successes=compact.successes,
         codex_compact_elapsed_ms=compact.median_ms,
         codex_compact_detail=compact.detail,
         detail=detail[:900],

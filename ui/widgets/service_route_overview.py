@@ -12,6 +12,7 @@ from core.subscription_routing_policy import (
     ai_route_candidate_count, ai_route_candidate_nodes, preferred_network_type, route_candidate_count,
 )
 from ui.feedback import safe_feedback_text
+from ui.route_labels import node_connections, summarize_pool
 from ui.theme import COLORS, bind_wraplength, button_style, font
 
 
@@ -37,7 +38,7 @@ def route_description(row, preferences, catalog):
             hint = "继承自定义默认 · " + hint
         if not row["enabled"]:
             hint = "未启用 · 仅保留直连选择，重新选择线路并保存后才生效。"
-        return {"profile": "直连（不经过代理）", "node": "无需代理节点", "hint": hint,
+        return {"profile": "直连（不经过代理）", "node": "无需代理节点", "short_node": "无需代理节点", "hint": hint,
                 "warning": False, "bound": not inherited, "enabled": bool(row["enabled"]),
                 "inherited": inherited, "source_hint": hint}
     profile_id = bindings.get(source, "")
@@ -55,11 +56,6 @@ def route_description(row, preferences, catalog):
         warning = "固定节点已失效，请重新选择"
     elif profile_id and not profile.get("nodes"):
         warning = profile.get("error") or "订阅暂无可用缓存，请先拉取"
-    pool_names = {item["key"]: clean(item["label"]) for item in (profile or {}).get("nodes", [])}
-    missing = sum(key not in pool_names for key in pool)
-    if pool and missing and not warning:
-        warning = ("自选候选全部失效，请重新选择；不会扩大候选范围" if missing == len(pool)
-                   else f"自选候选缺失 {missing} / {len(pool)} 个；仅在剩余候选中切换，请检查订阅")
     profile_text = clean(profile["name"]) if profile else ("订阅已失效" if profile_id else "默认线路")
     network_type = (profile or {}).get("network_type", "unknown")
     if network_type in {"residential", "datacenter"}:
@@ -73,11 +69,23 @@ def route_description(row, preferences, catalog):
     strategy = "固定节点 · 不自动换节点；不保证固定 IP / 国家" if node_key else (
         f"自动切换 · 仅限此订阅，{'主备' if ai_service else '备用'}按服务策略筛选；未锁定国家"
         if profile_id else "跟随默认线路")
+    summary = None
     if pool:
+        # A large catalog may have thousands of labels. Sanitize only those
+        # being shown, and only for routes that actually have a manual pool.
+        wanted = set(pool)
+        items = [item for item in (profile or {}).get("nodes", []) if item["key"] in wanted]
+        summary = summarize_pool(pool, node_connections(items))
+        pool_names = {item["key"]: clean(item["label"]) for item in items}
         node_text = f"自选 {len(pool)} 个候选：" + " → ".join(pool_names.get(key, "已失效") for key in pool)
         strategy = "按候选优先顺序和服务连通性切换 · 不使用未选节点；未验证出口国家"
-        if len(pool) - missing == 1:
-            strategy += " · 当前仅 1 个可用候选，暂无备用"
+        if summary.missing and not warning:
+            warning = ("自选候选全部失效，请重新选择，不会扩大候选范围" if not summary.connections else
+                       f"自选候选缺失 {summary.missing} / {summary.selected} 个，{summary.label}，请检查订阅")
+        if summary.connections == 1:
+            strategy = "仅 1 条连接，暂无备用，不会使用未选节点"
+        if summary.aliases:
+            strategy = f"已合并 {summary.aliases} 个重复连接 · " + strategy
     if profile_id and not node_key and not pool and profile and not warning:
         count = ai_route_candidate_count(profile) if ai_service else route_candidate_count(profile)
         if ai_service and not count:
@@ -104,7 +112,8 @@ def route_description(row, preferences, catalog):
     return {
         "profile": profile_text, "node": node_text,
         "hint": warning or (strategy + (" · " + policy_warning if policy_warning else "")),
-        "warning": bool(warning or policy_warning), "bound": bool(bindings.get(service)),
+        "short_node": summary.label if summary else node_text,
+        "warning": bool(warning or policy_warning or (summary and summary.aliases)), "bound": bool(bindings.get(service)),
         "enabled": bool(row["enabled"]), "inherited": inherited,
         "source_hint": ("继承“自定义目标默认线路”；其未指定订阅时，再跟随此设备的默认代理。" if inherited else
                         "跟随此设备部署的默认代理；不是订阅页面当前浏览的节点，实际出口以运行态检查为准。") if not bindings.get(service) else "",
@@ -403,9 +412,7 @@ class ServiceRouteOverview(_RuntimeOverview, ctk.CTkFrame):
             if row.get("info") == info and row.get("description") == description:
                 continue
             row["info"], row["description"] = info, description
-            source = "custom" if description["inherited"] else key
-            pool = (preferences.get("service_node_pools") or {}).get(source, [])
-            row["short_node"] = f"自选 {len(pool)} 个候选 · 顺序切换" if pool else description["node"]
+            row["short_node"] = description["short_node"]
             _configure_changed(row["target"], text=" ".join(safe_feedback_text(info["label"]).split()))
             _configure_changed(row["state"], text="继承基准" if key == "custom" else (("默认启用" if info["always"] else "已启用") if info["enabled"] else "未启用"),
                                     text_color=COLORS["muted"] if info["enabled"] else COLORS["muted_soft"])

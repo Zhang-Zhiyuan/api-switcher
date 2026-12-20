@@ -518,6 +518,40 @@ class RemoteAIProxyProbeResult:
 
 
 @dataclass(frozen=True)
+class RemoteAIServiceCheck:
+    """One manual check. Keep the verdict out of human-readable SSH output."""
+
+    server: str
+    results: tuple[RemoteAIProxyProbeResult, ...] = ()
+    mode: str = "strict"
+
+    @property
+    def complete(self) -> bool:
+        expected = {label for label, _ in REMOTE_AI_STABILITY_TARGETS}
+        expected.add(REMOTE_CODEX_COMPACT_PROBE_LABEL)
+        return (len(self.results) == len(expected)
+                and {item.label for item in self.results} == expected)
+
+    @property
+    def passed(self) -> bool:
+        return self.mode == "strict" and self.complete and all(item.ok for item in self.results)
+
+    def __str__(self) -> str:
+        if self.mode == "offline":
+            return f"{self.server}: 代理未运行，请先检查远端代理状态"
+        if self.mode == "curl":
+            detail = "；".join(f"{item.label} {item.detail}" for item in self.results)
+            return (f"{self.server}: 缺少 python3，curl 仅检查入口，未验证服务响应及 compact"
+                    + (f"；{detail}" if detail else ""))
+        if not self.complete:
+            return f"{self.server}: 探测结果缺失、重复或包含未知目标，请重新测试"
+        if self.passed:
+            return f"{self.server}: 4 个服务入口和 compact 路径均符合预期"
+        failures = "；".join(item.summary() for item in self.results if not item.ok)
+        return f"{self.server}: {failures}"
+
+
+@dataclass(frozen=True)
 class ProxySubscriptionNode:
     index: int
     node: dict
@@ -6381,6 +6415,25 @@ def probe_ai_proxy(ssh_name: str, mixed_port: int = 7890, timeout: int = 8) -> s
     )
 
 
+def check_ai_services(ssh_name: str, mixed_port: int = 7890, timeout: int = 8) -> RemoteAIServiceCheck:
+    """Read-only UI check, separate from deployment and automatic rollback."""
+    mixed_port = _normalize_port(mixed_port, "本地代理端口")
+    if not inspect_ai_proxy(ssh_name, mixed_port).running:
+        return RemoteAIServiceCheck(ssh_name, mode="offline")
+    _profile, client = _connect_ssh(ssh_name)
+    timeout = max(1, min(60, int(timeout)))
+    command = _build_probe_command(mixed_port, timeout, strict=True, allow_status_only=True)
+    code, stdout, _stderr = ssh_manager.execute_command_with_status(
+        client, command, timeout=4 * timeout + 15, log_command=False,
+    )
+    if code != 0:
+        if code == 11:
+            raise RuntimeError("远端缺少 python3 和 curl，无法检查服务入口")
+        raise RuntimeError(f"远端探测未完成（退出码 {code}），请检查 SSH 连接和 python3 环境")
+    mode = "curl" if "probe-mode\tcurl" in (stdout or "").splitlines() else "strict"
+    return RemoteAIServiceCheck(ssh_name, _parse_remote_probe_output(stdout), mode)
+
+
 def probe_ai_proxy_stability(
     ssh_name: str,
     mixed_port: int = 7890,
@@ -9818,6 +9871,7 @@ def _build_probe_command(
     strict: bool = False,
     targets: tuple | None = None,
     include_compact: bool = True,
+    allow_status_only: bool = False,
 ) -> str:
     mixed_port = _normalize_port(mixed_port, "本地代理端口")
     try:
@@ -9877,7 +9931,7 @@ def parse_error(body):
     error = parsed.get("error") if isinstance(parsed, dict) else None
     return error if isinstance(error, dict) else {{}}
 
-def read_compact_body(stream, deadline, max_bytes=65536):
+def read_probe_body(stream, deadline, label="compact", max_bytes=65536):
     headers = getattr(stream, "headers", None)
     declared = None
     getter = getattr(headers, "get", None)
@@ -9887,24 +9941,24 @@ def read_compact_body(stream, deadline, max_bytes=65536):
             try:
                 declared = int(raw_length)
             except ValueError as exc:
-                raise ValueError("compact Content-Length 非整数") from exc
+                raise ValueError(f"{{label}} Content-Length 非整数") from exc
             if declared < 0 or declared > max_bytes:
-                raise ValueError("compact Content-Length 超出限制")
+                raise ValueError(f"{{label}} Content-Length 超出限制")
     payload = bytearray()
     while len(payload) <= max_bytes:
         if time.monotonic() >= deadline:
-            raise TimeoutError("compact 响应读取超过总截止时间")
+            raise TimeoutError(f"{{label}} 响应读取超过总截止时间")
         chunk = stream.read(min(16 * 1024, max_bytes + 1 - len(payload)))
         if time.monotonic() >= deadline:
-            raise TimeoutError("compact 响应读取超过总截止时间")
+            raise TimeoutError(f"{{label}} 响应读取超过总截止时间")
         if not chunk:
             break
         payload.extend(chunk)
     if len(payload) > max_bytes:
-        raise ValueError("compact 响应超出大小限制")
+        raise ValueError(f"{{label}} 响应超出大小限制")
     if declared is not None and len(payload) != declared:
         raise ValueError(
-            f"compact 响应截断: Content-Length={{declared}}，实收 {{len(payload)}}"
+            f"{{label}} 响应截断: Content-Length={{declared}}，实收 {{len(payload)}}"
         )
     return bytes(payload).decode("utf-8", errors="replace")
 
@@ -9925,6 +9979,8 @@ def classify_compact(code, body):
 def classify(label, code, body):
     if not strict:
         return 0 < code < 500, f"HTTP {{code}}" if code else "no status"
+    if code == 429:
+        return False, "HTTP 429，服务限流，请稍后重试"
     if label == "ChatGPT 出口":
         trace = {{}}
         for line in body.splitlines():
@@ -9988,13 +10044,17 @@ def probe(target):
         )
         with opener.open(request, timeout=timeout) as response:
             code = int(getattr(response, "status", getattr(response, "code", 0)) or 0)
-            body = response.read(65536).decode("utf-8", errors="replace")
+            if strict:
+                body = read_probe_body(response, started + timeout, label)
     except urllib.error.HTTPError as exc:
         code = int(getattr(exc, "code", 0) or 0)
         try:
-            body = exc.read(65536).decode("utf-8", errors="replace")
-        except Exception:
-            body = ""
+            if strict:
+                body = read_probe_body(exc, started + timeout, label)
+        except Exception as body_exc:
+            return label, False, clean(body_exc), max(0, int((time.monotonic() - started) * 1000))
+        finally:
+            exc.close()
     except Exception as exc:
         return label, False, clean(exc), max(0, int((time.monotonic() - started) * 1000))
     ok, detail = classify(label, code, body)
@@ -10026,11 +10086,11 @@ def probe_compact():
         )
         with opener.open(request, timeout=timeout) as response:
             code = int(getattr(response, "status", getattr(response, "code", 0)) or 0)
-            body = read_compact_body(response, deadline)
+            body = read_probe_body(response, deadline)
     except urllib.error.HTTPError as exc:
         code = int(getattr(exc, "code", 0) or 0)
         try:
-            body = read_compact_body(exc, deadline)
+            body = read_probe_body(exc, deadline)
         except Exception as body_exc:
             return compact_label, False, clean(body_exc), max(0, int((time.monotonic() - started) * 1000))
         finally:
@@ -10062,7 +10122,7 @@ if strict and include_compact:
 PY
   exit $?
 fi
-if [ "$STRICT" = "1" ]; then
+if [ "$STRICT" = "1" ] && [ "{1 if allow_status_only else 0}" = "0" ]; then
   echo "远端未安装 python3，无法执行严格的多轮 AI 稳定性验证" >&2
   exit 11
 fi
@@ -10070,31 +10130,25 @@ if ! command -v curl >/dev/null 2>&1; then
   echo "远端未安装 python3/curl，无法测试代理连通性" >&2
   exit 11
 fi
-TMP_ERR="${{TMPDIR:-/tmp}}/api-switcher-ai-proxy-probe.$$.err"
-cleanup() {{
-  rm -f "$TMP_ERR"
-}}
-trap cleanup EXIT HUP INT TERM
+printf 'probe-mode\\tcurl\\n'
 probe_curl() {{
   label="$1"
   url="$2"
   http_code=""
   rc=0
-  http_code="$(env -u NO_PROXY -u no_proxy curl --noproxy '' -x "$PROXY" -m "$TIMEOUT" -sS -o /dev/null -w "%{{http_code}}" "$url" 2>"$TMP_ERR")" || rc=$?
+  http_code="$(env -u NO_PROXY -u no_proxy curl -q --noproxy '' -x "$PROXY" -m "$TIMEOUT" -s -o /dev/null -w "%{{http_code}}" "$url")" || rc=$?
   ok=0
   detail=""
   case "$http_code" in
     ''|*[!0-9]*)
-      detail="$(head -n 1 "$TMP_ERR" 2>/dev/null | tr '\\t\\r\\n' '   ' | cut -c 1-180)"
-      [ -n "$detail" ] || detail="curl exit $rc"
+      detail="未收到有效 HTTP 状态（curl $rc）"
       ;;
     *)
       detail="HTTP $http_code"
-      if [ "$http_code" -gt 0 ] && [ "$http_code" -lt 500 ]; then
+      if [ "$rc" -eq 0 ] && [ "$http_code" -gt 0 ] && [ "$http_code" -lt 500 ]; then
         ok=1
       elif [ "$rc" -ne 0 ]; then
-        err="$(head -n 1 "$TMP_ERR" 2>/dev/null | tr '\\t\\r\\n' '   ' | cut -c 1-180)"
-        [ -n "$err" ] && detail="$detail $err"
+        detail="$detail，传输未完成（curl $rc）"
       fi
       ;;
   esac
