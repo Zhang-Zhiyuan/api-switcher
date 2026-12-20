@@ -83,15 +83,22 @@ def verify_targets(targets, probe, *, deadline=DEADLINE, timeout=TIMEOUT, cancel
                 index, target = jobs.get_nowait()
             except queue.Empty:
                 return
+            remaining = until - time.monotonic()
+            if stop.is_set() or remaining <= 0:
+                return
             try:
-                status, detail = probe(target, min(timeout, max(0.1, until - time.monotonic())))
+                status, detail = probe(target, min(timeout, remaining))
                 if status not in {"passed", "failed", "unverified"}:
                     status, detail = "unverified", "探针返回无效状态"
             except Exception:
                 status, detail = "failed", "匿名探针执行失败"
+            if stop.is_set() or time.monotonic() >= until:
+                return
             done.put((index, record(target, status, detail)))
 
     for _ in range(min(WORKERS, jobs.qsize())):
+        if time.monotonic() >= until:
+            break
         threading.Thread(target=worker, name="route-short-probe", daemon=True).start()
     while len(results) < len(targets) and time.monotonic() < until:
         if cancelled is not None and cancelled():
@@ -171,12 +178,15 @@ def probe_target(target, port, timeout=TIMEOUT):
     builtin = _BUILTINS.get(target["service"])
     if not builtin or target["url"] != builtin["health_check_url"]:
         return "unverified", "非内置匿名探针"
+    deadline = time.monotonic() + timeout
     parsed = urlsplit(target["url"])
-    connection = http.client.HTTPSConnection("127.0.0.1", int(port), timeout=timeout,
-                                           context=ssl.create_default_context())
+    context = ssl.create_default_context()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return "failed", "匿名探测超时"
+    connection = http.client.HTTPSConnection("127.0.0.1", int(port), timeout=remaining, context=context)
     active_socket = []
     expired = threading.Event()
-    deadline = time.monotonic() + timeout
 
     def close():
         expired.set()
@@ -188,11 +198,13 @@ def probe_target(target, port, timeout=TIMEOUT):
                     pass
         connection.close()
 
-    timer = threading.Timer(timeout, close)
+    timer = threading.Timer(remaining, close)
     timer.daemon = True
     timer.start()
     try:
         connection.set_tunnel(parsed.hostname, 443)
+        if expired.is_set() or time.monotonic() >= deadline:
+            return "failed", "匿名探测超时"
         connection.connect()
         active_socket.append(connection.sock)
         if expired.is_set() or time.monotonic() >= deadline:
@@ -295,11 +307,13 @@ for item in targets:
     jobs.put(item)
 
 def probe(item):
-    remaining = min(3, max(0.1, deadline - time.monotonic()))
-    conn = http.client.HTTPSConnection('127.0.0.1', port, timeout=remaining, context=ssl.create_default_context())
+    probe_deadline = min(deadline, time.monotonic() + 3)
+    context = ssl.create_default_context()
+    remaining = probe_deadline - time.monotonic()
+    if remaining <= 0: return False, 0
+    conn = http.client.HTTPSConnection('127.0.0.1', port, timeout=remaining, context=context)
     sockets = []
     expired = threading.Event()
-    probe_deadline = time.monotonic() + remaining
     code = 0
     def close():
         expired.set()
@@ -314,6 +328,7 @@ def probe(item):
     try:
         target = urlsplit(item['url'])
         conn.set_tunnel(target.hostname, 443)
+        if expired.is_set() or time.monotonic() >= probe_deadline: return False, code
         conn.connect()
         sockets.append(conn.sock)
         if expired.is_set() or time.monotonic() >= probe_deadline: return False, code
@@ -363,6 +378,7 @@ def worker():
         try: item = jobs.get_nowait()
         except queue.Empty: return
         ok, code = probe(item)
+        if time.monotonic() >= deadline: return
         results.put({'service':item['service'], 'status':'passed' if ok else 'failed', 'http_status':code})
 
 for _ in range(min(4, len(targets))):

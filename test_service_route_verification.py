@@ -36,29 +36,64 @@ def test_targets_cover_all_bound_sources_but_never_import_custom_addresses():
     assert "never-copy" not in json.dumps(rows)
 
 
-def test_parallel_deadline_reports_each_target_without_waiting_for_stuck_probe():
+def test_parallel_deadline_reports_each_target_without_waiting_for_stuck_probe(monkeypatch):
     targets = verification.bound_route_targets({"service_profile_bindings": {
         service: "source" for service in ("openai", "claude", "google_ai", "youtube", "github")},
         "builtin_sites": {"youtube": True, "github": True}})
     release = threading.Event()
-    active, peak = [], []
+    started = []
     lock = threading.Lock()
+    # Let the four workers start before expiring the synthetic batch. A
+    # loaded Windows scheduler can take longer than the entire 150ms budget.
+    expired = threading.Event()
+    safety = time.monotonic() + 3
+    monkeypatch.setattr(verification, "time", SimpleNamespace(
+        monotonic=lambda: 1.0 if expired.is_set() or time.monotonic() >= safety else 0.0,
+    ))
+    returned = threading.Event()
 
     def slow(target, timeout):
         with lock:
-            active.append(target["service"])
-            peak.append(len(active))
-        release.wait(1)
+            started.append(target["service"])
+            if len(started) == 4:
+                expired.set()
+        release.wait(4)
+        returned.set()
         return "passed", "synthetic"
 
-    started = time.monotonic()
     try:
         result = verification.verify_targets(targets, slow, deadline=0.15)
-        assert time.monotonic() - started < 0.7
+        assert not returned.is_set()
         assert len(result) == 5 and all(row["status"] == "unverified" for row in result)
-        assert max(peak) <= 4
+        assert len(set(started)) == len(started) == 4
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("phase", ["before_start", "before_probe", "during_probe"])
+def test_expired_batch_never_launches_a_late_probe(monkeypatch, phase):
+    targets = verification.bound_route_targets({"service_profile_bindings": {"openai": "a"}})
+    called = []
+    expired = threading.Event()
+    safety = time.monotonic() + 3
+    monkeypatch.setattr(verification, "time", SimpleNamespace(
+        monotonic=lambda: 1.0 if expired.is_set() or time.monotonic() >= safety else 0.0,
+    ))
+    owner = threading.current_thread()
+
+    def check():
+        if phase == "before_probe" and threading.current_thread() is not owner:
+            expired.set()
+        return False
+
+    def probe(*_):
+        called.append(True)
+        expired.set()
+        return "passed", "too late"
+
+    result = verification.verify_targets(targets, probe, deadline=0 if phase == "before_start" else 0.15, cancelled=check)
+    assert bool(called) == (phase == "during_probe")
+    assert result[0]["status"] == "unverified"
 
 
 def test_cancelled_batch_does_not_start_probes():
@@ -216,7 +251,8 @@ def test_expected_skips_and_unchanged_do_not_create_warning(monkeypatch):
 
 
 @pytest.mark.parametrize("remote", [False, True])
-def test_timer_expiring_during_tls_connect_never_sends_request(monkeypatch, remote):
+@pytest.mark.parametrize("phase", ["before_connect", "during_connect"])
+def test_timer_expiring_during_tls_connect_never_sends_request(monkeypatch, remote, phase):
     target = verification.bound_route_targets({"service_profile_bindings": {"openai": "a"}})[0]
     calls, timers = [], []
     class Timer:
@@ -228,8 +264,11 @@ def test_timer_expiring_during_tls_connect_never_sends_request(monkeypatch, remo
     class Connection:
         sock = None
         def __init__(self, *args, **kwargs): pass
-        def set_tunnel(self, *args): pass
+        def set_tunnel(self, *args):
+            if phase == "before_connect":
+                timers[-1].callback()
         def connect(self):
+            calls.append("connect")
             timers[-1].callback()
             self.sock = SimpleNamespace(shutdown=lambda *_: calls.append("shutdown"))
         def request(self, *_args, **_kwargs): pytest.fail("Expired TLS connection issued a request")
@@ -244,7 +283,8 @@ def test_timer_expiring_during_tls_connect_never_sends_request(monkeypatch, remo
         result = verification.parse_remote_records((target,), 0, output.getvalue())[0]["status"]
     else:
         result = verification.probe_target(target, 17897)[0]
-    assert result == "failed" and "shutdown" in calls
+    assert result == "failed" and "close" in calls
+    assert ("connect" in calls) == ("shutdown" in calls) == (phase == "during_connect")
 
 
 @pytest.mark.parametrize("change", ["config-before", "config-after", "pid-after", "foreign-process"])
