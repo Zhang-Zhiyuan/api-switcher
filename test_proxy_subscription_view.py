@@ -21,6 +21,8 @@ def setup(harness, state):
     setattr(tab, prefix + "_busy", False)
     tab._ssh_busy = False
     tab._require_selected_servers = lambda _: ["synthetic"]
+    tab._selected_server_names = {"synthetic"}
+    tab._server_profile_map = {}
     setattr(tab, "_current" + prefix + "_subscription_profile_id", lambda: "a")
     setattr(tab, "_refresh" + prefix + "_subscription_profile_options", lambda *_: None)
     setattr(tab, "_apply" + prefix + "_subscription_profile_inputs", lambda *_: None)
@@ -41,8 +43,12 @@ def test_same_id_reload_once_and_never_test_while_old_rows_are_visible(cache_res
     measure = h.tab._measure_subscription_latencies if not h.prefix else h.tab._measure_proxy_subscription_latencies
     measure(all_nodes=True)
     assert "正在同步" in h.status[-1][0] and len(h.threads) == 1
+    started = []
+    setattr(h.tab, "_measure" + h.prefix + "_subscription_latencies", lambda **opts: started.append(opts))
     h.run_worker()
+    assert not started
     h.drain_callbacks()
+    assert len(started) == 1 and started[0]["all_nodes"]
     assert h.loaded == [(h.cached.nodes, "restored-node")]
     assert not sync() and not h.threads
     state["profiles"]["a"].update(selected_node_key="other", updated_at="new time", node_latencies={"k": {}})

@@ -2036,6 +2036,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._server_resume_render_after_id = None
 
     def _suspend_background_work(self):
+        subscription_view.cancel_wait(self)
         if self._initial_refresh_after_id:
             self._deferred_initial_refresh_pending = True
             self._cancel_after_callback("_initial_refresh_after_id")
@@ -2579,6 +2580,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         signature = self._proxy_latency_source_signature(server_names)
         if signature == getattr(self, "_proxy_latency_target_signature", None):
             return
+        subscription_view.cancel_wait(self, announce=True)
         # A -> B -> A must invalidate the first A task, including pending
         # probes that have not yet resolved a server alias to its endpoint.
         self._proxy_latency_target_generation = getattr(self, "_proxy_latency_target_generation", 0) + 1
@@ -2795,6 +2797,8 @@ class SSHTab(ctk.CTkScrollableFrame):
             self._proxy_target_label.configure(text="已选目标: 未勾选服务器", text_color=COLORS["warning"])
 
     def _set_proxy_busy(self, busy: bool):
+        if busy:
+            subscription_view.cancel_wait(self)
         self._proxy_busy = busy
         if busy:
             self._invalidate_proxy_runtime("代理操作进行中，完成后请重新检查运行状态")
@@ -3142,6 +3146,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             disclosure.set_context(profile_id, dirty=dirty, busy=busy)
 
     def _on_proxy_subscription_profile_form_edited(self, _event=None):
+        subscription_view.cancel_wait(self, announce=True)
         if not str(
             getattr(self, "_proxy_subscription_profile_edit_id", "") or ""
         ):
@@ -3149,6 +3154,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._update_proxy_subscription_profile_form_controls()
 
     def _on_proxy_subscription_profile_clipboard_edit(self, _event=None):
+        subscription_view.cancel_wait(self, announce=True)
         if not str(
             getattr(self, "_proxy_subscription_profile_edit_id", "") or ""
         ):
@@ -3183,6 +3189,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             self._proxy_subscription_profile_loading = False
 
     def _enter_new_proxy_subscription_profile(self, *, announce: bool = True):
+        subscription_view.cancel_wait(self)
         switch_node_draft_source(
             self, self.__dict__.get("_proxy_node_text"), "", self._set_proxy_selected_summary, "待部署节点",
         )
@@ -3629,7 +3636,10 @@ class SSHTab(ctk.CTkScrollableFrame):
             if completed or getattr(self, "_destroyed", False):
                 return
             try:
-                if generation != self._proxy_saved_subscription_load_generation or not self.winfo_exists():
+                if not self.winfo_exists():
+                    return
+                if generation != self._proxy_saved_subscription_load_generation:
+                    subscription_view.finish_read(self, read)
                     return
             except Exception:
                 return
@@ -3677,6 +3687,8 @@ class SSHTab(ctk.CTkScrollableFrame):
                 self._schedule_proxy_startup_refresh()
             if schedule_periodic:
                 self._schedule_proxy_periodic_update(initial=True)
+            if not error and cached_result and cached_result.nodes:
+                subscription_view.resume_quick_test(self, read, remote_proxy)
 
         def run():
             try:
@@ -4559,17 +4571,17 @@ class SSHTab(ctk.CTkScrollableFrame):
     def _measure_selected_proxy_subscription_quality(self):
         self._measure_proxy_subscription_qualities()
 
-    def _measure_proxy_subscription_latencies(self, *, all_nodes: bool = False, missing_only: bool = False):
+    def _measure_proxy_subscription_latencies(self, *, all_nodes: bool = False, missing_only: bool = False, _restored=False):
         if self._proxy_busy or getattr(self, "_ssh_busy", False):
             show_toast(self.winfo_toplevel(), "远端代理操作正在进行中，请稍等", is_error=True)
             return
         server_names = self._require_selected_servers(self._set_proxy_status)
         if not server_names:
             return
-        if self.__dict__.get("_displayed_subscription_cache"):
+        if not _restored and self.__dict__.get("_displayed_subscription_cache"):
             self._sync_shared_proxy_subscription_profile()
         if subscription_view.loading(self, self._proxy_saved_subscription_load_generation):
-            self._set_proxy_status("正在同步最新订阅，请在节点加载完成后测速", "warning")
+            subscription_view.wait_for_cache(self, all_nodes=all_nodes, missing_only=missing_only, server_names=server_names)
             return
         if not self._proxy_subscription_nodes:
             message = "请先拉取订阅，再对 SSH 目标测速"
@@ -4794,6 +4806,8 @@ class SSHTab(ctk.CTkScrollableFrame):
         return self._proxy_quality_candidate_nodes(), self._proxy_subscription_batch_scope_label()
 
     def _cancel_proxy_subscription_quality(self):
+        if subscription_view.cancel_wait(self, announce=True):
+            return
         latency_event = getattr(self, "_proxy_latency_cancel_event", None)
         if latency_event is not None:
             if not latency_event.is_set():

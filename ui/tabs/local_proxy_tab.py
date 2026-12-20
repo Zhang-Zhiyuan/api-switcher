@@ -1143,6 +1143,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._saved_subscription_after_id = None
 
     def _suspend_background_work(self):
+        subscription_view.cancel_wait(self)
         if self._subscription_picker_after_id:
             self._deferred_subscription_picker_pending = True
         if self._node_text_after_id:
@@ -1291,6 +1292,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._routing_status_label.configure(text=safe_feedback_text(message), text_color=color)
 
     def _set_busy(self, busy: bool):
+        if busy:
+            subscription_view.cancel_wait(self)
         self._busy = busy
         state = "disabled" if busy else "normal"
         for button in (
@@ -2111,11 +2114,13 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             disclosure.set_context(profile_id, dirty=dirty, busy=busy)
 
     def _on_subscription_profile_form_edited(self, _event=None):
+        subscription_view.cancel_wait(self, announce=True)
         if not str(getattr(self, "_subscription_profile_edit_id", "") or ""):
             self._subscription_profile_new_mode_selected = True
         self._update_subscription_profile_form_controls()
 
     def _on_subscription_profile_clipboard_edit(self, _event=None):
+        subscription_view.cancel_wait(self, announce=True)
         if not str(getattr(self, "_subscription_profile_edit_id", "") or ""):
             self._subscription_profile_new_mode_selected = True
         try:
@@ -2148,6 +2153,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             self._subscription_profile_loading = False
 
     def _enter_new_subscription_profile(self, *, announce: bool = True):
+        subscription_view.cancel_wait(self)
         switch_node_draft_source(
             self, self.__dict__.get("_node_text"), "", self._set_selected_summary, "待启动节点",
         )
@@ -2625,7 +2631,10 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             if completed or getattr(self, "_destroyed", False):
                 return
             try:
-                if generation != self._saved_subscription_load_generation or not self.winfo_exists():
+                if not self.winfo_exists():
+                    return
+                if generation != self._saved_subscription_load_generation:
+                    subscription_view.finish_read(self, read)
                     return
             except Exception:
                 return
@@ -2681,6 +2690,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 self._schedule_startup_refresh()
             if schedule_periodic:
                 self._schedule_periodic_update(initial=True)
+            if not error and cached_result and cached_result.nodes:
+                subscription_view.resume_quick_test(self, read, remote_proxy)
 
         def run():
             try:
@@ -3620,15 +3631,15 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             self._set_status(message, "error")
             show_toast(self.winfo_toplevel(), message, is_error=True)
 
-    def _measure_subscription_latencies(self, *, all_nodes: bool = False, missing_only: bool = False):
+    def _measure_subscription_latencies(self, *, all_nodes: bool = False, missing_only: bool = False, _restored=False):
         """Quick coverage only: never silently run AI deep probes or change selection."""
         if self._busy:
             show_toast(self.winfo_toplevel(), "本机代理操作正在进行中，请稍等", is_error=True)
             return
-        if self.__dict__.get("_displayed_subscription_cache"):
+        if not _restored and self.__dict__.get("_displayed_subscription_cache"):
             self._sync_shared_subscription_profile()
         if subscription_view.loading(self, self._saved_subscription_load_generation):
-            self._set_status("正在同步最新订阅，请在节点加载完成后测速", "warning")
+            subscription_view.wait_for_cache(self, all_nodes=all_nodes, missing_only=missing_only)
             return
         if missing_only and self._subscription_nodes:
             nodes = subscription_view.missing_nodes(self._subscription_nodes, self._latency_results)
@@ -4233,6 +4244,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         return self._quality_candidate_nodes(), self._subscription_batch_scope_label()
 
     def _cancel_subscription_test(self):
+        if subscription_view.cancel_wait(self, announce=True):
+            return
         event = getattr(self, "_latency_cancel_event", None)
         if event is None:
             self._cancel_subscription_quality()

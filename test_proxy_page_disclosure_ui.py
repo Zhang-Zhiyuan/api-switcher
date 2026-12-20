@@ -83,11 +83,29 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
         all_test = getattr(tab, f"_{prefix}latency_all_button")
         missing = getattr(tab, f"_{prefix}latency_missing_button")
         assert missing.cget("text") == "补测缺项" and missing.cget("state") == "disabled"
+        cancel = getattr(tab, f"_{prefix}quality_cancel_button")
+        # Use the real button commands with an in-memory cache read. Do not
+        # deliver a completion here: cancellation must only clear the intent.
+        from ui import subscription_view
+        with monkeypatch.context() as patch:
+            patch.setattr(tab, f"_sync_shared_{prefix}subscription_profile", lambda: False)
+            if kind == "ssh":
+                patch.setattr(tab, "_require_selected_servers", lambda _: ["synthetic"])
+            state = {"active_profile_id": "synthetic", "cache_revision": "old"}
+            subscription_view.mark_snapshot(tab, state)
+            state["cache_revision"] = "new"
+            generation = getattr(tab, f"_{prefix}saved_subscription_load_generation")
+            read = subscription_view.begin_read(tab, state, generation)
+            all_test.configure(state="normal")
+            all_test.invoke()
+            assert cancel.cget("text") == "取消等待" and cancel.cget("state") == "normal"
+            cancel.invoke()
+            assert cancel.cget("text") == "取消检测" and cancel.cget("state") == "disabled"
+            assert read.pending is None and subscription_view.finish_read(tab, read)
         requests = []
         monkeypatch.setattr(tab, f"_measure_{prefix}subscription_latencies", lambda **kwargs: requests.append(kwargs))
         missing.configure(state="normal")
         scoped_test = getattr(tab, f"_{prefix}latency_button")
-        cancel = getattr(tab, f"_{prefix}quality_cancel_button")
         name_entry.insert(0, "尚未保存的订阅名称")
         url_entry.insert(0, "https://subscription.example.invalid/synthetic")
         auto_var.set(True)
