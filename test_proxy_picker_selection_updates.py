@@ -106,29 +106,29 @@ def test_hidden_selection_is_not_repainted(picker):
     assert not picker._row_cache["1"]["button"].updates
 
 
-def test_empty_result_summary_omits_unused_counters_but_identifies_test_records(picker):
+def test_empty_result_summary_omits_unused_counters_but_identifies_pending_nodes(picker):
     picker._summary_label = Control()
     picker._summary_counts = {}
     picker._render_plan_pending = False
     picker._last_match_count = len(picker._nodes)
     picker._update_summary_label()
-    assert picker._summary_label.updates[-1]["text"] == "共 300 个；测速记录 0/300；可连 0；未测 300"
+    assert picker._summary_label.updates[-1]["text"] == "测速完成 0/300  ·  可连 0  ·  待补测 300"
 
 
 def test_summary_keeps_cancelled_incomplete_expired_and_loading_feedback(picker):
     picker._summary_label = Control()
-    picker._summary_counts = {"ok": 10, "measured": 20, "quality": 8, "high_quality": 3,
+    picker._summary_counts = {"ok": 10, "measured": 20, "pending": 287, "quality": 8, "high_quality": 3,
                               "cached_quality": 2, "cancelled": 1, "incomplete": 2, "expired": 4}
     picker._render_plan_pending = True
     picker._checkbox_sync_after_id = "synthetic"
     picker._checked_keys = {"0", "1"}
     picker._update_summary_label(match_count=11)
     text = picker._summary_label.updates[-1]["text"]
-    for part in ("测速记录 20/300", "可连 10", "质量记录 8", "高质 3", "质量缓存 2",
+    for part in ("测速完成 13/300", "待补测 287", "未测 280", "可连 10", "质量记录 8", "高质 3", "质量缓存 2",
                  "勾选 2", "匹配 11", "已取消 1", "未完成 2", "已过期 4",
                  "正在加载节点列表", "正在更新勾选显示"):
         assert part in text
-    assert "已测延迟" not in text  # A record can be cancelled/incomplete, not a completed latency.
+    assert "测速完成 20/300" not in text  # Cancelled, incomplete and stale entries do not count.
 
 
 def test_group_count_is_checkbox_scope_not_running_node(picker):

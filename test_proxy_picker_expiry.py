@@ -79,6 +79,58 @@ def test_partial_ssh_coverage_keeps_latency_visible_and_pending(clock):
     assert not matches(obj, "不可连")
     label, color = obj._row_presentation(obj._nodes[0])[3:5]
     assert "21ms" in label and "部分未测" in label and color == COLORS["warning"]
+    assert matches(obj, "待补测") == obj._nodes
+    clock["now"] += timedelta(minutes=31)
+    assert matches(obj, "待补测") == matches(obj, "已过期") == obj._nodes
+    assert not matches(obj, "未完成") and not matches(obj, "可连")
+    assert obj._row_presentation(obj._nodes[0])[3:5] == ("已过期", COLORS["muted_soft"])
+
+
+def test_pending_matches_actual_retry_scope_and_refreshes_on_expiry(clock):
+    from ui.subscription_view import missing_nodes
+
+    records = [
+        record(clock, age=1799), record(clock, ok=False),
+        None, record(clock, cancelled=True), dict(record(clock), incomplete=True, ok=False),
+        record(clock, age=1820), dict(record(clock), latency_ms=-2),
+        dict(record(clock), partial_coverage=True),
+    ]
+    obj = parsed_picker(records)
+    assert obj._summary_counts["multi_server"]
+    assert "部分未测" in obj._row_presentation(obj._nodes[-1])[3]
+    for expected in (6, 7, 8):
+        pending = matches(obj, "待补测")
+        assert tuple(pending) == missing_nodes(obj._nodes, obj._latency_results)
+        assert len(pending) == obj._summary_counts["pending"] == expected
+        clock["now"] += timedelta(seconds=2 if expected == 6 else 1800)
+
+
+@pytest.mark.parametrize("prefer_quality", [False, True])
+def test_fresh_node_moves_onto_first_page_when_earlier_results_expire(clock, prefer_quality):
+    obj = parsed_picker([record(clock, age=1799) for _ in range(40)] + [record(clock)])
+    obj._prefer_quality_sort = prefer_quality
+    selected = obj._nodes[-1]
+    obj._selected_key = obj._node_key(selected)
+    obj._checked_keys = {obj._selected_key}
+    clock["now"] += timedelta(seconds=2)
+    assert matches(obj, "全部")[0] is selected
+    assert matches(obj, "可连") == [selected]
+    assert len(matches(obj, "待补测")) == 40
+    assert obj.selected_item() is selected and obj.checked_items() == [selected]
+
+
+def test_one_freshness_read_per_row_for_label_filters_and_counts(clock, monkeypatch):
+    checks = []
+    original = remote_proxy.proxy_node_latency_fresh
+
+    def count(result):
+        checks.append(result)
+        return original(result)
+
+    monkeypatch.setattr(remote_proxy, "proxy_node_latency_fresh", count)
+    obj = picker([record(clock), record(clock, ok=False), record(clock, age=1802)])
+    assert matches(obj, "待补测") == obj._nodes[-1:]
+    assert len(checks) == 3
 
 
 def test_fresh_failed_expired_cancelled_and_missing_have_distinct_filters(clock):

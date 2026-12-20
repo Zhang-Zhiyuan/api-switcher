@@ -97,21 +97,37 @@ def test_finished_latency_results_replace_untested_labels_across_pages(view):
     picker._render_nodes()
     drain(view)
     assert not picker.filtered_items()
-    assert "测速记录 1000/1000" in picker._summary_label.cget("text")
+    assert "测速完成 1000/1000" in picker._summary_label.cget("text")
+    picker._filter_combo.set("待补测")
+    picker._render_nodes()
+    drain(view)
+    assert not picker.filtered_items()
+    assert "暂无待补测节点" in picker._empty_message(1000, 0)
 
 
-def test_summary_separates_missing_results_from_cancelled_and_incomplete(view):
+def test_summary_separates_missing_results_from_cancelled_and_incomplete(view, tmp_path):
+    from tools.ui_visual_audit import capture_window_image
+
     picker = view.picker
     first, second = view.nodes[:2]
     cancelled_key, incomplete_key = picker._node_key(first), picker._node_key(second)
-    picker.set_nodes(view.nodes[:3], {
+    assert "待补测" in picker._filter_combo.cget("values")
+    picker._filter_combo.set("待补测")
+    picker.set_nodes(view.nodes[:5], {
         cancelled_key: remote_proxy.ProxyNodeLatencyResult(cancelled_key, False, cancelled=True),
         incomplete_key: remote_proxy.ProxyNodeLatencyResult(incomplete_key, False, incomplete=True),
+        picker._node_key(view.nodes[3]): remote_proxy.ProxyNodeLatencyResult(picker._node_key(view.nodes[3]), False),
+        picker._node_key(view.nodes[4]): remote_proxy.ProxyNodeLatencyResult(picker._node_key(view.nodes[4]), True, 27),
     })
     drain(view)
     summary = picker._summary_label.cget("text")
     assert "未测 1" in summary
     assert "已取消 1" in summary and "未完成 1" in summary
+    assert "测速完成 2/5" in summary and "待补测 3" in summary
+    assert picker.filtered_items() == picker.batch_items() == view.nodes[:3]
+    assert set(picker._visible_node_rows) == {picker._node_key(item) for item in view.nodes[:3]}
+    settle(view.root)
+    capture_window_image(view.window).save(tmp_path / "picker-pending.png")
 
 
 def test_last_page_search_and_return_preserve_hidden_selection_and_checks(view):

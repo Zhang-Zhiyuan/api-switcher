@@ -4278,6 +4278,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             self._proxy_latency_results,
             current_key,
             self._proxy_quality_results,
+            prefer_quality=self._proxy_prefer_quality_sort,
         )
         self._proxy_subscription_picker.set_enabled(bool(options) and not self._proxy_busy)
         if current_key:
@@ -4456,6 +4457,10 @@ class SSHTab(ctk.CTkScrollableFrame):
                 if str(current_state.get("active_profile_id") or "") != profile_id:
                     self._refresh_proxy_subscription_profile_options(current_state)
                     self._apply_proxy_subscription_profile_inputs(current_state)
+                    self._proxy_latency_results = {}
+                    self._proxy_latency_server_count = 0
+                    self._proxy_quality_results = {}
+                    self._proxy_prefer_quality_sort = False
                     self._set_proxy_subscription_nodes(())
                     message = "订阅操作完成时当前分组已切换，未覆盖当前页面。"
                     if not payload["ok"]:

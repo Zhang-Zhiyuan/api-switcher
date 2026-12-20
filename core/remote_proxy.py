@@ -2093,6 +2093,14 @@ def ping0_detail_url_for_proxy_node(node: dict) -> str:
     return "https://ping0.cc/ip/" + urlparse.quote(target, safe=":.")
 
 
+def _proxy_latency_partial_success(result: ProxyNodeLatencyResult | dict) -> bool:
+    """A completed SSH batch may still have failed on some of the servers."""
+    return proxy_node_latency_partial_coverage(result) or (
+        isinstance(result, SSHNodeLatencyResult)
+        and any(not proxy_node_latency_ok(value) for _, value in result.server_results)
+    )
+
+
 def sort_proxy_subscription_nodes(
     nodes,
     latency_results: dict[str, ProxyNodeLatencyResult | dict] | None = None,
@@ -2109,13 +2117,15 @@ def sort_proxy_subscription_nodes(
         region_index = PROXY_REGION_ORDER.index(region) if region in PROXY_REGION_ORDER else len(PROXY_REGION_ORDER)
         latency_result = latencies.get(node_key)
         latency_fresh = proxy_node_latency_fresh(latency_result)
-        latency = proxy_node_latency_ms(latency_result) if latency_fresh else None
+        partial = False
         if latency_fresh and proxy_node_latency_ok(latency_result):
             status_sort = 0
+            partial = _proxy_latency_partial_success(latency_result)
         elif latency_fresh and proxy_node_latency_explicitly_unreachable(latency_result):
             status_sort = 2
         else:
             status_sort = 1
+        latency = proxy_node_latency_ms(latency_result) if latency_fresh else None
         latency_sort = latency if latency is not None else 10**9
         display_name = str(item.node.get("name") or item.display_name()).lower()
         if prefer_quality:
@@ -2123,8 +2133,9 @@ def sort_proxy_subscription_nodes(
             quality_sort = -proxy_node_quality_score(quality_result)
             quality_measured_sort = 0 if proxy_node_quality_measured(quality_result) else 1
             ai_proxy_sort = 0 if proxy_node_quality_for_ai_proxy_ok(quality_result) else 1
-            return (status_sort, ai_proxy_sort, quality_measured_sort, quality_sort, latency_sort, region_index, region, display_name)
-        return (region_index, region, status_sort, latency_sort, display_name)
+            return (status_sort, ai_proxy_sort, quality_measured_sort, quality_sort,
+                    partial, latency_sort, region_index, region, display_name)
+        return (region_index, region, status_sort, partial, latency_sort, display_name)
 
     return tuple(sorted(items, key=sort_key))
 
@@ -2159,18 +2170,18 @@ def best_proxy_subscription_node_by_latency(
     latency_results: dict[str, ProxyNodeLatencyResult | dict] | None,
     quality_results: dict[str, ProxyNodeQualityResult | dict] | None = None,
 ) -> ProxySubscriptionNode | None:
-    """Choose the fastest reachable node allowed by automatic-selection policy."""
+    """Prefer current results covering all servers, then the lowest latency."""
 
     best = None
-    best_latency = None
+    best_rank = None
     for item in automatic_proxy_subscription_nodes(nodes, quality_results):
         result = (latency_results or {}).get(proxy_subscription_node_key(item))
-        latency = proxy_node_latency_ms(result)
-        if latency is None or not proxy_node_latency_ok(result):
+        if not proxy_node_latency_ok(result) or not proxy_node_latency_fresh(result):
             continue
-        if best is None or latency < best_latency:
+        rank = (_proxy_latency_partial_success(result), proxy_node_latency_ms(result))
+        if best_rank is None or rank < best_rank:
             best = item
-            best_latency = latency
+            best_rank = rank
     return best
 
 
@@ -2181,29 +2192,20 @@ def best_proxy_subscription_node_for_hot_update(
 ) -> tuple[ProxySubscriptionNode | None, str]:
     """Choose a connected fallback without preferring a known-bad IP over unknown evidence."""
 
-    connected = tuple(
-        item
-        for item in sort_proxy_subscription_nodes(
-            automatic_proxy_subscription_nodes(nodes, quality_results),
-            latency_results,
-        )
-        if proxy_node_latency_ok((latency_results or {}).get(proxy_subscription_node_key(item)))
+    latencies = latency_results or {}
+    reachable = []
+    for item in nodes or ():
+        if not isinstance(item, ProxySubscriptionNode):
+            continue
+        result = latencies.get(proxy_subscription_node_key(item))
+        if proxy_node_latency_ok(result) and proxy_node_latency_fresh(result):
+            reachable.append(item)
+    connected = sort_proxy_subscription_nodes(
+        automatic_proxy_subscription_nodes(reachable, quality_results),
+        latencies,
     )
     if not connected:
-        blocked_connected = any(
-            not proxy_subscription_node_auto_selectable(
-                item,
-                (quality_results or {}).get(proxy_subscription_node_key(item)),
-            )
-            and proxy_node_latency_ok(
-                (latency_results or {}).get(proxy_subscription_node_key(item))
-            )
-            for item in (nodes or [])
-            if isinstance(item, ProxySubscriptionNode)
-        )
-        if blocked_connected:
-            return None, "policy_excluded"
-        return None, "unreachable"
+        return None, "policy_excluded" if reachable else "unreachable"
     if not quality_results:
         return connected[0], "latency"
 
@@ -3482,13 +3484,22 @@ def proxy_node_latency_incomplete(result: ProxyNodeLatencyResult | dict | None) 
     return False
 
 
-def proxy_node_latency_needs_test(result: ProxyNodeLatencyResult | dict | None) -> bool:
+def proxy_node_latency_partial_coverage(result: ProxyNodeLatencyResult | dict | None) -> bool:
+    """Some SSH targets have no verdict yet, even if others are reachable."""
+    if isinstance(result, dict):
+        return result.get("partial_coverage") is True
+    return getattr(result, "partial_coverage", False) is True
+
+
+def proxy_node_latency_needs_test(
+    result: ProxyNodeLatencyResult | dict | None, *, fresh: bool | None = None,
+) -> bool:
     """A timely negative verdict counts as tested. Unfinished probes do not."""
     return (
         result is None or proxy_node_latency_invalid(result)
         or proxy_node_latency_cancelled(result) or proxy_node_latency_incomplete(result)
-        or getattr(result, "partial_coverage", False) is True
-        or not proxy_node_latency_fresh(result)
+        or proxy_node_latency_partial_coverage(result)
+        or not (proxy_node_latency_fresh(result) if fresh is None else fresh)
     )
 
 
@@ -3549,14 +3560,16 @@ def proxy_node_latency_attempts(result: ProxyNodeLatencyResult | dict | None) ->
     return _proxy_latency_integer(value) or 0
 
 
-def proxy_node_latency_label(result: ProxyNodeLatencyResult | dict | None) -> str:
+def proxy_node_latency_label(
+    result: ProxyNodeLatencyResult | dict | None, *, fresh: bool | None = None,
+) -> str:
     if proxy_node_latency_invalid(result):
         return "结果无效"
     if proxy_node_latency_cancelled(result):
         return "已取消"
     if proxy_node_latency_incomplete(result):
         return "未完成"
-    if result is not None and not proxy_node_latency_fresh(result):
+    if result is not None and not (proxy_node_latency_fresh(result) if fresh is None else fresh):
         return "已过期"
     latency = proxy_node_latency_ms(result)
     if latency is not None and proxy_node_latency_ok(result):
@@ -3608,6 +3621,7 @@ def proxy_node_latency_explicitly_unreachable(
     return bool(
         not proxy_node_latency_cancelled(result)
         and not proxy_node_latency_incomplete(result)
+        and not proxy_node_latency_partial_coverage(result)
         and not proxy_node_latency_invalid(result)
         and proxy_node_latency_fresh(result)
         and not proxy_node_latency_ok(result)

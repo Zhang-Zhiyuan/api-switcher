@@ -221,6 +221,37 @@ def test_subscription_fetch_reserves_before_save_until_download_finishes(guarded
     assert h.current_nodes == ("new-node",)
 
 
+@pytest.mark.parametrize("saved_path", ["", "other.yaml"])
+def test_cross_tab_switch_after_download_clears_previous_measurements_before_restore(guarded_fetch, saved_path):
+    h = guarded_fetch
+    setattr(h.tab, f"{h.prefix}_prefer_quality_sort", True)
+    if h.prefix:
+        h.tab._proxy_latency_server_count = 2
+    h.operation()
+    h.run_task()
+    # The other tab switches after the worker releases the shared lock, while
+    # the callback is queued. Both subscriptions may contain identical nodes.
+    state = {"active_profile_id": "other", "saved_path": saved_path}
+    h.module.remote_proxy.load_proxy_subscription_state = lambda: state
+    setattr(h.tab, f"_refresh{h.prefix}_subscription_profile_options", lambda _state: None)
+    setattr(h.tab, f"_apply{h.prefix}_subscription_profile_inputs", lambda _state: None)
+    restored = []
+
+    def restore(current, generation):
+        assert not getattr(h.tab, f"{h.prefix}_latency_results")
+        restored.append(current)
+
+    setattr(h.tab, f"_load{h.prefix}_subscription_cache_for_state", restore)
+    h.drain()
+    assert restored == ([state] if saved_path else [])
+    assert not h.current_nodes
+    assert not getattr(h.tab, f"{h.prefix}_latency_results")
+    assert not getattr(h.tab, f"{h.prefix}_quality_results")
+    assert not getattr(h.tab, f"{h.prefix}_prefer_quality_sort")
+    if h.prefix:
+        assert h.tab._proxy_latency_server_count == 0
+
+
 @pytest.mark.parametrize("hot", [False, True])
 def test_subscription_cancelled_save_releases_timer_lock(guarded_fetch, hot):
     h = guarded_fetch
@@ -268,6 +299,8 @@ def test_subscription_ignores_stale_results_even_for_same_profile(guarded_fetch,
         api.load_proxy_subscription_state = unreadable
     h.drain()
     assert h.current_nodes == ("old-node",)
+    assert getattr(h.tab, f"{h.prefix}_latency_results") is h.latencies
+    assert getattr(h.tab, f"{h.prefix}_quality_results") is h.qualities
     assert h.statuses[-1][-1] == "warning"
     assert h.cache[-1][-1] == "warning"
     assert h.updates == [(True,), (False,)]

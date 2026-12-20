@@ -65,7 +65,7 @@ def _result_stamp(result):
 class ProxyNodePicker(ctk.CTkFrame):
     """Searchable, scrollable picker for large proxy subscriptions."""
 
-    FILTER_OPTIONS = ("全部", "可连", "不可连", "未测速", "未完成", "已取消", "已过期")
+    FILTER_OPTIONS = ("全部", "待补测", "可连", "不可连", "未测速", "未完成", "已取消", "已过期")
     REGION_ALL = "全部地区"
     QUALITY_OPTIONS = ("全部质量", "家宽高质", "家宽/运营商", "低风险", "机房/商宽", "代理风险", "未测质量")
     RENDER_BATCH_SIZE = 3
@@ -366,8 +366,9 @@ class ProxyNodePicker(ctk.CTkFrame):
             match_button.grid(row=0, column=1, sticky="e", padx=(8, 6), pady=0)
             clear_button.grid(row=0, column=2, sticky="e", pady=0)
 
-    def set_nodes(self, nodes, latency_results=None, selected_key: str = "", quality_results=None):
+    def set_nodes(self, nodes, latency_results=None, selected_key: str = "", quality_results=None, *, prefer_quality=None):
         previous_key = self._selected_key
+        self._prefer_quality_sort = prefer_quality
         self._nodes = list(nodes or [])
         self._latency_results = latency_results if isinstance(latency_results, dict) else {}
         self._quality_results = quality_results if isinstance(quality_results, dict) else {}
@@ -1636,7 +1637,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         if not self._scope_label:
             return
         color = COLORS["accent"] if self._checked_keys else COLORS["warning"] if self._has_active_filters() else COLORS["muted_soft"]
-        self._scope_label.configure(text=f"勾选/筛选范围: {self.batch_scope_label()}", text_color=color)
+        self._scope_label.configure(text=self.batch_scope_label(), text_color=color)
 
     def _update_summary_label(self, match_count: int | None = None, visible_count: int | None = None):
         if not self._summary_label:
@@ -1646,6 +1647,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         total = len(self._nodes)
         ok_count = int(self._summary_counts.get("ok") or 0)
         measured_count = int(self._summary_counts.get("measured") or 0)
+        pending_count = self._summary_counts.get("pending", total)
         cancelled_count = int(self._summary_counts.get("cancelled") or 0)
         incomplete_count = int(self._summary_counts.get("incomplete") or 0)
         expired_count = int(self._summary_counts.get("expired") or 0)
@@ -1653,21 +1655,15 @@ class ProxyNodePicker(ctk.CTkFrame):
         high_quality_count = int(self._summary_counts.get("high_quality") or 0)
         cached_quality_count = int(self._summary_counts.get("cached_quality") or 0)
         checked_count = len(self._checked_keys)
-        suffix = ""
-        if cancelled_count:
-            suffix += f"；已取消 {cancelled_count}"
-        if incomplete_count:
-            suffix += f"；未完成 {incomplete_count}"
-        if expired_count:
-            suffix += f"；已过期 {expired_count}"
-        if self._render_plan_pending:
-            suffix += "；正在加载节点列表"
-        if self.__dict__.get("_checkbox_sync_after_id") is not None:
-            suffix += "；正在更新勾选显示"
-        parts = [f"共 {total} 个", f"测速记录 {measured_count}/{total}", f"可连 {ok_count}"]
-        untested_count = max(0, total - measured_count)
-        if untested_count:
-            parts.append(f"未测 {untested_count}")
+        reachable = "至少一台可连" if self._summary_counts.get("multi_server") else "可连"
+        parts = [f"测速完成 {total - pending_count}/{total}", f"{reachable} {ok_count}"]
+        if pending_count:
+            pending = f"待补测 {pending_count}"
+            if cancelled_count or incomplete_count or expired_count:
+                reasons = (("未测", total - measured_count), ("已取消", cancelled_count),
+                           ("未完成", incomplete_count), ("已过期", expired_count))
+                pending += "（" + "、".join(f"{label} {n}" for label, n in reasons if n > 0) + "）"
+            parts.append(pending)
         if quality_count:
             parts.append(f"质量记录 {quality_count}")
         if high_quality_count:
@@ -1676,9 +1672,13 @@ class ProxyNodePicker(ctk.CTkFrame):
             parts.append(f"质量缓存 {cached_quality_count}")
         if checked_count:
             parts.append(f"勾选 {checked_count}")
-        if match_count != total:
-            parts.append(f"匹配 {match_count}")
-        self._summary_label.configure(text="；".join(parts) + suffix)
+            if match_count != total:
+                parts.append(f"匹配 {match_count}")
+        if self._render_plan_pending:
+            parts.append("正在加载节点列表")
+        if self.__dict__.get("_checkbox_sync_after_id") is not None:
+            parts.append("正在更新勾选显示")
+        self._summary_label.configure(text="  ·  ".join(parts))
 
     def _group_header_text(self, region: str, total: int, ok_count: int, high_count: int, checked: int) -> str:
         return f"{region or '其他'} · 全组 {total} 个 · 可连 {ok_count} · 高质 {high_count} · 勾选 {checked}"
@@ -1754,6 +1754,8 @@ class ProxyNodePicker(ctk.CTkFrame):
             latency_measured = bool(meta.get("latency_measured"))
             latency_cancelled = bool(meta.get("latency_cancelled"))
             latency_expired = bool(meta.get("latency_expired"))
+            if mode == "待补测" and not meta.get("latency_pending"):
+                continue
             if mode == "可连" and not latency_ok:
                 continue
             if mode == "不可连" and not meta.get("latency_unreachable"):
@@ -1778,6 +1780,9 @@ class ProxyNodePicker(ctk.CTkFrame):
     def _empty_message(self, total: int, quality_count: int) -> str:
         if total <= 0:
             return "暂无节点，请先拉取订阅"
+        if (getattr(self, "_filter_combo", None) and self._filter_combo.get() == "待补测"
+                and self._summary_counts.get("pending") == 0):
+            return "全部节点已测完，暂无待补测节点"
         mode = self._quality_combo.get() if self._quality_combo else "全部质量"
         if mode and mode != "全部质量" and quality_count <= 0:
             return "暂无质量结果，请先点击“IP 质量检测”"
@@ -1856,6 +1861,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         counts = {
             "ok": 0,
             "measured": 0,
+            "pending": 0,
             "cancelled": 0,
             "incomplete": 0,
             "expired": 0,
@@ -1892,6 +1898,10 @@ class ProxyNodePicker(ctk.CTkFrame):
                 regional[0] += 1
             if meta.get("latency_measured"):
                 counts["measured"] += 1
+            if meta.get("latency_pending"):
+                counts["pending"] += 1
+            if meta.get("latency_multi_server"):
+                counts["multi_server"] = True
             if meta.get("latency_cancelled"):
                 counts["cancelled"] += 1
             if meta.get("latency_incomplete"):
@@ -1922,6 +1932,13 @@ class ProxyNodePicker(ctk.CTkFrame):
         now = time.time()
         deadline = getattr(self, "_metadata_next_expiry", None)
         if (deadline is not None and now >= deadline) or now < checked - 1:
+            # Only tabs that supplied an explicit ranking mode own a sorted
+            # list. Preserve caller order for a standalone, unranked picker.
+            prefer_quality = self.__dict__.get("_prefer_quality_sort")
+            if prefer_quality is not None:
+                self._nodes = list(remote_proxy.sort_proxy_subscription_nodes(
+                    self._nodes, self._latency_results, self._quality_results, prefer_quality,
+                ))
             self._build_node_metadata()
             return True
         return False
@@ -1947,6 +1964,8 @@ class ProxyNodePicker(ctk.CTkFrame):
         )
 
     def _build_item_metadata(self, item) -> dict:
+        from core import remote_proxy
+
         node = item.node
         try:
             node_key = remote_proxy.proxy_subscription_node_key(item)
@@ -1962,8 +1981,13 @@ class ProxyNodePicker(ctk.CTkFrame):
         latency_fresh = not latency_invalid and remote_proxy.proxy_node_latency_fresh(latency)
         latency_cancelled = remote_proxy.proxy_node_latency_cancelled(latency)
         latency_incomplete = remote_proxy.proxy_node_latency_incomplete(latency)
-        latency_label = remote_proxy.proxy_node_latency_label(latency)
-        if latency_fresh and getattr(latency, "partial_coverage", False) is True:
+        # One timestamp check for the row, labels, filters and summary. The
+        # same decision drives the actual retry scope in subscription_view.
+        latency_pending = remote_proxy.proxy_node_latency_needs_test(latency, fresh=latency_fresh)
+        latency_ok = latency_fresh and remote_proxy.proxy_node_latency_ok(latency)
+        latency_label = remote_proxy.proxy_node_latency_label(latency, fresh=latency_fresh)
+        partial = remote_proxy.proxy_node_latency_partial_coverage(latency)
+        if latency_fresh and partial:
             latency_incomplete = True
             latency_label += "\n部分未测"
         latency_detail = remote_proxy.proxy_node_latency_detail(latency)
@@ -2007,12 +2031,11 @@ class ProxyNodePicker(ctk.CTkFrame):
             "latency": latency,
             "latency_label": latency_label,
             "latency_detail": latency_detail,
-            "latency_ok": (
-                latency_fresh
-                and remote_proxy.proxy_node_latency_ok(latency)
-            ),
+            "latency_ok": latency_ok,
+            "latency_pending": latency_pending,
+            "latency_multi_server": partial or bool(getattr(latency, "server_results", ())),
             "latency_fresh": latency_fresh,
-            "latency_unreachable": remote_proxy.proxy_node_latency_explicitly_unreachable(latency),
+            "latency_unreachable": not latency_pending and not latency_ok,
             "latency_measured": latency is not None and not latency_invalid,
             "latency_cancelled": latency_cancelled,
             "latency_incomplete": latency_incomplete,
@@ -2086,13 +2109,15 @@ class ProxyNodePicker(ctk.CTkFrame):
         return text[:70] + ("..." if len(text) > 70 else "")
 
     def _latency_color(self, result, *, fresh=None) -> str:
-        if remote_proxy.proxy_node_latency_incomplete(result) or getattr(result, "partial_coverage", False) is True:
+        if remote_proxy.proxy_node_latency_incomplete(result):
             return COLORS["warning"]
         if fresh is None:
             fresh = remote_proxy.proxy_node_latency_fresh(result)
         if (remote_proxy.proxy_node_latency_cancelled(result) or remote_proxy.proxy_node_latency_invalid(result)
                 or not fresh):
             return COLORS["muted_soft"]
+        if remote_proxy.proxy_node_latency_partial_coverage(result):
+            return COLORS["warning"]
         if remote_proxy.proxy_node_latency_ok(result):
             return COLORS["success"]
         if result is None:
