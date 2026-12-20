@@ -86,6 +86,39 @@ def test_partial_ssh_coverage_keeps_latency_visible_and_pending(clock):
     assert obj._row_presentation(obj._nodes[0])[3:5] == ("已过期", COLORS["muted_soft"])
 
 
+def test_completed_ssh_mixed_verdict_is_visible_searchable_and_not_pending(clock):
+    stamp = clock["now"].isoformat()
+    passed = remote_proxy.ProxyNodeLatencyResult("key", True, latency_ms=21, measured_at=stamp)
+    failed = remote_proxy.ProxyNodeLatencyResult("key", False, measured_at=stamp)
+    mixed = remote_proxy.SSHNodeLatencyResult(
+        "key", True, latency_ms=21, measured_at=stamp, detail="1/2 可用；source-a 未连通",
+        server_results=(("source-a", failed), ("source-b", passed)),
+    )
+    good = replace(mixed, detail="2/2 可用", server_results=(("source-a", passed), ("source-b", passed)))
+    bad = replace(mixed, ok=False, latency_ms=None, detail="source-a、source-b 未连通",
+                  server_results=(("source-a", failed), ("source-b", failed)))
+    obj = picker([mixed, good, bad])
+    assert matches(obj, "可连") == obj._nodes[:2]
+    assert matches(obj, "不可连") == obj._nodes[2:]
+    assert not matches(obj, "未完成") and not matches(obj, "待补测")
+    detail, label, color = obj._row_presentation(obj._nodes[0])[2:5]
+    assert "source-a" in detail and "21ms" in label and "部分可连" in label
+    assert color == COLORS["warning"]
+    assert obj._row_presentation(obj._nodes[1])[4] == COLORS["success"]
+    assert obj._row_presentation(obj._nodes[2])[4] == COLORS["danger"]
+    summary = {}
+    obj._summary_label = SimpleNamespace(configure=summary.update)
+    obj._render_plan_pending = False
+    obj._update_summary_label(match_count=3)
+    assert "测速完成 3/3" in summary["text"] and "全部可连 1  ·  部分可连 1" in summary["text"]
+    obj._search_entry = SimpleNamespace(get=lambda: "部分可连")
+    assert matches(obj, "全部") == obj._nodes[:1]
+    clock["now"] += timedelta(minutes=31)
+    assert not matches(obj, "全部")
+    assert obj._summary_counts["mixed"] == 0
+    assert obj._row_presentation(obj._nodes[0])[3:5] == ("已过期", COLORS["muted_soft"])
+
+
 def test_pending_matches_actual_retry_scope_and_refreshes_on_expiry(clock):
     from ui.subscription_view import missing_nodes
 

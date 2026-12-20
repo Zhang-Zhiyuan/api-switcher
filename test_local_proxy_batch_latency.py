@@ -61,8 +61,42 @@ def fake_batches(monkeypatch):
 def test_batch_diagnostic_retains_only_an_unambiguous_startup_index(line, expected):
     stream = io.BytesIO(line + b"\n" + b"x" * 32000)
     rejected = []
-    local_proxy._drain_batch_startup_output(stream, rejected)
-    assert stream.closed and rejected == expected
+    local_proxy._drain_mihomo_startup_output(stream, rejected, ("hysteria2",) * 64)
+    assert stream.closed and [error.index for error in rejected] == expected
+    assert all(not error.unsupported_type and "synthetic-private" not in str(error) for error in rejected)
+
+
+@pytest.mark.parametrize("reason, expected", [
+    (b'unsupport proxy type: proto-2"\n', True),
+    (b'unsupport proxy type: proto-2"\r\n', True),
+    (b'unsupport proxy type: PROTO-2"\n', False),
+    (b'unsupport proxy type: proto-2"', False),  # Possibly truncated at the byte limit.
+    (b'unsupport proxy type: proto-2" suffix\n', False),
+    (b'unsupport proxy type: proto-2:x"\n', False),
+    (b'cipher: unsupport proxy type: proto-2"\n', False),
+])
+def test_unsupported_type_requires_complete_exact_fatal_diagnostic(reason, expected):
+    stream = io.BytesIO(b'time="now" level=fatal msg="Parse config error: proxy 1: ' + reason)
+    rejected = []
+    local_proxy._drain_mihomo_startup_output(stream, rejected, ("http", "proto-2"))
+    assert stream.closed and len(rejected) == 1 and rejected[0].index == 1
+    assert rejected[0].unsupported_type is expected
+    assert "proto-2" not in str(rejected[0])
+
+
+def test_cancellation_during_individual_startup_takes_precedence_over_failed_start(monkeypatch):
+    basics(monkeypatch)
+    event = threading.Event()
+
+    @contextmanager
+    def stopped(*_):
+        event.set()
+        raise local_proxy._IsolatedMihomoNodeConfigError(0)
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(local_proxy, "_isolated_mihomo_session", stopped)
+    result = local_proxy.measure_proxy_node_data_plane_latencies([node(0)], cancel_event=event)["key-0"]
+    assert result.cancelled and not result.incomplete and not result.config_rejected
 
 
 def test_shutdown_during_individual_core_startup_counts_as_cancelled(monkeypatch):
@@ -374,6 +408,63 @@ def _simulate_batch_config_errors(monkeypatch, session):
     monkeypatch.setattr(local_proxy, "_probe_ai_url_through_explicit_http_proxy",
                         lambda *_: local_proxy.LocalAIProxyProbeResult("synthetic", True, elapsed_ms=17))
     return legacy, quick
+
+
+def test_unsupported_type_is_isolated_across_batches_but_rechecked_next_run(monkeypatch):
+    starts, reports = [], []
+
+    @contextmanager
+    def session(_binary, candidates, **_kwargs):
+        names = tuple(item["name"] for item in candidates)
+        starts.append(names)
+        if len(starts) == 1:
+            raise local_proxy._IsolatedMihomoNodeConfigError(30, unsupported_type=True)
+        yield local_proxy._IsolatedMihomoBatchSession(1234, "synthetic", names)
+
+    legacy, quick = _simulate_batch_config_errors(monkeypatch, session)
+    nodes = [node(i, type="proto-2" if i not in (0, 63, 129) else "PROTO-2") for i in range(130)]
+    nodes.append(node(200, type="proto-2", server=nodes[30].node["server"]))
+    results = local_proxy.measure_proxy_node_data_plane_latencies(
+        nodes, quick=True, attempts=1, progress_callback=lambda *args: reports.append(args),
+    )
+    assert [len(batch) for batch in starts] == [64, 2, 1]
+    assert not legacy and sorted(quick) == ["node-0", "node-129", "node-63"]
+    assert len(results) == len(reports) == len(nodes)
+    assert [done for done, _, _ in reports] == list(range(1, len(nodes) + 1))
+    assert results["key-200"].measured_at == results["key-30"].measured_at
+    for item in nodes:
+        value = results[item.node_key]
+        if item.node["type"] == "proto-2":
+            assert value.config_rejected and value.incomplete and not value.cancelled
+            assert "不支持" in value.detail and "proto-2" not in value.detail
+        else:
+            assert value.ok
+    retry = local_proxy.measure_proxy_node_data_plane_latencies(nodes, quick=True, attempts=1)
+    assert [len(batch) for batch in starts[3:]] == [64, 64, 2]
+    assert len(retry) == len(nodes) and all(value.ok for value in retry.values())
+
+
+def test_cancel_while_reporting_unsupported_type_keeps_remaining_nodes_cancelled(monkeypatch):
+    event, reports = threading.Event(), []
+
+    @contextmanager
+    def session(_binary, candidates, **_kwargs):
+        raise local_proxy._IsolatedMihomoNodeConfigError(6, unsupported_type=True)
+        yield  # pragma: no cover
+
+    def progress(_done, _total, result):
+        reports.append(result)
+        if len(reports) == 2:
+            event.set()
+
+    legacy, quick = _simulate_batch_config_errors(monkeypatch, session)
+    results = local_proxy.measure_proxy_node_data_plane_latencies(
+        [node(i) for i in range(70)], quick=True, cancel_event=event, progress_callback=progress,
+    )
+    assert not legacy and not quick and len(reports) == len(results) == 70
+    assert [result.node_key for result in reports[:2]] == ["key-6", "key-0"]
+    assert all(result.config_rejected for result in reports[:2])
+    assert all(result.cancelled and not result.config_rejected for result in reports[2:])
 
 
 def test_indexed_config_errors_remap_aliases_and_reset_restart_budget_per_batch(monkeypatch):

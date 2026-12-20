@@ -1208,7 +1208,10 @@ class ProxyNodePicker(ctk.CTkFrame):
         # groups' totals and rows can change this page's presentation.
         try:
             regions = dict.fromkeys(self._node_region(item) for item in visible)
-            totals = tuple((region, *self._region_counts[region]) for region in regions)
+            # Multi-host mode changes the group caption, including when
+            # measurements outside the visible page are the only change.
+            multi_server = self._summary_counts.get("multi_server", False)
+            totals = tuple((region, *self._region_counts[region], multi_server) for region in regions)
             return (empty_message, self._node_scope_signature,
                     tuple(self._row_presentation(item) for item in visible), totals)
         except Exception:
@@ -1657,8 +1660,17 @@ class ProxyNodePicker(ctk.CTkFrame):
         high_quality_count = int(self._summary_counts.get("high_quality") or 0)
         cached_quality_count = int(self._summary_counts.get("cached_quality") or 0)
         checked_count = len(self._checked_keys)
-        reachable = "至少一台可连" if self._summary_counts.get("multi_server") else "可连"
-        parts = [f"测速完成 {total - pending_count}/{total}", f"{reachable} {ok_count}"]
+        completed = total - pending_count
+        parts = [f"测速完成 {completed}/{total}"]
+        if self._summary_counts.get("multi_server"):
+            # Nodes with outstanding probes belong only in 待补测, even when
+            # one of the other hosts already supplied a usable latency.
+            mixed = self._summary_counts.get("mixed", 0)
+            parts.append(f"全部可连 {completed - unreachable_count - mixed}")
+            if mixed:
+                parts.append(f"部分可连 {mixed}")
+        else:
+            parts.append(f"可连 {ok_count}")
         if unreachable_count:
             parts.append(f"不可连 {unreachable_count}")
         if pending_count:
@@ -1686,7 +1698,8 @@ class ProxyNodePicker(ctk.CTkFrame):
         self._summary_label.configure(text="  ·  ".join(parts))
 
     def _group_header_text(self, region: str, total: int, ok_count: int, high_count: int, checked: int) -> str:
-        return f"{region or '其他'} · 全组 {total} 个 · 可连 {ok_count} · 高质 {high_count} · 勾选 {checked}"
+        reachable = "至少一台可连" if self._summary_counts.get("multi_server") else "可连"
+        return f"{region or '其他'} · 全组 {total} 个 · {reachable} {ok_count} · 高质 {high_count} · 勾选 {checked}"
 
     def _update_group_headers(self):
         alive_headers = []
@@ -1865,6 +1878,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         self._region_counts = {}
         counts = {
             "ok": 0,
+            "mixed": 0,
             "measured": 0,
             "pending": 0,
             "unreachable": 0,
@@ -1902,6 +1916,8 @@ class ProxyNodePicker(ctk.CTkFrame):
             regional = self._region_counts.setdefault(region, [0, 0])
             if meta.get("latency_ok"):
                 counts["ok"] += 1
+                if meta.get("latency_mixed"):
+                    counts["mixed"] += 1
                 regional[0] += 1
             if meta.get("latency_measured"):
                 counts["measured"] += 1
@@ -1998,9 +2014,14 @@ class ProxyNodePicker(ctk.CTkFrame):
         latency_ok = latency_fresh and remote_proxy.proxy_node_latency_ok(latency)
         latency_label = remote_proxy.proxy_node_latency_label(latency, fresh=latency_fresh)
         partial = remote_proxy.proxy_node_latency_partial_coverage(latency)
+        # A finished multi-server check with at least one explicit failure
+        # remains usable on its other hosts. It is not missing any probes.
+        mixed = latency_ok and not latency_pending and remote_proxy.proxy_node_latency_partial_success(latency)
         if latency_fresh and partial:
             latency_incomplete = True
             latency_label += "\n部分未测"
+        elif mixed:
+            latency_label += "\n部分可连"
         latency_detail = remote_proxy.proxy_node_latency_detail(latency)
         quality_label = remote_proxy.proxy_node_quality_label(quality)
         quality_confidence = remote_proxy.proxy_node_quality_confidence(quality)
@@ -2043,6 +2064,7 @@ class ProxyNodePicker(ctk.CTkFrame):
             "latency_label": latency_label,
             "latency_detail": latency_detail,
             "latency_ok": latency_ok,
+            "latency_mixed": mixed,
             "latency_pending": latency_pending,
             "latency_multi_server": partial or bool(getattr(latency, "server_results", ())),
             "latency_fresh": latency_fresh,
@@ -2131,7 +2153,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         if remote_proxy.proxy_node_latency_partial_coverage(result):
             return COLORS["warning"]
         if remote_proxy.proxy_node_latency_ok(result):
-            return COLORS["success"]
+            return COLORS["warning"] if remote_proxy.proxy_node_latency_partial_success(result) else COLORS["success"]
         if result is None:
             return COLORS["muted_soft"]
         return COLORS["danger"]

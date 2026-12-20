@@ -36,6 +36,23 @@ def settle(root):
         time.sleep(0.005)
 
 
+def size_for_scale(view, width, height, scale):
+    # CTkToplevel temporarily locks its dimensions during a scaling change.
+    # Resize before changing the scale and verify the actual client area,
+    # otherwise screenshots can silently use the previous case's geometry.
+    expected = view.window._apply_window_scaling(width)
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        view.window.geometry(f"{width}x{height}+30+30")
+        view.root.update()
+        if abs(view.window.winfo_width() - expected) <= 1:
+            break
+        time.sleep(0.025)
+    ctk.set_widget_scaling(scale)
+    settle(view.root)
+    assert abs(view.window.winfo_width() - expected) <= 1
+
+
 @pytest.fixture
 def view(tk_root, monkeypatch):
     errors = []
@@ -139,6 +156,46 @@ def test_config_rejection_is_visible_filterable_and_replaced_by_a_retest(view, t
     drain(view)
     assert picker._row_cache[rejected]["labels"][2].cget("text") == "32ms"
     assert "测速完成 3/3" in picker._summary_label.cget("text")
+
+
+def test_ssh_partial_success_is_distinct_from_missing_measurements(view, tmp_path):
+    from tools.ui_visual_audit import capture_window_image
+    from ui.tabs.ssh_tab import SSHTab
+
+    picker = view.picker
+    items = nodes(4)
+    for item, name in zip(items, ("美国 · 西部", "美国 · 东部", "美国 · 中部", "美国 · 南部")):
+        item.node["name"] = name
+    good, mixed, missing, failed = map(picker._node_key, items)
+    first = {key: remote_proxy.ProxyNodeLatencyResult(key, True, 24) for key in (good, mixed, missing)}
+    first[failed] = remote_proxy.ProxyNodeLatencyResult(failed, False)
+    other = {good: first[good], mixed: remote_proxy.ProxyNodeLatencyResult(mixed, False), failed: first[failed]}
+    results = SSHTab._aggregate_proxy_latency_results(None, {"主机 A": first, "主机 B": other}, 2, items)
+    picker.set_nodes(items, results)
+    drain(view)
+    settle(view.root)
+    summary = picker._summary_label.cget("text")
+    assert "测速完成 3/4  ·  全部可连 1  ·  部分可连 1  ·  不可连 1  ·  待补测 1" in summary
+    assert "至少一台可连 3" in picker._visible_group_headers[0]["label"].cget("text")
+    assert "部分可连" in picker._row_cache[mixed]["labels"][2].cget("text")
+    assert "部分未测" in picker._row_cache[missing]["labels"][2].cget("text")
+    capture_window_image(view.window).save(tmp_path / "picker-ssh-mixed.png")
+    previous = ctk.ScalingTracker.widget_scaling
+    try:
+        for scale in (1.0, 1.5, 2.5):
+            size_for_scale(view, int(520 * scale), 720, scale)
+            header = picker._visible_group_headers[0]
+            for label in (picker._summary_label, header["label"], picker._row_cache[mixed]["labels"][2]):
+                assert label._label.winfo_reqheight() <= label.winfo_height()
+            assert header["label"].winfo_rootx() + header["label"].winfo_width() <= header["toggle"].winfo_rootx()
+            capture_window_image(view.window).save(tmp_path / f"ssh-mixed-{int(scale * 100)}.png")
+    finally:
+        ctk.set_widget_scaling(previous)
+        settle(view.root)
+    picker._filter_combo.set("待补测")
+    picker._render_nodes()
+    drain(view)
+    assert picker.filtered_items() == [items[2]]
 
 
 def test_summary_separates_missing_results_from_cancelled_and_incomplete(view, tmp_path):
@@ -293,11 +350,9 @@ def test_paging_controls_fit_above_list_at_supported_dpi_and_capture(view, scale
     from tools.ui_visual_audit import capture_window_image
     previous = ctk.ScalingTracker.widget_scaling
     try:
-        ctk.set_widget_scaling(scale)
         width = min(view.window.winfo_screenwidth() - 80, int(740 * scale))
         height = min(view.window.winfo_screenheight() - 120, int(760 * scale))
-        view.window.geometry(f"{width}x{height}+30+30")
-        settle(view.root)
+        size_for_scale(view, width, height, scale)
         picker = view.picker
         bar = picker._page_bar
         left, right = bar.winfo_rootx(), bar.winfo_rootx() + bar.winfo_width()

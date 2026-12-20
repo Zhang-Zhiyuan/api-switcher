@@ -9,7 +9,7 @@ from core.lazy_imports import LazyAttribute, LazyModule
 from core.proxy_update_result import ProxyUpdateResult, with_update_message
 from ui import subscription_fetch, subscription_view
 from ui.async_progress import CoalescedProgress
-from ui.ssh_latency import SSHLatencyPlan
+from ui.ssh_latency import SSHLatencyPlan, failed_server_hint
 from ui.feedback import infer_feedback_severity, safe_feedback_text
 from ui.proxy_node_draft import (
     discard_generated_node, forget_generated_node, has_manual_node_draft, remember_generated_node,
@@ -4646,7 +4646,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         cancel_event = threading.Event()
         self._proxy_latency_cancel_event = cancel_event
 
-        def coverage(values):
+        def coverage(values, *, include_reused=False):
             # A node can be usable on one server and untested on another.
             # Count the same (server, node) pairs during progress and at finish.
             passed = failed = cancelled = incomplete = 0
@@ -4660,7 +4660,17 @@ class SSHTab(ctk.CTkScrollableFrame):
                     incomplete += 1
                 else:
                     failed += 1
-            return f"可连 {passed}，失败 {failed}，取消 {cancelled}，未完成 {incomplete}", passed, bool(cancelled)
+            summary = f"可连 {passed}，失败 {failed}，取消 {cancelled}，未完成 {incomplete}"
+            if include_reused and plan.reused:
+                kept_failed = sum(plan.reused_failures.values())
+                summary = (
+                    f"本次{summary}；含沿用结果共 {expected_count + plan.reused} 项，"
+                    f"可连 {passed + plan.reused - kept_failed}，失败 {failed + kept_failed}，"
+                    f"取消 {cancelled}，未完成 {incomplete}"
+                )
+                if kept_failed:
+                    summary += "；沿用结果中，" + failed_server_hint(list(plan.reused_failures))
+            return summary, passed, bool(cancelled)
 
         def same_targets():
             return (target_generation == getattr(self, "_proxy_latency_target_generation", 0)
@@ -4772,7 +4782,8 @@ class SSHTab(ctk.CTkScrollableFrame):
             self._proxy_prefer_quality_sort = False
             self._set_proxy_subscription_nodes(self._proxy_subscription_nodes, preserve_key=selected_key)
             summary, passed, stopped = coverage(
-                (returned.get(name) or {}).get(key) for name, keys in plan.requests.items() for key in keys
+                ((returned.get(name) or {}).get(key) for name, keys in plan.requests.items() for key in keys),
+                include_reused=True,
             )
             scope_count = ""
             if len(server_names) > 1 and not plan.reused:
@@ -4787,7 +4798,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                 message += " 取消项如有上次有效结果，按原时间保留。"
             if failures:
                 message += " 部分服务器失败: " + "；".join(failures)
-            severity = "warning" if failures or stopped or passed < expected_count else "success"
+            severity = "warning" if failures or stopped or passed < expected_count or plan.reused_failures else "success"
             self._set_proxy_status(message, severity)
             show_toast(
                 self.winfo_toplevel(), message, severity=severity,
@@ -4883,7 +4894,6 @@ class SSHTab(ctk.CTkScrollableFrame):
             show_toast(self.winfo_toplevel(), message, is_error=True)
             return
 
-        node_count = len(candidates)
         settings = network_diagnostic_settings.load_settings()
         configured_services = settings.enabled_services()
         services = remote_proxy.proxy_quality_effective_services(settings, configured_services)
@@ -4915,34 +4925,17 @@ class SSHTab(ctk.CTkScrollableFrame):
 
         def run():
             try:
-                progress = {"cached": 0, "complete": 0, "partial": 0, "failed": 0, "reported": 0}
+                progress = remote_proxy.ProxyQualityCounts()
+                last_reported = 0
 
                 def report(completed, total, result):
-                    result_cancelled = remote_proxy.proxy_node_quality_cancelled(result)
-                    if remote_proxy.proxy_node_quality_cached(result) and not result_cancelled:
-                        progress["cached"] += 1
-                    if remote_proxy.proxy_node_quality_measured(result) and not result_cancelled:
-                        bucket = "complete" if remote_proxy.proxy_node_quality_coverage_complete(result) else "partial"
-                        progress[bucket] += 1
-                    else:
-                        progress["failed"] += 1
+                    nonlocal last_reported
+                    progress.add(result)
                     report_step = max(1, total // 20)
-                    if completed != total and completed != 1 and completed - progress["reported"] < report_step:
+                    if completed not in (1, total) and completed - last_reported < report_step:
                         return
-                    progress["reported"] = completed
-                    reused = max(
-                        0,
-                        completed
-                        - progress["cached"]
-                        - progress["complete"]
-                        - progress["partial"]
-                        - progress["failed"],
-                    )
-                    message = (
-                        f"正在检测 {scope_label}: {completed}/{total}；"
-                        f"缓存 {progress['cached']}，同 IP 复用 {reused}，完整 {progress['complete']}，"
-                        f"部分 {progress['partial']}，失败 {progress['failed']}..."
-                    )
+                    last_reported = completed
+                    message = f"正在检测 {scope_label}：{completed}/{total}；{progress.summary()}..."
                     self._run_on_ui_thread(lambda text=message: self._set_proxy_status(text))
 
                 results = remote_proxy.assess_proxy_node_qualities(
@@ -4993,7 +4986,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                     "best_key": remote_proxy.proxy_node_key(best.node) if best else "",
                     "preserved_complete_count": max(0, len(completed_results) - len(persisted_results)),
                     "save_error": save_error,
-                    "cancelled": cancel_event.is_set(),
+                    "counts": progress.reconciled(results or {}),
                     "error": None,
                 }
             except Exception as e:
@@ -5021,65 +5014,24 @@ class SSHTab(ctk.CTkScrollableFrame):
                     self._set_proxy_status("订阅来源已变化，未覆盖当前质量结果或节点选择。", "warning")
                     return
                 batch_results = payload["result"] or {}
-                cached_count = sum(
-                    1
-                    for item in batch_results.values()
-                    if remote_proxy.proxy_node_quality_cached(item)
-                    and not remote_proxy.proxy_node_quality_cancelled(item)
-                )
-                reused_ip_count = sum(
-                    1
-                    for item in batch_results.values()
-                    if "同一 IP 批次复用" in remote_proxy.proxy_node_quality_detail(item)
-                    and not remote_proxy.proxy_node_quality_cancelled(item)
-                )
+                counts = payload["counts"]
                 self._proxy_quality_results = dict(payload.get("merged_result") or self._proxy_quality_results)
                 self._proxy_prefer_quality_sort = True
                 save_error = str(payload.get("save_error") or "")
-                cancelled = bool(payload.get("cancelled"))
                 best_key = str(payload.get("best_key") or "")
                 preserved_complete_count = int(payload.get("preserved_complete_count") or 0)
                 self._set_proxy_subscription_nodes(self._proxy_subscription_nodes, preserve_key=best_key)
                 self._proxy_quality_cancel_event = None
                 self._set_proxy_busy(False)
-                tested_count = sum(
-                    1
-                    for item in candidate_nodes
-                    if remote_proxy.proxy_node_quality_measured(
-                        batch_results.get(remote_proxy.proxy_subscription_node_key(item))
-                    )
-                )
-                high_count = sum(
-                    1
-                    for item in candidate_nodes
-                    if remote_proxy.proxy_node_quality_for_ai_proxy_ok(
-                        batch_results.get(remote_proxy.proxy_subscription_node_key(item))
-                    )
-                )
-                complete_count = sum(
-                    1
-                    for item in candidate_nodes
-                    if remote_proxy.proxy_node_quality_coverage_complete(
-                        batch_results.get(remote_proxy.proxy_subscription_node_key(item))
-                    )
-                )
-                partial_count = max(0, tested_count - complete_count)
-                failed_count = max(0, node_count - tested_count)
-                completion_label = "家宽检测已停止" if cancelled else "家宽检测完成"
+                completion_label = "家宽检测已停止" if counts.cancelled else "家宽检测完成"
                 if not best_key:
-                    message = (
-                        f"{completion_label}: {scope_label}；完整 {complete_count}，"
-                        f"部分 {partial_count}，失败/取消 {failed_count}"
-                    )
-                    if cached_count:
-                        message += f"，缓存命中 {cached_count}"
-                    if reused_ip_count:
-                        message += f"，同 IP 复用 {reused_ip_count}"
-                    message += "；暂无可自动选择的非香港高质量结果。香港节点仍可手动选择。"
+                    message = f"{completion_label}：{scope_label}；{counts.summary()}。"
+                    if counts.tested:
+                        message += "暂无可自动选择的非香港高质量结果。香港节点仍可手动选择。"
                     if save_error:
                         message += f" 质量结果缓存失败: {save_error}"
                     self._set_proxy_status(message, "warning")
-                    show_toast(self.winfo_toplevel(), message, is_error=True)
+                    show_toast(self.winfo_toplevel(), message, severity="error" if save_error else "warning")
                     return
 
                 selected = self._proxy_subscription_picker.selected_item() if self._proxy_subscription_picker else None
@@ -5092,25 +5044,21 @@ class SSHTab(ctk.CTkScrollableFrame):
                 severity = (
                     "success"
                     if remote_proxy.proxy_node_quality_for_ai_proxy_ok(quality)
-                    and not save_error
+                    and not counts.cancelled and not save_error
                     else "warning"
                 )
                 message = (
-                    f"{completion_label}: 基于 {basis}，{scope_label}；成功 {tested_count}/{node_count}，"
-                    f"完整 {complete_count}，部分 {partial_count}，家宽高质 {high_count}，"
-                    f"失败/取消 {failed_count}；已定位服务器 IP 预筛最佳【{region}】{label} 评分{score}。"
+                    f"{completion_label}：基于 {basis}，{scope_label}；成功 {counts.tested}/{counts.total}，"
+                    f"家宽高质 {counts.high}；{counts.summary()}；"
+                    f"已定位服务器 IP 预筛最佳【{region}】{label} 评分{score}。"
                 )
-                if cached_count:
-                    message += f" 缓存命中 {cached_count} 个。"
-                if reused_ip_count:
-                    message += f" 同 IP 复用 {reused_ip_count} 个。"
                 if preserved_complete_count:
                     message += f" 本次 {preserved_complete_count} 个部分结果未覆盖上次完整证据。"
                 message += " 检测未切换远端代理；确认后点击“填入待部署”并按需部署。"
                 if save_error:
                     message += f" 质量结果缓存失败: {save_error}"
                 self._set_proxy_status(message, severity)
-                show_toast(self.winfo_toplevel(), message, is_error=bool(save_error))
+                show_toast(self.winfo_toplevel(), message, severity="error" if save_error else severity)
 
             self._run_on_ui_thread(finish)
 
@@ -5228,6 +5176,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             attempts = 0
             cancelled = 0
             incomplete = max(0, server_count - len(server_results or {}))
+            failed_servers = []
             sources = []
             verdicts = []
             for server_name, results in (server_results or {}).items():
@@ -5247,16 +5196,19 @@ class SSHTab(ctk.CTkScrollableFrame):
                     if remote_proxy.proxy_node_latency_ok(result):
                         latencies.append(remote_proxy.proxy_node_latency_ms(result))
                         continue
+                    failed_servers.append(server_name)
                 detail = remote_proxy.proxy_node_latency_detail(result)
                 if detail:
                     details.append(f"{server_name}: {detail}")
             measured_at = remote_proxy.proxy_latency_aggregate_time(verdicts)
             if latencies:
                 label = f"{len(latencies)}/{server_count} 可用" if server_count > 1 else ""
+                if failed_servers:
+                    label += "；" + failed_server_hint(failed_servers)
                 if cancelled:
-                    label += f"；{cancelled} 台取消，非全部测完"
+                    label += f"；{cancelled} 台取消"
                 if incomplete:
-                    label += f"；{incomplete} 台未完成，非全部测完"
+                    label += f"；{incomplete} 台未完成"
                 aggregate[key] = remote_proxy.SSHNodeLatencyResult(
                     node_key=key,
                     ok=True,
@@ -5268,6 +5220,8 @@ class SSHTab(ctk.CTkScrollableFrame):
                     partial_coverage=bool(cancelled or incomplete),
                 )
             else:
+                if server_count > 1 and failed_servers and not details:
+                    details.append(failed_server_hint(failed_servers))
                 if incomplete:
                     details.insert(0, f"{incomplete} 台未完成")
                 aggregate[key] = remote_proxy.SSHNodeLatencyResult(

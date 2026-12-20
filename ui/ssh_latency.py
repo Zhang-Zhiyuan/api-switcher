@@ -1,6 +1,14 @@
 """Plan SSH quick checks by source and node, within one UI target generation."""
 
 
+def failed_server_hint(names):
+    """Show the affected SSH aliases without copying raw probe errors into a row."""
+    preview = "、".join(names[:3])
+    if len(names) > 3:
+        preview += f" 等 {len(names)} 台"
+    return f"{preview} 未连通"
+
+
 class SSHLatencyPlan:
     def __init__(self, servers, nodes_by_key, previous, *, missing_only):
         from core import remote_proxy
@@ -17,6 +25,7 @@ class SSHLatencyPlan:
                         self._previous[name][key] = value
 
         self.kept = {name: {} for name in servers}
+        self.reused_failures = {}
         self.requests = {}
         for name, prior in self._previous.items():
             needed = nodes_by_key
@@ -25,6 +34,10 @@ class SSHLatencyPlan:
                 for key, value in prior.items():
                     if not remote_proxy.proxy_node_latency_needs_test(value):
                         saved[key] = value
+                        # A negative verdict is complete. Retain it for the
+                        # final warning without scheduling another probe.
+                        if not remote_proxy.proxy_node_latency_ok(value):
+                            self.reused_failures[name] = self.reused_failures.get(name, 0) + 1
                 if saved:
                     needed = {key: item for key, item in nodes_by_key.items() if key not in saved}
             if needed:

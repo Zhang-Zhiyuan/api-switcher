@@ -625,6 +625,7 @@ class ProxyNodeQualityResult:
     classification_basis: str = ""
     quality_signature: str = ""
     cached: bool = False
+    batch_reused: bool = False  # Only meaningful for this live batch, never persisted.
 
     def label(self) -> str:
         if not self.ok:
@@ -2011,7 +2012,7 @@ def _proxy_subscription_quality_payload(
             "quality_score": proxy_node_quality_score(result),
             "quality_label": proxy_node_quality_label(result),
             "confidence": proxy_node_quality_confidence(result),
-            "detail": proxy_node_quality_detail(result),
+            "detail": _quality_detail_without_batch_marker(proxy_node_quality_detail(result)),
             "checked_at": proxy_node_quality_checked_at(result) or _now_iso(),
             "sources": list(proxy_node_quality_sources(result)),
             "attempted_sources": list(proxy_node_quality_attempted_sources(result)),
@@ -2073,7 +2074,7 @@ def load_proxy_subscription_qualities(state: dict | None = None) -> dict[str, di
             "quality_score": max(0, min(100, _int_or_default(value.get("quality_score"), 0))),
             "quality_label": str(value.get("quality_label") or "")[:60],
             "confidence": str(value.get("confidence") or "")[:20],
-            "detail": str(value.get("detail") or "")[:220],
+            "detail": _quality_detail_without_batch_marker(str(value.get("detail") or ""))[:220],
             "checked_at": str(value.get("checked_at") or "")[:40],
             "sources": list(network_diagnostic_settings.normalize_services(value.get("sources") or [])),
             "attempted_sources": list(
@@ -2250,7 +2251,7 @@ def ping0_detail_url_for_proxy_node(node: dict) -> str:
     return "https://ping0.cc/ip/" + urlparse.quote(target, safe=":.")
 
 
-def _proxy_latency_partial_success(result: ProxyNodeLatencyResult | dict) -> bool:
+def proxy_node_latency_partial_success(result: ProxyNodeLatencyResult | dict) -> bool:
     """A completed SSH batch may still have failed on some of the servers."""
     return proxy_node_latency_partial_coverage(result) or (
         isinstance(result, SSHNodeLatencyResult)
@@ -2277,7 +2278,7 @@ def sort_proxy_subscription_nodes(
         partial = False
         if latency_fresh and proxy_node_latency_ok(latency_result):
             status_sort = 0
-            partial = _proxy_latency_partial_success(latency_result)
+            partial = proxy_node_latency_partial_success(latency_result)
         elif latency_fresh and proxy_node_latency_explicitly_unreachable(latency_result):
             status_sort = 2
         else:
@@ -2335,7 +2336,7 @@ def best_proxy_subscription_node_by_latency(
         result = (latency_results or {}).get(proxy_subscription_node_key(item))
         if not proxy_node_latency_ok(result) or not proxy_node_latency_fresh(result):
             continue
-        rank = (_proxy_latency_partial_success(result), proxy_node_latency_ms(result))
+        rank = (proxy_node_latency_partial_success(result), proxy_node_latency_ms(result))
         if best_rank is None or rank < best_rank:
             best = item
             best_rank = rank
@@ -3124,15 +3125,26 @@ def assess_proxy_node_quality(
     return result
 
 
+_QUALITY_BATCH_REUSE_MARKER = "同一 IP 批次复用"
+
+
+def _quality_detail_without_batch_marker(detail: str) -> str:
+    # Older cache entries may contain a previous batch's display hint.
+    if _QUALITY_BATCH_REUSE_MARKER not in detail:
+        return detail
+    return "；".join(part for part in detail.split("；") if part != _QUALITY_BATCH_REUSE_MARKER)
+
+
 def _proxy_node_quality_result_for_node(
     result: ProxyNodeQualityResult | dict,
     node: dict,
 ) -> ProxyNodeQualityResult:
     normalized = _normalize_proxy_node(node)
-    detail = proxy_node_quality_detail(result)
-    reuse_marker = "同一 IP 批次复用"
-    if reuse_marker not in detail:
-        detail = f"{detail}；{reuse_marker}".strip("；")[:220]
+    reused = not proxy_node_quality_cancelled(result)
+    detail = _quality_detail_without_batch_marker(proxy_node_quality_detail(result))
+    marked_detail = f"{detail}；{_QUALITY_BATCH_REUSE_MARKER}".strip("；")
+    if reused and len(marked_detail) <= 220:
+        detail = marked_detail
     return ProxyNodeQualityResult(
         node_key=proxy_node_key(normalized),
         ok=proxy_node_quality_measured(result),
@@ -3154,6 +3166,7 @@ def _proxy_node_quality_result_for_node(
         classification_basis=proxy_node_quality_classification_basis(result),
         quality_signature=proxy_node_quality_signature(result),
         cached=proxy_node_quality_cached(result),
+        batch_reused=reused,
     )
 
 
@@ -3976,6 +3989,60 @@ def proxy_node_quality_cached(result: ProxyNodeQualityResult | dict | None) -> b
 
 def proxy_node_quality_cancelled(result: ProxyNodeQualityResult | dict | None) -> bool:
     return not proxy_node_quality_measured(result) and proxy_node_quality_label(result) == "已取消"
+
+
+@dataclass
+class ProxyQualityCounts:
+    """Count one outcome per node. Cache hits and IP reuse describe how it was obtained."""
+
+    complete: int = 0
+    partial: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    high: int = 0
+    cached: int = 0
+    reused: int = 0
+
+    @property
+    def tested(self) -> int:
+        return self.complete + self.partial
+
+    @property
+    def total(self) -> int:
+        return self.tested + self.failed + self.cancelled
+
+    def add(self, result: ProxyNodeQualityResult | dict) -> None:
+        if proxy_node_quality_cancelled(result):
+            self.cancelled += 1
+            return
+        if isinstance(result, ProxyNodeQualityResult) and result.batch_reused:
+            self.reused += 1
+        if proxy_node_quality_cached(result):
+            self.cached += 1
+        if not proxy_node_quality_measured(result):
+            self.failed += 1
+            return
+        if proxy_node_quality_coverage_complete(result):
+            self.complete += 1
+        else:
+            self.partial += 1
+        if proxy_node_quality_for_ai_proxy_ok(result):
+            self.high += 1
+
+    def reconciled(self, results: dict) -> ProxyQualityCounts:
+        # Progress callbacks are best effort. Recount only if any were missed.
+        if self.total == len(results):
+            return self
+        counts = ProxyQualityCounts()
+        for result in results.values():
+            counts.add(result)
+        return counts
+
+    def summary(self) -> str:
+        return (
+            f"完整 {self.complete}，部分 {self.partial}，失败 {self.failed}，取消 {self.cancelled}；"
+            f"缓存命中 {self.cached}，同 IP 复用 {self.reused}"
+        )
 
 
 def proxy_node_quality_cacheable(result: ProxyNodeQualityResult | dict | None) -> bool:
@@ -7581,7 +7648,7 @@ def _quality_checked_at_fresh(checked_at: str, cache_ttl_seconds: int) -> bool:
 
 
 def _cache_hit_detail(detail: str) -> str:
-    text = str(detail or "").strip()
+    text = _quality_detail_without_batch_marker(str(detail or "").strip())
     marker = "缓存命中，跳过重复评测"
     if marker in text:
         return text[:220]

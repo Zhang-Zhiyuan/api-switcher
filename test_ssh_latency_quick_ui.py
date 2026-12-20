@@ -258,6 +258,8 @@ def test_fill_gaps_rechecks_partial_node_only_and_accounts_for_changed_hosts(mon
     assert probes == [("b", (2,))]
     assert "1 项，沿用 1 项" in obj.messages[-1]
     assert "可连 1，失败 0，取消 0，未完成 0" in obj.messages[-1]
+    assert "含沿用结果共 2 项，可连 2，失败 0" in obj.messages[-1]
+    assert obj.severities[-1] == obj.toasts[-1]["severity"] == "success"
     obj._measure_proxy_subscription_latencies(missing_only=True)
     assert not obj.tasks and "无需补测" in obj.messages[-1]
     obj._selected_server_names = {"new"}
@@ -298,11 +300,48 @@ def test_fill_gaps_plans_each_host_and_filters_foreign_stream_and_return_values(
     assert sorted(calls) == [("a", (2,)), ("b", (1,))]
     assert "2 项，沿用 4 项" in obj.messages[-1] and "可连 2，失败 0" in obj.messages[-1]
     assert "3 台 ×" not in obj.messages[-1]
+    assert "含沿用结果共 6 项，可连 5，失败 1" in obj.messages[-1]
+    assert "a 未连通" in obj.messages[-1]
+    assert obj.severities[-1] == obj.toasts[-1]["severity"] == "warning"
+    assert "a 未连通" in obj._proxy_latency_results[k1].detail
+    assert "未连通" not in obj._proxy_latency_results[k2].detail
     for key, ms, usable in ((k1, 24, "2/3"), (k2, 20, "3/3")):
         current = obj._proxy_latency_results[key]
         assert current.latency_ms == ms and usable in current.detail
         assert current.measured_at == first[key].measured_at
         assert not remote_proxy.proxy_node_latency_needs_test(current)
+
+
+def test_successful_gap_fill_keeps_failed_host_visible_without_retrying_it(monkeypatch):
+    obj = view(monkeypatch, ("source-a", "source-b"))
+    obj._sync_proxy_latency_target_context(["source-a", "source-b"])
+    first, second = obj._proxy_subscription_nodes
+    key, other = map(remote_proxy.proxy_subscription_node_key, (first, second))
+    failed = result(first, ok=False)
+    obj._proxy_latency_results = obj._aggregate_proxy_latency_results({
+        "source-a": {key: failed, other: result(second)},
+        "source-b": {other: result(second)},
+    }, 2)
+    checks = []
+
+    def measure(name, items, **kwargs):
+        checks.append((name, tuple(item.index for item in items)))
+        return {key: result(first)}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", measure)
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    complete(obj)
+    assert checks == [("source-b", (1,))]
+    assert "本次可连 1，失败 0" in obj.messages[-1]
+    assert "含沿用结果共 2 项，可连 1，失败 1" in obj.messages[-1]
+    assert "source-a 未连通" in obj.messages[-1]
+    assert obj.severities[-1] == obj.toasts[-1]["severity"] == "warning"
+    mixed = obj._proxy_latency_results[key]
+    assert "1/2 可用" in mixed.detail and "source-a 未连通" in mixed.detail
+    assert dict(mixed.server_results)["source-a"] is failed
+    assert not remote_proxy.proxy_node_latency_needs_test(mixed)
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    assert not obj.tasks and "无需补测" in obj.messages[-1]
 
 
 @pytest.mark.parametrize("ok", [True, False])

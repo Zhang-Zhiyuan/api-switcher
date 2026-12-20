@@ -132,8 +132,12 @@ def test_summary_keeps_cancelled_incomplete_expired_and_loading_feedback(picker)
 
 
 def test_group_count_is_checkbox_scope_not_running_node(picker):
+    picker._summary_counts = {}
     assert "勾选 4" in picker._group_header_text("合成地区", 10, 3, 1, 4)
     assert "已选" not in picker._group_header_text("合成地区", 10, 3, 1, 4)
+    assert "至少一台" not in picker._group_header_text("合成地区", 10, 3, 1, 4)
+    picker._summary_counts["multi_server"] = True
+    assert "至少一台可连 3" in picker._group_header_text("合成地区", 10, 3, 1, 4)
 
 
 def test_missing_quality_result_points_to_existing_action(picker):

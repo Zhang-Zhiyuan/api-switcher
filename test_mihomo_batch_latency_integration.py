@@ -214,13 +214,22 @@ def test_real_batch_reduces_core_startups_for_full_node_list(monkeypatch):
 
 
 @pytest.fixture
-def loopback_batches(monkeypatch):
+def loopback_batches(monkeypatch, request):
     binary = binary_path()
     monkeypatch.setattr(local_proxy, "_ensure_local_dirs", lambda: None)
     monkeypatch.setattr(local_proxy, "_ensure_mihomo_binary", lambda: binary)
     monkeypatch.setattr(local_proxy, "_ISOLATED_MIHOMO_SHUTTING_DOWN", threading.Event())
-    monkeypatch.setattr(local_proxy, "_isolated_mihomo_session",
-                        lambda *a, **kw: pytest.fail("must not fall back to individual cores"))
+    expected_singles = getattr(request, "param", 0)
+    open_single = local_proxy._isolated_mihomo_session
+    singles = []
+
+    def tracked_single(binary_path, node, **kwargs):
+        if len(singles) >= expected_singles:
+            pytest.fail("unexpected fallback to individual cores")
+        singles.append(node["name"])
+        return open_single(binary_path, node, **kwargs)
+
+    monkeypatch.setattr(local_proxy, "_isolated_mihomo_session", tracked_single)
     monkeypatch.setattr(local_proxy, "_probe_ai_url_through_explicit_http_proxy",
                         lambda *a, **kw: pytest.fail("only the loopback delay probe is allowed"))
     before_processes = dict(local_proxy._ISOLATED_MIHOMO_PROCESSES)
@@ -249,7 +258,8 @@ def loopback_batches(monkeypatch):
                             lambda session, name, timeout: probe(session, name, timeout, probe_url=url))
         yield batches
         assert not sentinel.hits
-    assert len(launched) == len(batches)
+    assert len(singles) == len(set(singles)) == expected_singles
+    assert len(launched) == len(batches) + expected_singles
     assert all(process.stdout.closed for process, _ in launched)
     assert all(process.poll() is not None and not directory.exists() for process, directory in launched)
     assert local_proxy._ISOLATED_MIHOMO_PROCESSES == before_processes
@@ -286,14 +296,20 @@ def test_real_quick_crosses_batch_boundary_with_aliases_and_refused_upstream(loo
         assert all(upstream.hits for upstream in upstreams)
 
 
-def test_real_quick_removes_only_rejected_connection_and_retries_healthy_batch(loopback_batches):
+@pytest.mark.parametrize("rejected_count", [1, 8])
+def test_real_quick_removes_only_rejected_connection_and_retries_healthy_batch(loopback_batches, rejected_count):
     reports = []
     with ExitStack() as stack:
         upstreams = [LoopbackProxy(stack) for _ in range(24)]
         endpoints = [upstream.node for upstream in upstreams]
-        rejected = {**endpoints[0], "type": "synthetic-unsupported-type", "password": "synthetic-private-value"}
-        endpoints.insert(len(upstreams) // 2, rejected)
-        endpoints.append(rejected)  # Same invalid connection under another display name.
+        # Every bad connection shares its port with a working HTTP node. A
+        # matching endpoint alone must never decide which nodes to exclude.
+        bad_type = "synthetic-unsupported-type"
+        rejected = [{**endpoint, "type": bad_type, "password": "synthetic-private-value"}
+                    for endpoint in endpoints[:rejected_count]]
+        middle = len(upstreams) // 2
+        endpoints[middle:middle] = rejected
+        endpoints.append(rejected[-1])  # Alias of one rejected connection.
         nodes = [remote_proxy.ProxySubscriptionNode(i, {**endpoint, "name": f"node-{i}"})
                  for i, endpoint in enumerate(endpoints)]
         started = time.monotonic()
@@ -301,17 +317,73 @@ def test_real_quick_removes_only_rejected_connection_and_retries_healthy_batch(l
             nodes, quick=True, attempts=1, max_workers=16, progress_callback=lambda *args: reports.append(args),
         )
         elapsed = time.monotonic() - started
-        assert loopback_batches == [len(upstreams) + 1, len(upstreams)]
+        assert loopback_batches == [len(upstreams) + rejected_count, len(upstreams)]
         assert_complete_progress(nodes, reports, results)
         for item in nodes:
             value = results[remote_proxy.proxy_subscription_node_key(item)]
-            if item.node["type"] == rejected["type"]:
+            if item.node["type"] == bad_type:
                 assert value.incomplete and not value.ok and not value.cancelled and value.attempts == 0
+                assert value.config_rejected
                 assert value.label() == "配置异常" and remote_proxy.proxy_node_latency_needs_test(value)
                 assert all(text not in value.detail for text in (
-                    rejected["type"], rejected["password"], "Parse config error", "API-SWITCHER-BATCH-",
+                    bad_type, item.node["password"], "Parse config error", "API-SWITCHER-BATCH-",
                 ))
             else:
                 assert remote_proxy.proxy_node_latency_ok(value), value
         assert all(upstream.hits for upstream in upstreams)
-        print(f"\nloopback 24 healthy + 2 rejected aliases: {elapsed:.3f}s, batches={loopback_batches}")
+        print(f"\nloopback 24 healthy + {rejected_count} rejected + alias: "
+              f"{elapsed:.3f}s, batches={loopback_batches}")
+
+
+def test_real_invalid_cipher_does_not_reject_another_node_of_same_protocol(loopback_batches):
+    reports = []
+    with socket.socket() as closed:
+        # The valid SS configuration reaches a refused loopback port, so it
+        # should receive a network verdict rather than a configuration error.
+        closed.bind(("127.0.0.1", 0))
+        endpoint = {"type": "ss", "server": "127.0.0.1", "port": closed.getsockname()[1],
+                    "password": "synthetic-private-value"}
+        nodes = [remote_proxy.ProxySubscriptionNode(i, {**endpoint, "name": f"ss-{i}", "cipher": cipher})
+                 for i, cipher in enumerate(("aes-128-gcm", "synthetic-invalid-cipher"))]
+        results = local_proxy.measure_proxy_node_data_plane_latencies(
+            nodes, quick=True, attempts=1, progress_callback=lambda *args: reports.append(args),
+        )
+        assert loopback_batches == [2, 1]
+        assert_complete_progress(nodes, reports, results)
+        valid, invalid = (results[remote_proxy.proxy_subscription_node_key(item)] for item in nodes)
+        assert not valid.config_rejected and remote_proxy.proxy_node_latency_explicitly_unreachable(valid)
+        assert invalid.config_rejected and invalid.incomplete and invalid.attempts == 0
+        assert "synthetic-invalid-cipher" not in invalid.detail and endpoint["password"] not in invalid.detail
+
+
+@pytest.mark.parametrize("loopback_batches", [2], indirect=True)
+def test_real_quick_rejected_ciphers_survive_individual_fallback(loopback_batches, monkeypatch, caplog, capfd):
+    reports = []
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("rejected configurations must not cause any probes")
+
+    monkeypatch.setattr(local_proxy, "_probe_isolated_mihomo_batch_delay", unexpected_probe)
+    monkeypatch.setattr(local_proxy, "_probe_ai_url_through_explicit_http_proxy", unexpected_probe)
+    with ExitStack() as stack:
+        nodes = []
+        for index in range(6):
+            closed = stack.enter_context(socket.socket())
+            closed.bind(("127.0.0.1", 0))
+            nodes.append(remote_proxy.ProxySubscriptionNode(index, {
+                "name": f"ss-{index}", "type": "ss", "server": "127.0.0.1", "port": closed.getsockname()[1],
+                "cipher": f"synthetic-invalid-cipher-{index}", "password": "synthetic-private-value",
+            }))
+        results = local_proxy.measure_proxy_node_data_plane_latencies(
+            nodes, quick=True, attempts=1, progress_callback=lambda *args: reports.append(args),
+        )
+    assert loopback_batches == [6, 5, 4, 3]
+    assert_complete_progress(nodes, reports, results)
+    for value in results.values():
+        assert value.config_rejected and value.incomplete and value.attempts == 0
+        assert not value.cancelled and not value.ok and value.label() == "配置异常"
+    captured = capfd.readouterr()
+    output = captured.out + captured.err + caplog.text + "".join(value.detail for value in results.values())
+    assert all(text not in output for text in (
+        "synthetic-invalid-cipher", "synthetic-private-value", "Parse config error", "API-SWITCHER-BATCH-",
+    ))

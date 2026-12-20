@@ -1953,6 +1953,7 @@ def test_assess_proxy_node_qualities_single_flights_same_ip_and_reports_progress
     assert {result.host for result in results.values()} == {f"node-{index}.example.com" for index in range(12)}
     assert all(result.ip == shared_ip and result.ok for result in results.values())
     assert sum(1 for result in results.values() if result.cached) == 0
+    assert sum(result.batch_reused for result in results.values()) == 11
     assert sum("同一 IP 批次复用" in result.detail for result in results.values()) == 11
     assert {result.confidence for result in results.values()} == {"中"}
     assert {result.sources for result in results.values()} == {

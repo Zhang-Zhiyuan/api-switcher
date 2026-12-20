@@ -3531,9 +3531,14 @@ def measure_proxy_node_data_plane_latencies(
     def failure(key, error):
         detail = str(error).strip() or type(error).__name__
         was_cancelled = detail in {"检测已取消", "应用正在退出，检测已停止", "应用正在退出，已取消节点稳定验证"}
+        if not isinstance(error, IsolatedMihomoCleanupError) and (
+            _ISOLATED_MIHOMO_SHUTTING_DOWN.is_set() or (cancel_event is not None and cancel_event.is_set())
+        ):
+            was_cancelled, detail = True, "检测已取消"
         return remote_proxy.ProxyNodeLatencyResult(
             key, False, detail=f"实际转发检测失败: {detail.splitlines()[0][:140]}",
             attempts=0, cancelled=was_cancelled, incomplete=not was_cancelled,
+            config_rejected=not was_cancelled and isinstance(error, _IsolatedMihomoNodeConfigError),
         )
 
     try:
@@ -3644,30 +3649,75 @@ class _IsolatedMihomoProbeFailed(RuntimeError):
     """The controller returned current evidence of an actual failed probe."""
 
 
-class _IsolatedMihomoNodeConfigError(RuntimeError):
-    """Only carry the position within this launch, never the core's raw output."""
+class _IsolatedMihomoNodeConfigError(_IsolatedMihomoStartupError):
+    """Never carry the core's raw diagnostic or subscription values."""
 
-    def __init__(self, index: int):
-        super().__init__("临时内核拒绝该节点配置，请检查协议和参数")
+    def __init__(self, index: int, *, unsupported_type: bool = False):
+        super().__init__("当前内核不支持该节点协议，请更新内核或更换订阅格式" if unsupported_type
+                         else "临时内核拒绝该节点配置，请检查协议和参数")
         self.index = index
+        self.unsupported_type = unsupported_type
 
 
-def _drain_batch_startup_output(stream, rejected):
+def _drain_mihomo_startup_output(stream, rejected, node_types):
     """Drain even verbose cores without retaining logs or blocking the child on a full pipe."""
     try:
         with stream:
             # mihomo's startup diagnostic uses a zero-based proxy index. Require
             # its exact fatal prefix; arbitrary text can include subscription data.
             matches = re.findall(
-                rb'(?m)^time="[^"\r\n]{1,80}" level=fatal msg="Parse config error: proxy (0|[1-9][0-9]?): ',
+                rb'(?m)^time="[^"\r\n]{1,80}" level=fatal msg="Parse config error: proxy (0|[1-9][0-9]?): '
+                rb'(?:unsupport proxy type: ([a-zA-Z0-9_-]{1,48})"\r?\n)?',
                 stream.read(8192),
             )
             if len(matches) == 1:
-                rejected.append(int(matches[0]))
+                raw_index, protocol = matches[0]
+                index = int(raw_index)
+                if index < len(node_types):
+                    # A bad cipher, UUID, etc. is specific to this connection.
+                    # Only an exact type-level rejection can apply to its peers.
+                    rejected.append(_IsolatedMihomoNodeConfigError(
+                        index, unsupported_type=bool(protocol) and protocol.decode("ascii") == node_types[index],
+                    ))
+            del matches
             while stream.read(8192):
                 pass
     except (OSError, ValueError):
         pass  # No reliable diagnostic. Use the existing individual probes.
+
+
+@contextmanager
+def _monitor_isolated_mihomo(process, nodes):
+    """Keep the pipe drained and only attribute an error before readiness."""
+    rejected = []
+    reader = None
+
+    def check_config_error(exit_code):
+        if exit_code == 1 and reader is not None:
+            reader.join(timeout=0.25)
+            if not reader.is_alive() and rejected:
+                raise rejected[0]
+
+    try:
+        output = getattr(process, "stdout", None)
+        if output is not None:
+            types = tuple(node.get("type") for node in nodes)
+            reader = threading.Thread(
+                target=_drain_mihomo_startup_output, args=(output, rejected, types),
+                name="mihomo-probe-output", daemon=True,
+            )
+            try:
+                reader.start()
+            except RuntimeError:
+                output.close()
+                reader = None
+                raise
+        yield check_config_error
+    finally:
+        if not _terminate_isolated_mihomo_process(process):
+            raise IsolatedMihomoCleanupError("临时 mihomo 无法确认已退出，凭据目录暂未删除")
+        if reader is not None:
+            reader.join(timeout=0.25)
 
 
 def _isolated_batch_controller_request(session, path: str, *, timeout: float = 1.0):
@@ -3762,31 +3812,14 @@ def _isolated_mihomo_batch_session(binary_path: Path, proxy_nodes, *, cancel_eve
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             _ISOLATED_MIHOMO_PROCESSES[process] = probe_dir
-        rejected = []
-        reader = None
-        try:
-            output = getattr(process, "stdout", None)
-            if output is not None:
-                reader = threading.Thread(
-                    target=_drain_batch_startup_output, args=(output, rejected),
-                    name="mihomo-batch-output", daemon=True,
-                )
-                try:
-                    reader.start()
-                except RuntimeError:
-                    output.close()
-                    reader = None
-                    raise
+        with _monitor_isolated_mihomo(process, nodes) as check_config_error:
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
                 if _ISOLATED_MIHOMO_SHUTTING_DOWN.is_set() or (cancel_event is not None and cancel_event.is_set()):
                     raise RuntimeError("检测已取消")
                 exit_code = process.poll()
                 if exit_code is not None:
-                    if exit_code == 1 and reader is not None:
-                        reader.join(timeout=0.25)
-                        if not reader.is_alive() and rejected and rejected[0] < len(nodes):
-                            raise _IsolatedMihomoNodeConfigError(rejected[0])
+                    check_config_error(exit_code)
                     raise RuntimeError("批量临时 mihomo 启动失败")
                 try:
                     if _is_port_listening(mixed_port):
@@ -3798,11 +3831,6 @@ def _isolated_mihomo_batch_session(binary_path: Path, proxy_nodes, *, cancel_eve
             else:
                 raise RuntimeError("批量临时 mihomo 未就绪")
             yield session
-        finally:
-            if not _terminate_isolated_mihomo_process(process):
-                raise IsolatedMihomoCleanupError("临时 mihomo 无法确认已退出，凭据目录暂未删除")
-            if reader is not None:
-                reader.join(timeout=0.25)
     finally:
         _release_isolated_mihomo_directory(process, probe_dir)
 
@@ -3887,10 +3915,30 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
             detail=f"内核 HTTPS 快测 {attempts}/{attempts}；非 TCP 握手延迟，不代表 AI 服务稳定性",
         )
 
+    # Scoped to one measurement and binary. A later run must be able to
+    # recheck every protocol after the user updates their core or subscription.
+    unsupported_types = {}
+
+    def reject_connection(entry, detail):
+        result = failure(entry["keys"][0], detail, config_rejected=True)
+        for key in entry["keys"]:
+            publish(key, result)
+
+    def remove_unsupported(batch):
+        if not unsupported_types:
+            return
+        remaining = []
+        for entry in batch:
+            detail = unsupported_types.get(entry["node"]["type"])
+            if detail and not cancelled():
+                reject_connection(entry, detail)
+            else:
+                remaining.append(entry)
+        batch[:] = remaining
+
     @contextmanager
     def open_batch(batch):
-        # Remove only a specifically rejected connection. Rebuild the index
-        # mapping from this batch on every launch, with at most three retries.
+        # Rebuild indices for the reduced list with at most three retries.
         with ExitStack() as stack:
             for retry in range(4):
                 if cancelled():
@@ -3903,8 +3951,10 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
                     if cancelled() or type(exc.index) is not int or not 0 <= exc.index < len(batch):
                         raise
                     rejected = batch.pop(exc.index)
-                    for key in rejected["keys"]:
-                        publish(key, failure(key, exc, config_rejected=True))
+                    reject_connection(rejected, exc)
+                    if exc.unsupported_type:
+                        unsupported_types[rejected["node"]["type"]] = str(exc)
+                        remove_unsupported(batch)
                     if not batch:
                         yield None
                         return
@@ -3918,10 +3968,14 @@ def _measure_proxy_node_data_plane_batch_latencies(items, *, timeout, attempts, 
     batch_startup_available = True
     for start in range(0, len(unique), 64):
         batch = unique[start:start + 64]
+        remove_unsupported(batch)
+        if not batch:
+            continue
         if cancelled():
             for entry in batch:
+                result = failure(entry["keys"][0], "检测已取消")
                 for key in entry["keys"]:
-                    publish(key, failure(key, "检测已取消"))
+                    publish(key, result)
             continue
         started = False
         futures = {}
@@ -4581,14 +4635,16 @@ def _isolated_mihomo_session(
                 [str(binary_path), "-d", str(probe_dir)],
                 cwd=str(probe_dir),
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL if subscription_recovery else subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 creationflags=creationflags,
             )
             _ISOLATED_MIHOMO_PROCESSES[process] = probe_dir
-        try:
+        with _monitor_isolated_mihomo(process, parsed_config.get("proxies", ())) as check_config_error:
             while time.monotonic() < startup_deadline:
-                if process.poll() is not None:
+                exit_code = process.poll()
+                if exit_code is not None:
+                    check_config_error(exit_code)
                     raise _IsolatedMihomoStartupError("临时 mihomo 启动失败")
                 listening_ports = (
                     (mixed_port, controller_port)
@@ -4608,9 +4664,6 @@ def _isolated_mihomo_session(
                 controller_port=controller_port,
                 route_names=route_names,
             )
-        finally:
-            if not _terminate_isolated_mihomo_process(process):
-                raise IsolatedMihomoCleanupError("临时 mihomo 无法确认已退出，凭据目录暂未删除")
     finally:
         _release_isolated_mihomo_directory(process, probe_dir)
 

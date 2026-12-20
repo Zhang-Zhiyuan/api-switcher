@@ -4349,7 +4349,6 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             show_toast(self.winfo_toplevel(), message, is_error=True)
             return
 
-        node_count = len(candidates)
         settings = network_diagnostic_settings.load_settings()
         configured_services = settings.enabled_services()
         services = remote_proxy.proxy_quality_effective_services(settings, configured_services)
@@ -4381,34 +4380,17 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
 
         def run():
             try:
-                progress = {"cached": 0, "complete": 0, "partial": 0, "failed": 0, "reported": 0}
+                progress = remote_proxy.ProxyQualityCounts()
+                last_reported = 0
 
                 def report(completed, total, result):
-                    result_cancelled = remote_proxy.proxy_node_quality_cancelled(result)
-                    if remote_proxy.proxy_node_quality_cached(result) and not result_cancelled:
-                        progress["cached"] += 1
-                    if remote_proxy.proxy_node_quality_measured(result) and not result_cancelled:
-                        bucket = "complete" if remote_proxy.proxy_node_quality_coverage_complete(result) else "partial"
-                        progress[bucket] += 1
-                    else:
-                        progress["failed"] += 1
+                    nonlocal last_reported
+                    progress.add(result)
                     report_step = max(1, total // 20)
-                    if completed != total and completed != 1 and completed - progress["reported"] < report_step:
+                    if completed not in (1, total) and completed - last_reported < report_step:
                         return
-                    progress["reported"] = completed
-                    reused = max(
-                        0,
-                        completed
-                        - progress["cached"]
-                        - progress["complete"]
-                        - progress["partial"]
-                        - progress["failed"],
-                    )
-                    message = (
-                        f"正在检测 {scope_label}: {completed}/{total}；"
-                        f"缓存 {progress['cached']}，同 IP 复用 {reused}，完整 {progress['complete']}，"
-                        f"部分 {progress['partial']}，失败 {progress['failed']}..."
-                    )
+                    last_reported = completed
+                    message = f"正在检测 {scope_label}：{completed}/{total}；{progress.summary()}..."
                     self._run_on_ui_thread(lambda text=message: self._set_status(text))
 
                 results = remote_proxy.assess_proxy_node_qualities(
@@ -4459,7 +4441,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     "best_key": remote_proxy.proxy_node_key(best.node) if best else "",
                     "preserved_complete_count": max(0, len(completed_results) - len(persisted_results)),
                     "save_error": save_error,
-                    "cancelled": cancel_event.is_set(),
+                    "counts": progress.reconciled(results or {}),
                     "error": None,
                 }
             except Exception as e:
@@ -4487,65 +4469,24 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     self._set_status("订阅来源已变化，未覆盖当前质量结果或节点选择。", "warning")
                     return
                 batch_results = payload["result"] or {}
-                cached_count = sum(
-                    1
-                    for item in batch_results.values()
-                    if remote_proxy.proxy_node_quality_cached(item)
-                    and not remote_proxy.proxy_node_quality_cancelled(item)
-                )
-                reused_ip_count = sum(
-                    1
-                    for item in batch_results.values()
-                    if "同一 IP 批次复用" in remote_proxy.proxy_node_quality_detail(item)
-                    and not remote_proxy.proxy_node_quality_cancelled(item)
-                )
+                counts = payload["counts"]
                 self._quality_results = dict(payload.get("merged_result") or self._quality_results)
                 self._prefer_quality_sort = True
                 save_error = str(payload.get("save_error") or "")
-                cancelled = bool(payload.get("cancelled"))
                 best_key = str(payload.get("best_key") or "")
                 preserved_complete_count = int(payload.get("preserved_complete_count") or 0)
                 self._set_subscription_nodes(self._subscription_nodes, preserve_key=best_key)
                 self._quality_cancel_event = None
                 self._set_busy(False)
-                tested_count = sum(
-                    1
-                    for item in candidate_nodes
-                    if remote_proxy.proxy_node_quality_measured(
-                        batch_results.get(remote_proxy.proxy_subscription_node_key(item))
-                    )
-                )
-                high_count = sum(
-                    1
-                    for item in candidate_nodes
-                    if remote_proxy.proxy_node_quality_for_ai_proxy_ok(
-                        batch_results.get(remote_proxy.proxy_subscription_node_key(item))
-                    )
-                )
-                complete_count = sum(
-                    1
-                    for item in candidate_nodes
-                    if remote_proxy.proxy_node_quality_coverage_complete(
-                        batch_results.get(remote_proxy.proxy_subscription_node_key(item))
-                    )
-                )
-                partial_count = max(0, tested_count - complete_count)
-                failed_count = max(0, node_count - tested_count)
-                completion_label = "家宽检测已停止" if cancelled else "家宽检测完成"
+                completion_label = "家宽检测已停止" if counts.cancelled else "家宽检测完成"
                 if not best_key:
-                    message = (
-                        f"{completion_label}: {scope_label}；完整 {complete_count}，"
-                        f"部分 {partial_count}，失败/取消 {failed_count}"
-                    )
-                    if cached_count:
-                        message += f"，缓存命中 {cached_count}"
-                    if reused_ip_count:
-                        message += f"，同 IP 复用 {reused_ip_count}"
-                    message += "；暂无可自动选择的非香港高质量结果。香港节点仍可手动选择。"
+                    message = f"{completion_label}：{scope_label}；{counts.summary()}。"
+                    if counts.tested:
+                        message += "暂无可自动选择的非香港高质量结果。香港节点仍可手动选择。"
                     if save_error:
                         message += f" 质量结果缓存失败: {save_error}"
                     self._set_status(message, "warning")
-                    show_toast(self.winfo_toplevel(), message, is_error=True)
+                    show_toast(self.winfo_toplevel(), message, severity="error" if save_error else "warning")
                     return
 
                 selected = self._subscription_picker.selected_item() if self._subscription_picker else None
@@ -4558,25 +4499,21 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 severity = (
                     "success"
                     if remote_proxy.proxy_node_quality_for_ai_proxy_ok(quality)
-                    and not save_error
+                    and not counts.cancelled and not save_error
                     else "warning"
                 )
                 message = (
-                    f"{completion_label}: 基于 {basis}，{scope_label}；成功 {tested_count}/{node_count}，"
-                    f"完整 {complete_count}，部分 {partial_count}，家宽高质 {high_count}，"
-                    f"失败/取消 {failed_count}；已定位服务器 IP 预筛最佳【{region}】{label} 评分{score}。"
+                    f"{completion_label}：基于 {basis}，{scope_label}；成功 {counts.tested}/{counts.total}，"
+                    f"家宽高质 {counts.high}；{counts.summary()}；"
+                    f"已定位服务器 IP 预筛最佳【{region}】{label} 评分{score}。"
                 )
-                if cached_count:
-                    message += f" 缓存命中 {cached_count} 个。"
-                if reused_ip_count:
-                    message += f" 同 IP 复用 {reused_ip_count} 个。"
                 if preserved_complete_count:
                     message += f" 本次 {preserved_complete_count} 个部分结果未覆盖上次完整证据。"
                 message += " 检测未切换正在运行的代理；确认后可点击“切换默认节点”无重启应用。"
                 if save_error:
                     message += f" 质量结果缓存失败: {save_error}"
                 self._set_status(message, severity)
-                show_toast(self.winfo_toplevel(), message, is_error=bool(save_error))
+                show_toast(self.winfo_toplevel(), message, severity="error" if save_error else severity)
 
             self._run_on_ui_thread(finish)
 
