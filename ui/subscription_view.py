@@ -34,6 +34,42 @@ def _snapshot(state):
     return _version(profile_id, (state.get("profiles") or {}).get(profile_id) or state)
 
 
+def measurement_origin(tab):
+    version = tab.__dict__.get("_displayed_subscription_cache")
+    if not version or not version[0]:
+        return None
+    return version[0], version[1], bool(tab.__dict__.get("_displayed_cache_from_other_source"))
+
+
+def measurement_options(origin):
+    return {"expected_origin": origin} if origin is not None else {}
+
+
+def measurement_source_changed(tab, profile):
+    from core.remote_proxy import proxy_subscription_measurement_origin
+
+    origin = measurement_origin(tab)
+    profile_id = profile.get("id")
+    return bool(origin and profile_id and origin != proxy_subscription_measurement_origin(profile_id, profile))
+
+
+def measurement_current(tab, profile_id, origin, remote_proxy=None):
+    """Check in memory for progress; also check the committed source before applying a batch."""
+    if origin is None:
+        return True
+    if origin[0] != profile_id or origin != measurement_origin(tab):
+        return False
+    if remote_proxy is None:
+        return True
+    from core.remote_proxy import proxy_subscription_measurement_origin
+
+    try:
+        profile = remote_proxy.load_proxy_subscription_state()["profiles"].get(profile_id)
+        return bool(profile and origin == proxy_subscription_measurement_origin(profile_id, profile))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def mark_displayed_cache(tab, profiles, profile_id, result):
     cancel_wait(tab)
     profile = profiles.get(profile_id) or {}
@@ -84,7 +120,10 @@ def cache_changed(tab, state, generation):
 
 def same_source(tab, state):
     previous = tab.__dict__.get("_displayed_subscription_cache")
-    return previous is not None and previous[:2] == _snapshot(state)[:2]
+    if previous is None or previous[:2] != _snapshot(state)[:2]:
+        return False
+    profile = (state.get("profiles") or {}).get(previous[0]) or state
+    return not measurement_source_changed(tab, profile)
 
 
 def _waiting_button(tab, request, waiting):

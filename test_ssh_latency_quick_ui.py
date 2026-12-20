@@ -113,11 +113,56 @@ def complete(obj):
     obj.callbacks.clear()
 
 
+def _display_subscription(obj, monkeypatch, *, fallback=False):
+    profile = {"id": "profile-a", "source_revision": "v1", "cache_revision": "cache",
+               "cache_source_revision": "v0" if fallback else "v1"}
+    state = {"active_profile_id": "profile-a", "profiles": {"profile-a": profile}}
+    monkeypatch.setattr(remote_proxy, "load_proxy_subscription_state", lambda: state)
+    module.subscription_view.mark_snapshot(obj, state)
+    obj._sync_shared_proxy_subscription_profile = lambda: False
+    return state
+
+
+def test_ssh_quality_result_cannot_select_a_node_after_fallback_is_replaced(monkeypatch):
+    tab = view(monkeypatch)
+    state = _display_subscription(tab, monkeypatch, fallback=True)
+    item = tab._proxy_subscription_nodes[0]
+    key = remote_proxy.proxy_subscription_node_key(item)
+    tab.winfo_exists = lambda: True
+    tab._proxy_subscription_quality_scope = lambda *_: ([item], "synthetic")
+    settings = SimpleNamespace(enabled_services=lambda: ["netcoffee"])
+    monkeypatch.setattr(module, "network_diagnostic_settings", SimpleNamespace(load_settings=lambda: settings))
+    monkeypatch.setattr(module, "threading", SimpleNamespace(
+        Thread=lambda target, **kw: SimpleNamespace(start=target), Event=threading.Event,
+    ))
+    monkeypatch.setattr(remote_proxy, "proxy_quality_effective_services", lambda *_: ["netcoffee"])
+    monkeypatch.setattr(remote_proxy, "quality_source_label_from_settings", lambda *_: "synthetic")
+    quality = remote_proxy.ProxyNodeQualityResult(key, True, quality_score=95)
+
+    def assess(*args, **kwargs):
+        assert kwargs["cached_quality_results"] == {}
+        return {key: quality}
+
+    monkeypatch.setattr(remote_proxy, "assess_proxy_node_qualities", assess)
+    monkeypatch.setattr(remote_proxy, "best_proxy_subscription_node_for_ai_proxy", lambda *_: item)
+    saved = []
+    monkeypatch.setattr(remote_proxy, "merge_proxy_subscription_qualities",
+                        lambda values, **kw: saved.append((dict(values), kw)))
+    module.SSHTab._measure_proxy_subscription_qualities(tab)
+    assert tab._proxy_busy and key in saved[0][0]
+    assert saved[0][1]["expected_origin"] == ("profile-a", "v1", True)
+    state["profiles"]["profile-a"]["cache_source_revision"] = "v1"
+    for callback in tab.callbacks:
+        callback()
+    assert not tab._proxy_busy and tab._proxy_quality_cancel_event is None
+    assert not tab._proxy_quality_results and not tab.renders
+    assert "来源已变化" in tab.messages[-1]
+
+
 def _partial_before_rename(monkeypatch):
     obj = view(monkeypatch, ("a", "b"))
     obj._server_profile_map = {"a": SimpleNamespace(host="a.example.test", port=22, username="synthetic")}
-    obj._displayed_subscription_cache = ("profile-a", "v1", "cache")
-    obj._sync_shared_proxy_subscription_profile = lambda: False
+    _display_subscription(obj, monkeypatch)
     old = obj._proxy_subscription_nodes[0]
     obj._proxy_subscription_nodes = [old]
     earlier = replace(result(old), measured_at=(datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat())
@@ -740,6 +785,34 @@ def test_progress_waits_for_every_server_before_painting_failure(monkeypatch):
     assert recomputed == obj._proxy_subscription_nodes[:1]
     assert "3/4" in obj.messages[-1]
     progress.close()
+
+
+@pytest.mark.parametrize("change", ["source", "fallback_replaced", "same_source_refresh"])
+def test_ssh_completion_checks_saved_origin_even_if_displayed_id_is_unchanged(monkeypatch, change):
+    obj = view(monkeypatch)
+    state = _display_subscription(obj, monkeypatch, fallback=change == "fallback_replaced")
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server",
+                        lambda _name, items, **kw: {value.node_key: value for value in map(result, items)})
+    obj._measure_proxy_subscription_latencies(all_nodes=True)
+    worker, done = obj.tasks.pop()
+    payload = worker()
+    assert len(payload["results"]["a"]) == 2
+    # A second tab commits after the worker finishes, before the UI callback.
+    revision = "v2" if change == "source" else "v1"
+    state["profiles"]["profile-a"] = {
+        "id": "profile-a", "source_revision": revision, "cache_source_revision": revision,
+        "cache_revision": "next",
+    }
+    obj._set_proxy_busy(False)
+    done({"ok": True, "result": payload})
+    for callback in obj.callbacks:
+        callback()
+    assert obj._proxy_latency_cancel_event is None and obj._proxy_latency_progress is None
+    if change == "same_source_refresh":
+        assert len(obj._proxy_latency_results) == 2 and obj._proxy_latency_server_count == 1
+    else:
+        assert not obj._proxy_latency_results and not obj.renders
+        assert obj._proxy_latency_server_count == 0 and "来源已变化" in obj.messages[-1]
 
 
 @pytest.mark.parametrize("changed", ["profile", "target", "destroyed"])

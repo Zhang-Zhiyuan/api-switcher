@@ -1,6 +1,8 @@
 """Win11 latency retention through real cache commits, using only synthetic subscriptions."""
 
+import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -109,6 +111,137 @@ def test_import_different_file_into_same_profile_cannot_transfer_latency(publish
     profile_id = proxy.active_proxy_subscription_profile()["id"]
     new, = publish(node("new"), source="second.yaml", profile_id=profile_id)
     assert new not in restored()
+
+
+@pytest.mark.parametrize("change", ["url", "switch_back", "legacy", "file"])
+def test_source_replacement_keeps_fallback_until_commit_then_clears_even_identical_keys(publish, change):
+    row = node("unchanged")
+    key, = publish(row, source="first.yaml" if change == "file" else None)
+    profile_id = proxy.active_proxy_subscription_profile()["id"]
+    save(key)
+    proxy.merge_proxy_subscription_qualities(
+        {key: proxy.ProxyNodeQualityResult(key, True, quality_score=88)}, profile_id=profile_id,
+    )
+    # Inspect the stored top-level mirror too: normalizing on read could hide a stale write.
+    path = proxy._proxy_subscription_state_path()
+    before = json.loads(path.read_text(encoding="utf-8"))
+    fields = ("node_latencies", "node_qualities", "node_latencies_updated_at", "node_qualities_updated_at")
+    for field in fields:
+        assert before[field] and before[field] == before["profiles"][profile_id][field]
+    if change == "file":
+        assert publish(row, source="second.yaml", profile_id=profile_id) == (key,)
+    else:
+        if change == "legacy":
+            for field in ("source_revision", "cache_revision", "cache_source_revision"):
+                before["profiles"][profile_id].pop(field, None)
+            path.write_text(json.dumps(before), encoding="utf-8")
+            proxy.clear_proxy_subscription_state_cache()
+        url = URL + "-replacement"
+        proxy.save_proxy_subscription_profile("edited", url, profile_id=profile_id)
+        if change == "switch_back":
+            url = URL
+            proxy.save_proxy_subscription_profile("back", url, profile_id=profile_id)
+
+        def offline():
+            raise OSError("synthetic offline")
+
+        with pytest.raises(RuntimeError):
+            publish(row, profile_id=profile_id, url=url, during_download=offline)
+        assert proxy.load_cached_proxy_subscription().nodes[0].node_key == key
+        fallback = json.loads(path.read_text(encoding="utf-8"))
+        for field in fields:
+            assert fallback[field] == fallback["profiles"][profile_id][field] == before[field]
+        assert publish(row, profile_id=profile_id, url=url) == (key,)
+    committed = json.loads(path.read_text(encoding="utf-8"))
+    for table in (committed, committed["profiles"][profile_id]):
+        assert all(not table.get(field) for field in fields)
+
+
+def _measurement_writes(profile_id, origin):
+    item = proxy.load_cached_proxy_subscription().nodes[0]
+    key = item.node_key
+    options = {"profile_id": profile_id, "expected_origin": origin}
+    latency = {key: proxy.ProxyNodeLatencyResult(key, True, 17)}
+    quality = {key: proxy.ProxyNodeQualityResult(key, True, quality_score=91)}
+    return (
+        lambda: proxy.save_proxy_subscription_latencies(latency, merge=True, **options),
+        lambda: proxy.save_proxy_subscription_latencies(latency, **options),
+        lambda: proxy.merge_proxy_subscription_qualities(quality, **options),
+        lambda: proxy.set_proxy_subscription_selected_node(item.node, **options),
+    )
+
+
+def test_same_source_rename_and_cache_refresh_accept_pending_writes(publish):
+    publish(node("same"))
+    profile = proxy.active_proxy_subscription_profile()
+    origin = proxy.proxy_subscription_measurement_origin(profile["id"], profile)
+    proxy.rename_proxy_subscription_profile(profile["id"], "new label")
+    key, = publish(node("renamed"))
+    for write in _measurement_writes(profile["id"], origin):
+        write()
+    proxy.clear_proxy_subscription_state_cache()
+    current = proxy.active_proxy_subscription_profile()
+    assert current["name"] == "new label"
+    assert current["node_latencies"][key]["latency_ms"] == 17
+    assert current["node_qualities"][key]["quality_score"] == 91
+    assert current["selected_node_key"] == key
+
+
+@pytest.mark.parametrize("change", ["url", "switch_back", "fallback_replaced", "recreated"])
+def test_pending_writes_rejected_after_source_change_even_when_node_key_matches(publish, monkeypatch, change):
+    row = node("same")
+    key, = publish(row)
+    profile = proxy.active_proxy_subscription_profile()
+    profile_id = profile["id"]
+    origin = proxy.proxy_subscription_measurement_origin(profile_id, profile)
+    if change == "recreated":
+        monkeypatch.setattr(proxy, "proxy_routing", SimpleNamespace(
+            ssh_bindings_for_profile=lambda _: (),
+            local_proxy=SimpleNamespace(local_proxy_service_bindings_for_profile=lambda _: ()),
+        ))
+        proxy.delete_proxy_subscription_profile(profile_id)
+        assert publish(row) == (key,)
+    else:
+        url = URL + "-replacement"
+        edited = proxy.save_proxy_subscription_profile("edited", url, profile_id=profile_id)
+        if change == "switch_back":
+            proxy.save_proxy_subscription_profile("back", URL, profile_id=profile_id)
+            assert publish(row, profile_id=profile_id) == (key,)
+        elif change == "fallback_replaced":
+            # This task started on the old cache after saving the new URL.
+            origin = proxy.proxy_subscription_measurement_origin(profile_id, edited)
+            assert publish(row, profile_id=profile_id, url=url) == (key,)
+    assert proxy.active_proxy_subscription_profile()["id"] == profile_id
+    path = proxy._proxy_subscription_state_path()
+    before = path.read_bytes()
+    for write in _measurement_writes(profile_id, origin):
+        with pytest.raises(ValueError, match="来源已变化"):
+            write()
+        assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("has_cache", [True, False])
+def test_quality_batch_does_not_read_active_subscription_after_dns(publish, monkeypatch, has_cache):
+    from core import network_diagnostic_settings as settings
+
+    key, = publish(node("same"))
+    current = proxy.load_cached_proxy_subscription().nodes
+    snapshot = {key: {"quality_score": 93}} if has_cache else {}
+    seen = []
+
+    def assess(node, *args, **kwargs):
+        seen.append(kwargs["cached_quality_results"])
+        return proxy.ProxyNodeQualityResult(key, True, quality_score=93)
+
+    monkeypatch.setattr(proxy, "load_proxy_subscription_qualities",
+                        lambda: pytest.fail("batch read a different active subscription"))
+    monkeypatch.setattr(proxy, "assess_proxy_node_quality", assess)
+    proxy.assess_proxy_node_qualities(
+        current, settings=settings.settings_from_values({settings.SERVICE_PROXYCHECK}, {}),
+        resolver=lambda *_a, **_kw: [(None, None, None, "", ("8.8.4.101", 0))],
+        cached_quality_results=snapshot,
+    )
+    assert seen == [snapshot]
 
 
 def test_rename_uses_measurement_saved_during_download(publish):

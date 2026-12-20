@@ -2601,7 +2601,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         previous = self.__dict__.get("_displayed_subscription_cache")
         profile = profile or {}
         source = (profile.get("id"), profile.get("source_revision"))
-        if previous and source[0] and previous[:2] != (source[0], source[1] or ""):
+        if subscription_view.measurement_source_changed(self, profile):
             self._proxy_latency_results = {}
         if not self._proxy_latency_results:
             self._proxy_latency_server_count = 0
@@ -4629,6 +4629,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             return
         profile_id = self._current_proxy_subscription_profile_id()
         generation = self._proxy_saved_subscription_load_generation
+        origin = subscription_view.measurement_origin(self)
         selected_key = (self._selected_proxy_subscription_node_key()
                         if getattr(self, "_proxy_subscription_picker", None) else "")
         scope_by_key = {remote_proxy.proxy_subscription_node_key(item): item for item in scope_nodes}
@@ -4672,6 +4673,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                 not getattr(self, "_destroyed", False)
                 and generation == self._proxy_saved_subscription_load_generation
                 and profile_id == self._current_proxy_subscription_profile_id()
+                and subscription_view.measurement_current(self, profile_id, origin)
                 and same_targets()
             )
 
@@ -4754,6 +4756,10 @@ class SSHTab(ctk.CTkScrollableFrame):
                 message = "原订阅的远端测速已完成；页面分组已变更，未覆盖当前节点与选择。"
                 self._set_proxy_status(message, "warning")
                 show_toast(self.winfo_toplevel(), message)
+                return
+            if not subscription_view.measurement_current(self, profile_id, origin, remote_proxy):
+                self._sync_shared_proxy_subscription_profile()
+                self._set_proxy_status("订阅来源已变化，未覆盖当前延迟或节点选择。", "warning")
                 return
             if not same_targets():
                 message = "原服务器的测速已完成；目标服务器已变化，未覆盖当前延迟或节点选择，请重新测速。"
@@ -4858,6 +4864,12 @@ class SSHTab(ctk.CTkScrollableFrame):
         if self._proxy_busy:
             show_toast(self.winfo_toplevel(), "远端代理操作正在进行中，请稍等", is_error=True)
             return
+        if self.__dict__.get("_displayed_subscription_cache"):
+            self._sync_shared_proxy_subscription_profile()
+        generation = getattr(self, "_proxy_saved_subscription_load_generation", 0)
+        if subscription_view.loading(self, generation):
+            self._set_proxy_status("订阅正在加载，请稍后确认节点再检测质量。", "warning")
+            return
         if not self._proxy_subscription_nodes:
             message = "请先拉取订阅，再检测节点 IP 质量"
             self._set_proxy_status(message, "warning")
@@ -4899,6 +4911,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         existing_quality_results = dict(self._proxy_quality_results)
         existing_latency_results = dict(self._proxy_latency_results)
         profile_id = self._current_proxy_subscription_profile_id()
+        origin = subscription_view.measurement_origin(self)
 
         def run():
             try:
@@ -4934,6 +4947,7 @@ class SSHTab(ctk.CTkScrollableFrame):
 
                 results = remote_proxy.assess_proxy_node_qualities(
                     candidate_nodes,
+                    cached_quality_results=existing_quality_results,
                     timeout=5.0,
                     max_workers=8,
                     settings=settings,
@@ -4968,6 +4982,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                     remote_proxy.merge_proxy_subscription_qualities(
                         persisted_results,
                         profile_id=profile_id,
+                        **subscription_view.measurement_options(origin),
                     )
                 except Exception as exc:
                     save_error = str(exc)
@@ -4995,6 +5010,16 @@ class SSHTab(ctk.CTkScrollableFrame):
                     show_toast(self.winfo_toplevel(), message, is_error=True)
                     return
 
+                if (
+                    generation != getattr(self, "_proxy_saved_subscription_load_generation", 0)
+                    or profile_id != self._current_proxy_subscription_profile_id()
+                    or not subscription_view.measurement_current(self, profile_id, origin, remote_proxy)
+                ):
+                    self._proxy_quality_cancel_event = None
+                    self._set_proxy_busy(False)
+                    self._sync_shared_proxy_subscription_profile()
+                    self._set_proxy_status("订阅来源已变化，未覆盖当前质量结果或节点选择。", "warning")
+                    return
                 batch_results = payload["result"] or {}
                 cached_count = sum(
                     1

@@ -292,6 +292,116 @@ def test_late_cancel_during_queued_finish_does_not_relabel_success(quick_tab):
     assert "快测完成" in calls.status[-1][0] and "取消 0" in calls.status[-1][0]
 
 
+@pytest.mark.parametrize("action", ["quick", "stability", "quality"])
+def test_source_changed_after_save_before_ui_finish_rejects_old_results(quick_tab, monkeypatch, action):
+    tab, calls = quick_tab
+    profile_id = tab._current_subscription_profile_id()
+    profile = {"id": profile_id, "source_revision": "revA", "cache_revision": "cacheA"}
+    state = {"active_profile_id": profile_id, "profiles": {profile_id: profile}}
+    monkeypatch.setattr(remote_proxy, "load_proxy_subscription_state", lambda: state)
+    module.subscription_view.mark_snapshot(tab, state)
+    tab._sync_shared_subscription_profile = lambda: False
+    tab._quality_results = {}
+    tab._subscription_nodes = tab._subscription_nodes[:1]
+    item = tab._subscription_nodes[0]
+    key = remote_proxy.proxy_subscription_node_key(item)
+    tab._subscription_picker = SimpleNamespace(selected_item=lambda: item)
+
+    if action == "quick":
+        tab._measure_subscription_latencies(all_nodes=True)
+        tab._cancel_subscription_test()  # Late click after the worker already saved.
+    elif action == "stability":
+        rounds = local_proxy.LOCAL_PROXY_DEEP_PROBE_ROUNDS
+        stable = SimpleNamespace(stable=True, deep_transport_ok=True, codex_compact_ok=True,
+                                 deep_transport_attempts=rounds, deep_transport_successes=rounds)
+        monkeypatch.setattr(local_proxy, "select_stable_local_proxy_node",
+                            lambda *args, **kwargs: (item, {key: stable}))
+        monkeypatch.setattr(remote_proxy, "proxy_subscription_node_auto_selectable", lambda *_: True)
+        tab._verify_subscription_stability(all_nodes=True)
+    else:
+        settings = SimpleNamespace(enabled_services=lambda: ["netcoffee"])
+        monkeypatch.setattr(module, "network_diagnostic_settings", SimpleNamespace(load_settings=lambda: settings))
+        monkeypatch.setattr(remote_proxy, "proxy_quality_effective_services", lambda *_: ["netcoffee"])
+        monkeypatch.setattr(remote_proxy, "quality_source_label_from_settings", lambda *_: "synthetic")
+        quality = remote_proxy.ProxyNodeQualityResult(key, True, quality_score=95)
+        def assess(*args, **kwargs):
+            assert kwargs["cached_quality_results"] == {}
+            return {key: quality}
+
+        monkeypatch.setattr(remote_proxy, "assess_proxy_node_qualities", assess)
+        monkeypatch.setattr(remote_proxy, "best_proxy_subscription_node_for_ai_proxy", lambda *_: item)
+        monkeypatch.setattr(remote_proxy, "merge_proxy_subscription_qualities",
+                            lambda values, **kw: calls.saved.append((dict(values), kw)))
+        tab._measure_subscription_qualities()
+
+    assert tab._busy and calls.queue and len(calls.saved) == 1
+    assert key in calls.saved[0][0]
+    assert calls.saved[0][1]["expected_origin"] == (profile_id, "revA", False)
+    # Another tab replaces the source. The visible profile ID and this tab's
+    # generation are unchanged until the event loop processes the queued work.
+    state["profiles"][profile_id] = {**profile, "source_revision": "revB"}
+    flush(calls)
+    assert not tab._busy and not calls.rendered
+    assert key not in tab._latency_results and key not in tab._quality_results
+    assert "来源已变化" in calls.status[-1][0]
+    assert getattr(tab, "_latency_cancel_event", None) is None
+    assert getattr(tab, "_quality_cancel_event", None) is None
+
+
+def test_stability_selection_race_leaves_pending_node_untouched(quick_tab, monkeypatch):
+    tab, calls = quick_tab
+    profile_id = tab._current_subscription_profile_id()
+    profile = {"id": profile_id, "source_revision": "revA"}
+    state = {"active_profile_id": profile_id, "profiles": {profile_id: profile}}
+    module.subscription_view.mark_snapshot(tab, state)
+    monkeypatch.setattr(remote_proxy, "load_proxy_subscription_state", lambda: state)
+    tab._sync_shared_subscription_profile = lambda: False
+    item = tab._subscription_nodes[0]
+    key = remote_proxy.proxy_subscription_node_key(item)
+    tab._quality_results = {}
+    tab._subscription_picker = SimpleNamespace(selected_item=lambda: item)
+    tab._node_text = SimpleNamespace(get=lambda *_: "", delete=lambda *_: pytest.fail("changed draft"))
+    tab._use_selected_subscription_node = module.LocalProxyTab._use_selected_subscription_node.__get__(tab)
+    selections = []
+    tab._select_subscription_node_by_key = lambda selected: selections.append(selected) or True
+    rounds = local_proxy.LOCAL_PROXY_DEEP_PROBE_ROUNDS
+    stable = SimpleNamespace(stable=True, deep_transport_ok=True, codex_compact_ok=True,
+                             deep_transport_attempts=rounds, deep_transport_successes=rounds)
+    monkeypatch.setattr(local_proxy, "select_stable_local_proxy_node", lambda *a, **kw: (item, {key: stable}))
+    monkeypatch.setattr(remote_proxy, "proxy_subscription_node_auto_selectable", lambda *_: True)
+
+    def changed(node, **kwargs):
+        assert kwargs["expected_origin"] == (profile_id, "revA", False)
+        raise remote_proxy.SubscriptionSourceChangedError("订阅来源已变化")
+
+    monkeypatch.setattr(remote_proxy, "set_proxy_subscription_selected_node", changed)
+    tab._verify_subscription_stability(all_nodes=True)
+    flush(calls)
+    assert selections == [key, "keep-selection"]
+    assert not tab._busy and "来源已变化" in calls.status[-1][0]
+    assert "_generated_node_draft" not in tab.__dict__
+
+
+def test_stability_skips_ai_probes_when_source_is_replaced_before_save(quick_tab, monkeypatch):
+    tab, calls = quick_tab
+    profile_id = tab._current_subscription_profile_id()
+    profile = {"id": profile_id, "source_revision": "new", "cache_source_revision": "old"}
+    module.subscription_view.mark_snapshot(tab, {"active_profile_id": profile_id, "profiles": {profile_id: profile}})
+    tab._sync_shared_subscription_profile = lambda: False
+    tab._quality_results = {}
+
+    def replaced(results, **kwargs):
+        assert results and kwargs["expected_origin"] == (profile_id, "new", True)
+        raise remote_proxy.SubscriptionSourceChangedError("订阅来源已变化")
+
+    monkeypatch.setattr(remote_proxy, "save_proxy_subscription_latencies", replaced)
+    # The fixture forbids select_stable_local_proxy_node, including on the worker.
+    tab._verify_subscription_stability(all_nodes=True)
+    flush(calls)
+    assert not tab._busy and not calls.rendered
+    assert "来源已变化" in calls.status[-1][0]
+
+
 def test_cancelled_return_map_cannot_erase_completed_streamed_result(quick_tab, monkeypatch):
     tab, calls = quick_tab
     tab._subscription_batch_nodes = lambda: tab._subscription_nodes[::2]

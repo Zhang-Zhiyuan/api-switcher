@@ -3667,6 +3667,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         )
         profile_id = self._current_subscription_profile_id()
         generation = self._saved_subscription_load_generation
+        origin = subscription_view.measurement_origin(self)
         selected_key = self._selected_subscription_node_key()
         scope_keys = set()
         tcp_nodes, udp_nodes = [], []
@@ -3697,6 +3698,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 and self._latency_cancel_event is cancel
                 and generation == self._saved_subscription_load_generation
                 and profile_id == self._current_subscription_profile_id()
+                and subscription_view.measurement_current(self, profile_id, origin)
             )
 
         def summary(values):
@@ -3818,7 +3820,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             try:
                 if not profile_id:
                     raise ValueError("页面未绑定订阅分组，未写入其他分组")
-                remote_proxy.save_proxy_subscription_latencies(results, profile_id=profile_id, merge=True)
+                remote_proxy.save_proxy_subscription_latencies(
+                    results, profile_id=profile_id, merge=True, **subscription_view.measurement_options(origin),
+                )
             except Exception as exc:
                 save_error = str(exc).strip() or type(exc).__name__
             elapsed = time.monotonic() - started
@@ -3828,7 +3832,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     return
                 if self._latency_cancel_event is not cancel:
                     return
-                context_matches = same_context()
+                origin_matches = subscription_view.measurement_current(self, profile_id, origin, remote_proxy)
+                context_matches = same_context() and origin_matches
                 self._latency_cancel_event = None
                 self._set_busy(False)
                 if context_matches:
@@ -3841,7 +3846,10 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     "TCP 仅检查端口，UDP/其他传输检查 HTTPS；不代表 AI 稳定可用。"
                     "需要多轮与长传输检测时，请点击「AI 稳定验证」（较慢）。已保留原节点。"
                 )
-                if not context_matches:
+                if not origin_matches:
+                    self._sync_shared_subscription_profile()
+                    message += " 订阅来源已变化，未覆盖当前列表。"
+                elif not context_matches:
                     message += " 页面分组已变更，未覆盖当前列表。"
                 elif was_cancelled:
                     message += " 取消项如有上次有效结果，按原时间保留。"
@@ -3870,6 +3878,11 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         if self._busy:
             show_toast(self.winfo_toplevel(), "本机代理操作正在进行中，请稍等", is_error=True)
             return
+        if self.__dict__.get("_displayed_subscription_cache"):
+            self._sync_shared_subscription_profile()
+        if subscription_view.loading(self, self._saved_subscription_load_generation):
+            self._set_status("订阅正在加载，请稍后确认节点再验证。", "warning")
+            return
         if not self._subscription_nodes:
             message = "请先拉取订阅，再测速选择节点"
             self._set_status(message, "warning")
@@ -3888,6 +3901,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             return
         profile_id = self._current_subscription_profile_id()
         generation = self._saved_subscription_load_generation
+        origin = subscription_view.measurement_origin(self)
         original_selected_key = self._selected_subscription_node_key()
         existing_latency_results = dict(self._latency_results)
         quality_results = dict(self._quality_results)
@@ -3916,8 +3930,15 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
 
         scope_keys = {remote_proxy.proxy_subscription_node_key(item) for item in scope_nodes}
 
+        def source_changed():
+            if self.winfo_exists():
+                self._set_busy(False)
+                self._sync_shared_subscription_profile()
+                self._set_status("订阅来源已变化，未覆盖当前列表和节点选择。", "warning")
+
         def show_progress(partial):
             if (not self.winfo_exists() or generation != self._saved_subscription_load_generation
+                    or not subscription_view.measurement_current(self, profile_id, origin)
                     or self._current_subscription_profile_id() != profile_id):
                 return
             captured = dict(existing_latency_results)
@@ -4026,7 +4047,12 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                         results,
                         profile_id=profile_id,
                         merge=True,
+                        **subscription_view.measurement_options(origin),
                     )
+                except remote_proxy.SubscriptionSourceChangedError:
+                    # Avoid starting the expensive AI probes on a retired list.
+                    self._run_on_ui_thread(source_changed)
+                    return
                 except Exception as e:
                     save_error = str(e)
 
@@ -4035,6 +4061,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                         self.winfo_exists()
                         and generation == self._saved_subscription_load_generation
                         and self._current_subscription_profile_id() == profile_id
+                        and subscription_view.measurement_current(self, profile_id, origin, remote_proxy)
                     ):
                         self._latency_results = dict(captured_latency_results)
                         self._prefer_quality_sort = False
@@ -4078,6 +4105,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
 
             def finish():
                 if not self.winfo_exists():
+                    return
+                if payload["tcp_ok"] and not subscription_view.measurement_current(self, profile_id, origin, remote_proxy):
+                    source_changed()
                     return
                 self._set_busy(False)
                 if not payload["tcp_ok"]:
@@ -4174,11 +4204,17 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     self._set_status(message, "warning")
                     show_toast(self.winfo_toplevel(), message, is_error=True)
                     return
-                self._use_selected_subscription_node(
-                    show_message=False,
-                    profile_id=profile_id,
-                    preserve_manual=True,
-                )
+                try:
+                    self._use_selected_subscription_node(
+                        show_message=False,
+                        profile_id=profile_id,
+                        preserve_manual=True,
+                        **subscription_view.measurement_options(origin),
+                    )
+                except remote_proxy.SubscriptionSourceChangedError:
+                    self._select_subscription_node_by_key(original_selected_key)
+                    source_changed()
+                    return
                 latency = remote_proxy.proxy_node_latency_label(captured_latency_results.get(stable_key))
                 region = remote_proxy.proxy_node_region(stable_node.node)
                 application_latency = getattr(stable_result, "application_latency_ms", None)
@@ -4279,6 +4315,12 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         if self._busy:
             show_toast(self.winfo_toplevel(), "本机代理操作正在进行中，请稍等", is_error=True)
             return
+        if self.__dict__.get("_displayed_subscription_cache"):
+            self._sync_shared_subscription_profile()
+        generation = getattr(self, "_saved_subscription_load_generation", 0)
+        if subscription_view.loading(self, generation):
+            self._set_status("订阅正在加载，请稍后确认节点再检测质量。", "warning")
+            return
         if not self._subscription_nodes:
             message = "请先拉取订阅，再检测节点 IP 质量"
             self._set_status(message, "warning")
@@ -4320,6 +4362,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         existing_quality_results = dict(self._quality_results)
         existing_latency_results = dict(self._latency_results)
         profile_id = self._current_subscription_profile_id()
+        origin = subscription_view.measurement_origin(self)
 
         def run():
             try:
@@ -4355,6 +4398,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
 
                 results = remote_proxy.assess_proxy_node_qualities(
                     candidate_nodes,
+                    cached_quality_results=existing_quality_results,
                     timeout=5.0,
                     max_workers=8,
                     settings=settings,
@@ -4389,6 +4433,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     remote_proxy.merge_proxy_subscription_qualities(
                         persisted_results,
                         profile_id=profile_id,
+                        **subscription_view.measurement_options(origin),
                     )
                 except Exception as exc:
                     save_error = str(exc)
@@ -4416,6 +4461,16 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     show_toast(self.winfo_toplevel(), message, is_error=True)
                     return
 
+                if (
+                    generation != getattr(self, "_saved_subscription_load_generation", 0)
+                    or profile_id != self._current_subscription_profile_id()
+                    or not subscription_view.measurement_current(self, profile_id, origin, remote_proxy)
+                ):
+                    self._quality_cancel_event = None
+                    self._set_busy(False)
+                    self._sync_shared_subscription_profile()
+                    self._set_status("订阅来源已变化，未覆盖当前质量结果或节点选择。", "warning")
+                    return
                 batch_results = payload["result"] or {}
                 cached_count = sum(
                     1
@@ -4551,6 +4606,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         persist_selection: bool = True,
         profile_id: str = "",
         preserve_manual: bool = False,
+        expected_origin=None,
     ):
         if preserve_manual and has_manual_node_draft(self, self.__dict__.get("_node_text")):
             self._set_selected_summary("待启动节点: 手工配置已保留（优先于订阅选择）", "warning")
@@ -4570,10 +4626,6 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             return
 
         node_text = remote_proxy.format_proxy_node(item.node)
-        if self._node_text:
-            self._node_text.delete("1.0", "end")
-            self._node_text.insert("1.0", node_text)
-        remember_generated_node(self, node_text, profile_id or self._current_subscription_profile_id())
         selection_save_error = ""
         target_profile_id = ""
         if persist_selection:
@@ -4583,11 +4635,18 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     remote_proxy.set_proxy_subscription_selected_node(
                         item.node,
                         profile_id=target_profile_id,
+                        **subscription_view.measurement_options(expected_origin),
                     )
+                except remote_proxy.SubscriptionSourceChangedError:
+                    raise
                 except Exception as exc:
                     selection_save_error = str(exc)
             else:
                 selection_save_error = "当前页面未绑定订阅分组，选择未写入其他分组"
+        if self._node_text:
+            self._node_text.delete("1.0", "end")
+            self._node_text.insert("1.0", node_text)
+        remember_generated_node(self, node_text, profile_id or self._current_subscription_profile_id())
         node_summary = remote_proxy.describe_proxy_node(item.node)
         severity = "warning" if selection_save_error else "success"
         self._set_selected_summary(f"待启动节点: {node_summary}", severity)

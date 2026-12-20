@@ -85,6 +85,64 @@ def test_timer_rename_respects_displayed_profile_and_keeps_ssh_isolated(timer, m
     assert tab._displayed_subscription_cache == ("a", "one", "new")
 
 
+@pytest.mark.parametrize("change", ["profile", "source", "fallback", "empty", "same_source"])
+def test_timer_same_node_key_only_retains_live_measurements_from_same_source(timer, monkeypatch, change):
+    from ui import subscription_view
+
+    tab = timer.tab
+    item = node(1)
+    key, live = measurement(item)
+    other_key, _ = measurement(node(2))
+    previous_id = "b" if change == "profile" else "a"
+    previous = {
+        "id": previous_id, "source_revision": "old" if change == "source" else "current",
+        "cache_revision": "old-cache",
+    }
+    if change in ("fallback", "empty"):
+        # A failed download already displayed the new URL's revision while
+        # the actual nodes and their measurements still came from the old URL.
+        previous["cache_source_revision"] = "old"
+    subscription_view.mark_displayed_cache(tab, {previous_id: previous}, previous_id, None)
+    setattr(tab, timer.prefix + "latency_results", {key: live})
+    setattr(tab, timer.prefix + "quality_results", {key: {"ok": True, "quality_score": 95}})
+    setattr(tab, timer.prefix + "prefer_quality_sort", True)
+    if timer.kind == "ssh":
+        set_source(tab)
+        tab._proxy_subscription_nodes = (item,)
+
+    profile = {
+        "id": "a", "url": "https://example.test/current", "source_revision": "current",
+        "cache_source_revision": "current", "cache_revision": "new-cache",
+    }
+    if change != "empty":
+        profile["node_latencies"] = {key: {"ok": True, "latency_ms": 90, "measured_at": live.measured_at}}
+        profile["node_qualities"] = {key: {"ok": True, "quality_score": 70}, other_key: {"ok": True}}
+    state = {"profiles": {"a": profile, "b": {"id": "b"}}, "active_profile_id": "b"}
+    monkeypatch.setattr(remote_proxy, "load_proxy_subscription_state", lambda: state)
+    monkeypatch.setattr(worker, "refresh_saved_subscriptions", lambda *_a, **_kw: {
+        "results": {"a": SimpleNamespace(nodes=(item,))},
+        "result_sources": {"a": worker.subscription_source_identity("a", profile)},
+    })
+    timer.start()
+    assert tab._displayed_subscription_cache == ("a", "current", "new-cache")
+    latencies = getattr(tab, timer.prefix + "latency_results")
+    qualities = getattr(tab, timer.prefix + "quality_results")
+    assert getattr(tab, timer.prefix + "prefer_quality_sort") is (change != "empty")
+    if change == "same_source":
+        assert latencies[key] is live and qualities[key]["quality_score"] == 95
+        return
+    if change == "empty":
+        assert not qualities
+    else:
+        assert set(qualities) == {key} and qualities[key]["quality_score"] == 70
+    if timer.kind == "ssh":
+        assert not latencies and tab._proxy_latency_server_count == 0
+    elif change == "empty":
+        assert not latencies
+    else:
+        assert set(latencies) == {key} and latencies[key]["latency_ms"] == 90
+
+
 @pytest.mark.parametrize("failure", [False, True])
 @pytest.mark.parametrize("change_source", [False, True])
 def test_ssh_fetch_retains_only_unchanged_nodes_from_same_server(fetch_task, monkeypatch, failure, change_source):

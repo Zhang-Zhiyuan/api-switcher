@@ -55,6 +55,22 @@ def test_same_id_reload_once_and_never_test_while_old_rows_are_visible(cache_res
     assert not sync() and not h.threads
 
 
+def test_advanced_checks_wait_for_cache_before_using_a_filtered_group(cache_restore):
+    h = cache_restore
+    sync = setup(h, snapshot(h, "new"))
+    assert sync()
+    check_quality = getattr(h.tab, "_measure" + h.prefix + "_subscription_qualities")
+    check_quality(nodes=h.cached.nodes)
+    assert "正在加载" in h.status[-1][0]
+    if not h.prefix:
+        h.tab._verify_subscription_stability()
+        assert "正在加载" in h.status[-1][0]
+    assert len(h.threads) == 1
+    h.run_worker()
+    h.drain_callbacks()
+    assert not h.threads
+
+
 @pytest.mark.parametrize("reason", ["busy", "draft", "timer"])
 def test_do_not_replace_a_busy_or_unsaved_editor(cache_restore, reason):
     h = cache_restore

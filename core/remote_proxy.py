@@ -1457,11 +1457,25 @@ def _persist_proxy_subscription_state(state: dict) -> dict:
             profile["source_revision"] = previous["source_revision"]
         # A URL edit may leave the old cache in place for recovery. Bind it
         # to its original source even across an A -> B -> A edit sequence.
-        if profile.get("cache_revision"):
-            if profile["cache_revision"] != previous.get("cache_revision"):
-                profile["cache_source_revision"] = profile.get("source_revision", "")
-            elif profile.get("source_revision") != previous.get("source_revision"):
-                profile.setdefault("cache_source_revision", previous.get("source_revision", ""))
+        revision = profile.get("source_revision", "")
+        old_source = previous.get("source_revision", "")
+        old_cache_source = previous.get("cache_source_revision", old_source)
+        if profile.get("cache_revision") and profile["cache_revision"] != previous.get("cache_revision"):
+            profile["cache_source_revision"] = revision
+            if previous and revision != old_cache_source:
+                # Only retire the fallback's results when its replacement commits.
+                # Even identical node keys may represent different subscriptions.
+                targets = (profile, state) if state.get("active_profile_id") == profile_id else (profile,)
+                for target in targets:
+                    target["node_latencies"] = {}
+                    target["node_qualities"] = {}
+                    target.pop("node_latencies_updated_at", None)
+                    target.pop("node_qualities_updated_at", None)
+        elif previous and revision != old_source and (
+            previous.get("saved_path") or previous.get("cache_revision")
+            or previous.get("node_latencies") or previous.get("node_qualities")
+        ):
+            profile["cache_source_revision"] = old_cache_source
     state["updated_at"] = _now_iso()
     path = _proxy_subscription_state_path()
     temp_path = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
@@ -1693,7 +1707,26 @@ def set_proxy_subscription_auto_refresh(enabled: bool, scope: str = "") -> dict:
     return save_proxy_subscription_state(auto_refresh=bool(enabled))
 
 
-def set_proxy_subscription_selected_node(node: dict | None, *, profile_id: str = "") -> dict:
+def proxy_subscription_measurement_origin(profile_id: str, profile: dict) -> tuple[str, str, bool]:
+    """Same-source cache refreshes are compatible, a fallback and its replacement are not."""
+    revision = profile.get("source_revision", "")
+    return profile_id, revision, profile.get("cache_source_revision", revision) != revision
+
+
+class SubscriptionSourceChangedError(ValueError):
+    """The list used to start a measurement no longer belongs to the saved source."""
+
+
+def _check_measurement_origin(profile_id, profile, expected_origin):
+    if expected_origin is not None and (
+        not profile or proxy_subscription_measurement_origin(profile_id, profile) != expected_origin
+    ):
+        raise SubscriptionSourceChangedError("订阅来源已变化，未写入旧检测结果")
+
+
+def set_proxy_subscription_selected_node(
+    node: dict | None, *, profile_id: str = "", expected_origin: tuple[str, str, bool] | None = None,
+) -> dict:
     if not node:
         updates = {"selected_node_key": "", "selected_node_display": ""}
     else:
@@ -1702,6 +1735,12 @@ def set_proxy_subscription_selected_node(node: dict | None, *, profile_id: str =
             "selected_node_key": proxy_node_key(normalized),
             "selected_node_display": describe_proxy_node(normalized),
         }
+    if expected_origin is not None:
+        with _PROXY_SUBSCRIPTION_STATE_LOCK:
+            state = load_proxy_subscription_state()
+            target_id = profile_id or state.get("active_profile_id")
+            _check_measurement_origin(target_id, (state.get("profiles") or {}).get(target_id), expected_origin)
+            return save_proxy_subscription_profile_state(target_id, **updates)
     if profile_id:
         return save_proxy_subscription_profile_state(profile_id, **updates)
     return save_proxy_subscription_state(**updates)
@@ -1833,6 +1872,7 @@ def save_proxy_subscription_latencies(
     *,
     profile_id: str = "",
     merge: bool = False,
+    expected_origin: tuple[str, str, bool] | None = None,
 ) -> dict:
     measured_at = _now_iso()
     payload = {}
@@ -1853,7 +1893,7 @@ def save_proxy_subscription_latencies(
         "node_latencies": payload,
         "node_latencies_updated_at": measured_at,
     }
-    if merge:
+    if merge or expected_origin is not None:
         # A batch owns only the nodes it tested. Replacing its initial snapshot
         # can erase another batch saved while this one was running.
         with _PROXY_SUBSCRIPTION_STATE_LOCK:
@@ -1861,11 +1901,14 @@ def save_proxy_subscription_latencies(
             target_id = str(profile_id or state.get("active_profile_id") or "").strip()
             profiles = state.setdefault("profiles", {})
             profile = profiles.get(target_id) if target_id else None
+            _check_measurement_origin(target_id, profile, expected_origin)
             if not isinstance(profile, dict):
                 if profile_id:
                     raise ValueError("检测期间订阅分组已被删除，结果未写入其他分组")
                 return save_proxy_subscription_state(**updates)
-            profile["node_latencies"] = merge_proxy_latency_results(profile.get("node_latencies"), payload)
+            profile["node_latencies"] = (
+                merge_proxy_latency_results(profile.get("node_latencies"), payload) if merge else payload
+            )
             profile["node_latencies_updated_at"] = measured_at
             profile["updated_at"] = measured_at
             profiles[target_id] = _normalize_proxy_subscription_profile(profile, target_id)
@@ -1884,6 +1927,7 @@ def merge_proxy_subscription_qualities(
     qualities: dict[str, ProxyNodeQualityResult | dict],
     *,
     profile_id: str = "",
+    expected_origin: tuple[str, str, bool] | None = None,
 ) -> dict:
     """Atomically merge a quality batch into the profile captured when it started."""
 
@@ -1894,6 +1938,7 @@ def merge_proxy_subscription_qualities(
         target_id = str(profile_id or state.get("active_profile_id") or "").strip()
         profiles = state.setdefault("profiles", {})
         profile = profiles.get(target_id) if target_id else None
+        _check_measurement_origin(target_id, profile, expected_origin)
         if not isinstance(profile, dict):
             if profile_id:
                 raise ValueError("检测期间订阅分组已被删除，结果未写入其他分组")
@@ -3260,6 +3305,7 @@ def assess_proxy_node_qualities(
     enabled_services=None,
     progress_callback=None,
     cancel_event=None,
+    cached_quality_results: dict[str, ProxyNodeQualityResult | dict] | None = None,
 ) -> dict[str, ProxyNodeQualityResult]:
     items = []
     seen = set()
@@ -3319,7 +3365,10 @@ def assess_proxy_node_qualities(
     if not groups:
         return results
 
-    cached_quality_results = load_proxy_subscription_qualities()
+    # DNS may finish after the user has activated another profile. An explicit
+    # empty snapshot also belongs to the caller; never look up the active one.
+    if cached_quality_results is None:
+        cached_quality_results = load_proxy_subscription_qualities()
     cache_index = _build_proxy_quality_cache_index(cached_quality_results)
     worker_count = _proxy_quality_batch_worker_count(max_workers, len(groups), effective_services)
     batch_flights: dict[tuple[str, str], Future] = {}
