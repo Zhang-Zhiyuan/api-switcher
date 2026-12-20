@@ -215,6 +215,18 @@ def test_unmanaged_proxy_is_not_queried_or_cleaned(monkeypatch, remote):
     assert "已保存规则" in result.explain("api.openai.com")
 
 
+@pytest.mark.parametrize("keys", [["primary"], ["primary", "alias"]])
+def test_saved_pool_reports_list_size_without_assuming_a_backup(monkeypatch, keys):
+    prefs = {"service_profile_bindings": {"openai": "home"}, "service_node_pools": {"openai": keys}}
+    monkeypatch.setattr(diagnostics.proxy_routing, "load_ssh_routes", lambda _scope: prefs)
+    monkeypatch.setattr(remote_proxy, "list_proxy_subscription_profiles", lambda: [{"id": "home", "name": "合成订阅"}])
+    monkeypatch.setattr(remote_proxy, "inspect_ai_proxy", lambda _name: SimpleNamespace(running=False))
+    result = diagnostics.load_snapshot("synthetic-ssh")
+    for text in (result.explain("api.openai.com"), diagnostics.snapshot_report(result)):
+        assert f"已保存线路：合成订阅 · 自选名单 {len(keys)} 项" in text
+        assert "自动切换" not in text
+
+
 def test_alias_mapping_preserves_same_connection_used_in_multiple_groups(monkeypatch):
     node = {"name": "家宽 01", "type": "http", "server": "example.test", "port": 1234}
     monkeypatch.setattr(remote_proxy, "list_proxy_subscription_profiles", lambda: [{"id": "a"}])

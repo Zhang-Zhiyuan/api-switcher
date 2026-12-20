@@ -10,8 +10,6 @@ class FeedbackDetailDialog(ctk.CTkToplevel):
         super().__init__(master)
         self._message = safe_feedback_text(message)
         self.title("操作详情")
-        self.geometry("760x460")
-        self.minsize(320, 240)
         self.configure(fg_color=COLORS["app_bg"])
         self.transient(master)
         self.grid_columnconfigure(0, weight=1)
@@ -25,9 +23,15 @@ class FeedbackDetailDialog(ctk.CTkToplevel):
         self._text.configure(state="disabled")
         actions = ctk.CTkFrame(self, fg_color="transparent")
         actions.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 16))
-        self._copy_button = ctk.CTkButton(actions, text="复制详情", command=self._copy, **button_style("secondary"))
-        self._copy_button.pack(side="left")
-        ctk.CTkButton(actions, text="关闭", command=self.destroy, **button_style("primary")).pack(side="right")
+        self._copy_button = ctk.CTkButton(actions, text="复制详情", width=108, command=self._copy, **button_style("secondary"))
+        self._copy_button.pack(side="left", padx=(0, 8))
+        self._close_button = ctk.CTkButton(actions, text="关闭", width=92, command=self.destroy, **button_style("primary"))
+        self._close_button.pack(side="right")
+        # Widget zoom can be independent of the OS window scale. Give the
+        # report more room before center_window clamps it to the work area.
+        zoom = max(1.0, self._text._get_widget_scaling() / self._get_window_scaling())
+        self.minsize(max(320, round(260 * zoom)), max(240, round(216 * zoom)))
+        self.geometry(f"{round(760 * min(1.6, zoom))}x{round(460 * min(1.75, zoom))}")
         self.bind("<Escape>", lambda _event: self.destroy())
         center_window(self, master)
 

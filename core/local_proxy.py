@@ -7034,9 +7034,14 @@ def _probe_ai_url_through_explicit_http_proxy(
         )
         response = connection.getresponse()
         status = int(response.status or 0)
-        payload = response.read(64 * 1024)
-        body = payload.decode("utf-8", errors="replace")
+        payload = response.read(64 * 1024 + 1)
         headers = {str(key).lower(): str(value) for key, value in response.getheaders()}
+        if len(payload) > 64 * 1024:
+            raise ValueError("服务响应超过大小限制")
+        length = headers.get("content-length", "").strip()
+        if length and (not length.isdecimal() or int(length) != len(payload)):
+            raise ValueError("服务响应不完整或 Content-Length 无效")
+        body = payload.decode("utf-8", errors="replace")
         ok, exit_country, detail = _classify_ai_probe_response(label, status, body, headers)
         return LocalAIProxyProbeResult(
             label=label,

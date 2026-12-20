@@ -316,6 +316,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._proxy_inspect_button = None
         self._proxy_remote_core_button = None
         self._proxy_remote_test_button = None
+        self._codex_diagnostic_button = None
         self._proxy_remote_stale_cleanup_button = None
         self._proxy_remote_cleanup_button = None
         self._proxy_status_label = None
@@ -1602,6 +1603,12 @@ class SSHTab(ctk.CTkScrollableFrame):
             **button_style("secondary", compact=True),
         )
         self._proxy_remote_test_button.pack(anchor="e", pady=(0, 6))
+        self._codex_diagnostic_button = ctk.CTkButton(
+            common_actions, text="诊断 Codex", width=96,
+            command=self._diagnose_codex,
+            **button_style("secondary", compact=True),
+        )
+        self._codex_diagnostic_button.pack(anchor="e", pady=(0, 6))
         self._proxy_remote_stale_cleanup_button = ctk.CTkButton(
             maintenance,
             text="清理脏代理",
@@ -2796,6 +2803,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             getattr(self, "_proxy_service_routes_button", None),
             getattr(self, "_proxy_route_preset_button", None),
             self._proxy_remote_test_button,
+            getattr(self, "_codex_diagnostic_button", None),
             getattr(self, "_proxy_remote_stale_cleanup_button", None),
             self._proxy_remote_cleanup_button,
             self._proxy_subscription_profile_save_button,
@@ -5628,6 +5636,55 @@ class SSHTab(ctk.CTkScrollableFrame):
             lambda: self._run_server_batch_parallel(
                 server_names, remote_proxy.check_ai_services, format_results=False,
             ),
+            on_done=done,
+        )
+
+    def _diagnose_codex(self):
+        server_names = self._require_selected_servers(self._set_proxy_status)
+        if not server_names:
+            return
+        from core import codex_diagnostics
+
+        generation = self._proxy_latency_target_generation
+        signature = self._proxy_latency_source_signature(server_names)
+
+        def current():
+            # Also called by queued workers. Only inspect cached Python state,
+            # including the generation so A -> B -> A invalidates the old read.
+            return (not self._destroyed and generation == self._proxy_latency_target_generation
+                    and signature == self._proxy_latency_source_signature(self._selected_server_names))
+
+        def read(name):
+            return codex_diagnostics.diagnose_remote(name) if current() else None
+
+        def worker():
+            # Preserve selection order, and keep raw SSH errors out of the UI.
+            outcomes = _run_parallel_server_actions(server_names, read)
+            return [(name, value if ok and value is not None else codex_diagnostics.unavailable())
+                    for name, ok, value in outcomes]
+
+        def done(payload):
+            if self._destroyed:
+                return
+            if not current():
+                summary, severity = "SSH 目标已变化，请重新诊断 Codex。", "warning"
+            else:
+                from ui.dialogs.feedback_detail_dialog import FeedbackDetailDialog
+
+                try:
+                    reports = payload.get("result") if payload.get("ok") else None
+                    if not reports or [name for name, _ in reports] != server_names:
+                        reports = [(name, codex_diagnostics.unavailable()) for name in server_names]
+                    summary, details, severity = codex_diagnostics.format_reports(reports)
+                    FeedbackDetailDialog(self.winfo_toplevel(), details, severity)
+                except Exception:
+                    summary, severity = "无法显示 Codex 诊断结果，请重试。", "error"
+            self._set_proxy_status(summary, severity)
+            self._set_sync_status(summary, severity)
+
+        self._run_proxy_ssh_task(
+            f"正在只读诊断 {self._format_server_target(server_names)} 的 Codex 连接…",
+            worker,
             on_done=done,
         )
 

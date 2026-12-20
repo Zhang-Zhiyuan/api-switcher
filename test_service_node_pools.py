@@ -397,7 +397,7 @@ def test_diagnostics_distinguishes_selected_pool_from_whole_subscription(isolate
         proxy_routing._save_ssh_routes("host-a", source)
         monkeypatch.setattr(remote_proxy, "inspect_ai_proxy", lambda *_args: SimpleNamespace(running=False))
         snapshot = proxy_route_diagnostics.load_snapshot("host-a")
-    assert list(snapshot.groups.values()) == ["synthetic source · 自选候选 2 个 · 自动切换"]
+    assert list(snapshot.groups.values()) == ["synthetic source · 自选名单 2 项"]
 
 
 def test_ssh_batch_refresh_reports_partial_gap_in_other_bound_profile(monkeypatch, synthetic_ssh):

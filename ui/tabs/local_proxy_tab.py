@@ -176,6 +176,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._core_update_button = None
         self._cleanup_proxy_button = None
         self._test_button = None
+        self._codex_diagnostic_button = None
         self._wsl_test_button = None
         self._stop_button = None
         self._status_label = None
@@ -823,6 +824,12 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             **button_style("secondary", compact=True),
         )
         self._test_button.pack(anchor="e", pady=(0, 6))
+        self._codex_diagnostic_button = ctk.CTkButton(
+            common_actions, text="诊断 Codex", width=104,
+            command=self._diagnose_codex,
+            **button_style("secondary", compact=True),
+        )
+        self._codex_diagnostic_button.pack(anchor="e", pady=(0, 6))
         self._wsl_test_button = ctk.CTkButton(
             maintenance,
             text="测试/修复 WSL",
@@ -1292,6 +1299,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             getattr(self, "_cleanup_proxy_button", None),
             getattr(self, "_core_update_button", None),
             self._test_button,
+            getattr(self, "_codex_diagnostic_button", None),
             getattr(self, "_wsl_test_button", None),
             self._stop_button,
             self._apply_routing_button,
@@ -4730,6 +4738,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         severity_from_result=None,
         on_error=None,
         failure_hint: str = "",
+        *,
+        on_done=None,
     ):
         def notify_error(error):
             if on_error:
@@ -4756,6 +4766,11 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 if not self.winfo_exists():
                     return
                 self._set_busy(False)
+                if on_done:
+                    # Structured diagnostics own both the summary and details.
+                    # Never echo an arbitrary worker exception into a toast.
+                    on_done(payload)
+                    return
                 if not payload["ok"]:
                     notify_error(payload["error"])
                     message = f"{success_prefix}失败: {payload['error']}"
@@ -4789,6 +4804,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             threading.Thread(target=run, daemon=True).start()
         except Exception as exc:
             self._set_busy(False)
+            if on_done:
+                on_done({"ok": False, "result": None, "error": None})
+                return
             notify_error(str(exc))
             message = f"{success_prefix}启动失败: {exc}"
             if failure_hint:
@@ -4990,6 +5008,32 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 "success" if remote_proxy._probe_summary_all_ok(message) else "warning"
             ),
             failure_hint="本次仅执行连通性测试，未修改本机代理设置",
+        )
+
+    def _diagnose_codex(self):
+        from core import codex_diagnostics
+
+        def done(payload):
+            if self._destroyed:
+                return
+            from ui.dialogs.feedback_detail_dialog import FeedbackDetailDialog
+
+            try:
+                report = payload.get("result") if payload.get("ok") else None
+                if report is None:
+                    report = codex_diagnostics.unavailable()
+                summary, details, severity = codex_diagnostics.format_reports([("Win11 本机", report)])
+                FeedbackDetailDialog(self.winfo_toplevel(), details, severity)
+            except Exception:
+                self._set_status("无法显示 Codex 诊断结果，请重试。", "error")
+                return
+            self._set_status(summary, severity)
+
+        self._run_local_task(
+            "正在只读诊断本机 Codex 连接…",
+            codex_diagnostics.diagnose_local,
+            "诊断 Codex",
+            on_done=done,
         )
 
     def _stop_local_proxy(self):

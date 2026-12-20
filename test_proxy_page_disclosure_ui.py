@@ -51,16 +51,23 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
         editor_toggle, maintenance_toggle = tab._node_editor_toggle, tab._maintenance_toggle
         maintenance = tab._maintenance_tools
         import_button = tab._load_file_button
-        actions = (tab._start_button, tab._inspect_button, tab._stop_button)
+        actions = (tab._start_button, tab._inspect_button, tab._codex_diagnostic_button, tab._stop_button)
     else:
         tab._build_deployment_sections()
         editor = tab._proxy_node_text
         editor_toggle, maintenance_toggle = tab._proxy_node_editor_toggle, tab._proxy_maintenance_toggle
         maintenance = tab._proxy_maintenance_tools
         import_button = tab._proxy_load_file_button
-        actions = (tab._proxy_deploy_button, tab._proxy_inspect_button, tab._proxy_remote_cleanup_button)
+        actions = (tab._proxy_deploy_button, tab._proxy_inspect_button, tab._codex_diagnostic_button,
+                   tab._proxy_remote_cleanup_button)
     try:
         settle(tk_root)
+        assert tab._codex_diagnostic_button.cget("text") == "诊断 Codex"
+        set_busy = tab._set_busy if kind == "win" else tab._set_proxy_busy
+        set_busy(True)
+        assert tab._codex_diagnostic_button.cget("state") == "disabled"
+        set_busy(False)
+        assert tab._codex_diagnostic_button.cget("state") == "normal"
         disclosure = tab._subscription_disclosure
         prefix = "" if kind == "win" else "proxy_"
         setattr(tab, f"_{prefix}subscription_profile_edit_id", "synthetic")
@@ -142,5 +149,47 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
             capture_window_image(window).save(folder / f"proxy-{kind}-scale-{scale}.png")
     finally:
         window.destroy()
+        ctk.set_widget_scaling(1)
+
+
+@pytest.mark.parametrize("scale", [1, 2.5])
+def test_codex_diagnostics_keep_summary_and_copy_reachable(tk_root, scale):
+    from core import codex_diagnostics as diag
+    from ui.dialogs.feedback_detail_dialog import FeedbackDetailDialog
+
+    report = diag.Report((
+        diag._listener_check("match", 7890),
+        diag.Check("OpenAI API", "通过", "收到预期的匿名认证响应 · 210 ms"),
+        diag.Check("ChatGPT 出口", "通过", "出口响应符合预期 · 170 ms"),
+        diag.Check("Codex compact 路径", "通过", "128 KiB 合成请求收到完整响应 · 450 ms"),
+        diag._proxy_check("VS Code 扩展宿主", "match"),
+        diag._proxy_check("Codex 进程", "other"),
+        diag._login_check("present"),
+    ))
+    summary, details, severity = diag.format_reports([("合成 SSH 目标", report)])
+    parent = ctk.CTkToplevel(tk_root)
+    try:
+        parent.geometry("900x650")
+        ctk.set_widget_scaling(scale)
+        settle(tk_root)
+        dialog = FeedbackDetailDialog(parent, details, severity)
+        settle(tk_root)
+        assert severity == "warning" and "Codex 进程" in summary
+        assert dialog._text.get("1.0", "end").startswith(summary)
+        assert dialog._text.winfo_height() > 120 * dialog._text._get_widget_scaling()
+        assert dialog._copy_button.winfo_viewable() and dialog._close_button.winfo_viewable()
+        assert dialog._copy_button.winfo_rootx() + dialog._copy_button.winfo_width() < dialog._close_button.winfo_rootx()
+        assert (dialog._copy_button.winfo_rooty() + dialog._copy_button.winfo_height()
+                <= dialog.winfo_rooty() + dialog.winfo_height())
+        destination = os.environ.get("API_SWITCHER_PROXY_PAGE_CAPTURE_DIR")
+        if destination:
+            from tools.ui_visual_audit import capture_window_image
+            folder = Path(destination).resolve()
+            assert (Path(__file__).resolve().parent / "dist") in folder.parents
+            folder.mkdir(parents=True, exist_ok=True)
+            capture_window_image(dialog).save(folder / f"codex-report-{scale}.png")
+        dialog.destroy()
+    finally:
+        parent.destroy()
         ctk.set_widget_scaling(1)
         tk_root.update()
