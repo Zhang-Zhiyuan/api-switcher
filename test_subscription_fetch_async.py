@@ -154,3 +154,160 @@ def test_subscription_worker_owns_normal_or_already_started_completion(fetch_tas
     assert harness.updates == [(True,), (False,)]
     assert harness.current_nodes == ("new-node",)
     assert harness.statuses[-1][-1] == "success"
+
+
+@pytest.fixture
+def guarded_fetch(fetch_task, monkeypatch):
+    """Use the same in-process lock as the timer, with only synthetic I/O."""
+    import threading
+    from core import remote_proxy
+
+    h = fetch_task
+    h.lock = threading.Lock()
+    monkeypatch.setattr(remote_proxy, "_PROXY_SUBSCRIPTION_HOT_UPDATE_LOCK", h.lock)
+    api = h.module.remote_proxy
+    api.try_acquire_proxy_subscription_hot_update = remote_proxy.try_acquire_proxy_subscription_hot_update
+    api.release_proxy_subscription_hot_update = remote_proxy.release_proxy_subscription_hot_update
+    h.profile = dict(id="profile", url="https://subscription.example.test/config",
+                     source_revision="source-1", cache_revision="cache-1", selected_node_key="old-node")
+    api.load_proxy_subscription_state = lambda: {
+        "active_profile_id": "profile", "profiles": {"profile": dict(h.profile)},
+    }
+    h.saves, h.applies, h.schedules = [], [], []
+
+    def save(**_kwargs):
+        assert h.lock.locked()
+        assert getattr(h.tab, f"{h.prefix}_subscription_hot_update_lock_owned")
+        h.saves.append(True)
+        return dict(h.profile)
+
+    def fetch(url, **kwargs):
+        assert h.lock.locked()
+        h.calls.append((url, kwargs))
+        h.profile["cache_revision"] = "cache-2"
+        return SimpleNamespace(nodes=("new-node",), committed_cache_revision="cache-2")
+
+    api.fetch_proxy_subscription = fetch
+    setattr(h.tab, f"_save{h.prefix}_subscription_profile", save)
+    setattr(h.tab, f"_cancel{h.prefix}_periodic_update", lambda: None)
+    setattr(h.tab, f"_schedule{h.prefix}_periodic_update", lambda: h.schedules.append(True))
+    h.tab._ssh_busy = False
+    h.tab._selected_sync_server_names = lambda: ["example"]
+    h.tab._proxy_strict_privacy_setting = lambda: None
+    h.tab._format_server_target = lambda _names: "example"
+    h.tab._run_server_batch = lambda *_args: h.applies.append(True) or {}
+    h.module.local_proxy.local_proxy_service_bindings_for_profile = lambda _id: ("example",)
+    h.module.local_proxy.refresh_running_local_service_routes_from_subscription = (
+        lambda *_args, **_kwargs: h.applies.append(True) or "ok"
+    )
+    h.hot_update = getattr(h.tab, f"_start{h.prefix}_subscription_hot_update")
+    _install_thread(monkeypatch, h)
+    return h
+
+
+def test_subscription_fetch_reserves_before_save_until_download_finishes(guarded_fetch):
+    h = guarded_fetch
+    with h.lock:
+        h.operation()
+    assert not h.saves and not h.tasks
+    assert h.statuses[-1][-1] == "warning"
+    h.operation()
+    assert len(h.saves) == 1 and h.lock.locked()
+    assert not getattr(h.tab, f"{h.prefix}_subscription_hot_update_lock_owned")
+    h.run_task()
+    assert not h.lock.locked()
+    h.profile.update(name="renamed", node_latencies={"new-node": 100})
+    h.drain()
+    assert h.current_nodes == ("new-node",)
+
+
+@pytest.mark.parametrize("hot", [False, True])
+def test_subscription_cancelled_save_releases_timer_lock(guarded_fetch, hot):
+    h = guarded_fetch
+    setattr(h.tab, f"_save{h.prefix}_subscription_profile", lambda **_kwargs: None)
+    if hot:
+        h.hot_update(manual=True)
+    else:
+        h.operation()
+    assert not h.lock.locked() and not h.tasks
+    assert not getattr(h.tab, f"{h.prefix}_subscription_hot_update_lock_owned")
+    assert len(h.schedules) == int(hot)
+
+
+@pytest.mark.parametrize("hot", [False, True])
+@pytest.mark.parametrize("when", ["before_apply", "before_ui", "source_changed", "read_failed"])
+def test_subscription_ignores_stale_results_even_for_same_profile(guarded_fetch, hot, when):
+    h = guarded_fetch
+    api = h.module.remote_proxy
+    if when == "before_apply":
+        fetch = api.fetch_proxy_subscription
+
+        def replaced(*args, **kwargs):
+            result = fetch(*args, **kwargs)
+            h.profile["cache_revision"] = "cache-3"
+            return result
+
+        api.fetch_proxy_subscription = replaced
+    if hot:
+        h.hot_update(manual=True)
+    else:
+        h.operation()
+    h.run_task()
+    assert h.calls[0][1]["_expected_identity"][2:4] == ("source-1", "cache-1")
+    assert not h.lock.locked()
+    if when == "before_apply":
+        assert not h.applies
+    elif when == "before_ui":
+        h.profile["cache_revision"] = "cache-3"
+    elif when == "source_changed":
+        h.profile["source_revision"] = "source-2"
+    elif when == "read_failed":
+        def unreadable():
+            raise OSError("state unavailable")
+
+        api.load_proxy_subscription_state = unreadable
+    h.drain()
+    assert h.current_nodes == ("old-node",)
+    assert h.statuses[-1][-1] == "warning"
+    assert h.cache[-1][-1] == "warning"
+    assert h.updates == [(True,), (False,)]
+    assert len(h.schedules) == int(hot)
+
+
+def test_failed_subscription_fetch_does_not_restore_superseded_cache(guarded_fetch):
+    h = guarded_fetch
+
+    def offline(*args, **kwargs):
+        raise OSError("synthetic offline")
+
+    h.module.remote_proxy.fetch_proxy_subscription = offline
+    h.module.remote_proxy.load_cached_proxy_subscription = lambda _state: SimpleNamespace(nodes=("stale",))
+    h.operation()
+    h.run_task()
+    h.profile["cache_revision"] = "cache-3"
+    h.drain()
+    assert h.current_nodes == ("old-node",)
+    assert "忽略" in h.statuses[-1][0]
+
+
+@pytest.mark.parametrize("failure", ["queued", "started", ""])
+def test_subscription_hot_update_launch_and_completion_have_single_owner(guarded_fetch, monkeypatch, failure):
+    h = guarded_fetch
+    _install_thread(monkeypatch, h, failure)
+    h.hot_update(manual=True)
+    if failure != "started":
+        task = h.tasks.pop()
+        h.run_task(task)
+        h.run_task(task)
+    assert not h.lock.locked()
+    if failure == "queued":
+        assert not h.calls and not h.callbacks and not h.applies
+        assert "synthetic-secret" not in h.statuses[-1][0]
+    else:
+        assert len(h.calls) == len(h.callbacks) == len(h.applies) == 1
+        callback = h.callbacks.pop()
+        callback()
+        callback()
+        assert h.current_nodes == ("new-node",)
+    assert h.updates == [(True,), (False,)]
+    assert len(h.schedules) == 1

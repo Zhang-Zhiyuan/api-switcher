@@ -2,6 +2,8 @@ import ast
 import hashlib
 import io
 import json
+import shutil
+import subprocess
 import threading
 import time
 import zipfile
@@ -486,3 +488,87 @@ def test_remote_start_script_rotates_large_managed_log():
 
     assert 'log_size="$(wc -c < "$LOG_FILE"' in script
     assert 'mv "$LOG_FILE" "$LOG_FILE.1"' in script
+
+
+def test_legacy_start_script_upgrade_is_scoped_to_known_managed_files(monkeypatch):
+    client = object()
+    home = "/home/synthetic user"
+    app = home + "/.config/api-switcher"
+    path = app + "/start-ai-proxy.sh"
+    current = remote_proxy._build_start_script(home + "/.config/mihomo", app, home + "/.local/bin", 7890)
+    header, separator, _ = current.partition("\nRESTART=")
+    body = '""\n# API-Switcher AI proxy start\n'
+    old = header + separator + body
+    monkeypatch.setattr(remote_proxy, "_LEGACY_LAUNCHER_BODY_SHA256", hashlib.sha256(body.encode()).hexdigest())
+    monkeypatch.setattr(remote_proxy, "_connect_ssh", lambda name: (None, client))
+    monkeypatch.setattr(remote_proxy.remote_config, "_remote_home", lambda client: home)
+    monkeypatch.setattr(remote_proxy.remote_config, "_expand_remote_path", lambda client, p: p.replace("~", home, 1))
+    writes = []
+
+    def inspect(c, command, **kwargs):
+        assert c is client
+        assert '[ ! -L "$START_SCRIPT" ]' in command and "grep -q '^START_LOCK='" in command
+        return 0, (
+            "config_owned=yes\npid_running=yes\npid_managed=yes\nport_listening=yes\n"
+            "env_file=yes\nshell_entrypoints=6\nvscode_entrypoints=3\nstart_script=legacy_candidate\n"
+        ), ""
+
+    def read(c, filename, **kwargs):
+        if filename.endswith("/config.yaml"):
+            return remote_proxy.AI_PROXY_CONFIG_MARKER
+        assert filename == path and kwargs["max_bytes"] <= 65536
+        return source
+
+    monkeypatch.setattr(remote_proxy.ssh_manager, "execute_command_with_status", inspect)
+    monkeypatch.setattr(remote_proxy.ssh_manager, "read_remote_file", read)
+    monkeypatch.setattr(remote_proxy.ssh_manager, "write_remote_file",
+                        lambda c, name, text, file_mode: writes.append((name, text, file_mode)))
+    status = remote_proxy.inspect_ai_proxy("server")
+    assert status.running and status.integrations_ready and status.start_script_legacy_candidate
+    for source in (old.replace("7890", "7891"), old.replace(home, "/different"), old + "# custom\n", current, None):
+        assert not remote_proxy._repair_remote_proxy_integrations(client, home, 7890, status)
+        assert not writes
+    source = old
+    assert "启动脚本" in remote_proxy._repair_remote_proxy_integrations(client, home, 7890, status)
+    assert writes == [(path, current, 0o700)]
+
+
+def test_concurrent_shell_starts_serialize_before_pid_check(tmp_path):
+    """Exercise the generated lock only, with no network, PID signals or proxy."""
+    script = remote_proxy._build_start_script("config", "app", "bin", 7890)
+    assert script.index('START_LOCK=') < script.index('if [ -f "$PID_FILE" ]')
+    assert 'nohup "$BIN" -d "$CONFIG_DIR" 9>&-' in script
+    assert 'new_pid="$!"' in script and 'new_pid="$(cat' not in script
+    shell = shutil.which("sh")
+    git = shutil.which("git")
+    if not shell and git:
+        candidate = Path(git).parent.parent / "bin" / "sh.exe"
+        if candidate.is_file():
+            shell = str(candidate)
+    if not shell:
+        pytest.skip("no POSIX shell")
+    subprocess.run([shell, "-n"], input=script.encode(), cwd=tmp_path, check=True, timeout=10)
+    lock = script[script.index('mkdir -p "$APP_DIR"'):script.index("pid_managed()")]
+    # An unguarded second startup would observe the same absent marker.
+    probe = 'set -eu\nAPP_DIR="app with spaces"\n' + lock + """
+if [ ! -e ready ]; then
+  echo starting >> launches
+  sleep 1
+  touch ready
+fi
+"""
+    processes = [subprocess.Popen([shell, "-c", probe], cwd=tmp_path) for _ in range(2)]
+    assert [p.wait(timeout=15) for p in processes] == [0, 0]
+    assert (tmp_path / "launches").read_text().splitlines() == ["starting"]
+    assert not (tmp_path / "app with spaces" / "ai-proxy.start.lock.d").exists()
+    # Check the descriptor path even on Git for Windows without flock.
+    stub = """
+set -eu
+APP_DIR=stub
+flock() {
+  [ "$1" = -n ] && [ "$2" = 9 ] || exit 2
+  echo locked >&9
+}
+"""
+    subprocess.run([shell, "-c", stub + lock], cwd=tmp_path, check=True, timeout=10)
+    assert (tmp_path / "stub" / "ai-proxy.start.lock").read_text().strip() == "locked"

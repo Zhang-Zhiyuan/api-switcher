@@ -5,8 +5,9 @@ import tkinter as tk
 
 import customtkinter as ctk
 
+from core.local_proxy_constants import LOCAL_PROXY_AI_SERVICE_IDS
 from core.proxy_routing import MAX_SERVICE_NODE_POOL_SIZE
-from core.subscription_routing_policy import route_candidate_count
+from core.subscription_routing_policy import ai_route_candidate_count, auto_route_unavailable_reason, route_candidate_count
 from ui.dialogs.modal_dialog import RestoreGrabDialog
 from ui.feedback import safe_feedback_text
 from ui.theme import COLORS, bind_wraplength, button_style, center_window, font, input_style
@@ -17,6 +18,17 @@ FIXED_MODE = "固定节点"
 POOL_MODE = "自选候选自动切换"
 MODE_LABELS = {FIXED_MODE: "固定节点", POOL_MODE: "指定备用", AUTO_MODE: "订阅自动"}
 MAX_POOL_NODES = MAX_SERVICE_NODE_POOL_SIZE
+NO_AI_CANDIDATES = "该订阅没有符合 AI 自动筛选的节点，已排除香港及已知不合格节点。请更换订阅或手动指定节点。"
+
+
+def node_picker_options(profile, services):
+    """A mixed batch needs AI candidates and a usable ordinary primary."""
+    selected = set(services)
+    has_ai = bool(selected & LOCAL_PROXY_AI_SERVICE_IDS)
+    count = ai_route_candidate_count(profile) if has_ai else route_candidate_count(profile)
+    reason = auto_route_unavailable_reason(profile, ai_only=has_ai and selected <= LOCAL_PROXY_AI_SERVICE_IDS)
+    return {"auto_route_candidate_count": count, "auto_route_usable": count > 0 and not reason,
+            "has_ai_targets": has_ai}
 
 
 def matching_nodes(nodes, query):
@@ -64,7 +76,7 @@ class DraftChoiceDialog(RestoreGrabDialog):
 
 class RouteNodeDialog(DraftChoiceDialog):
     def __init__(self, master, *, service_label, profile_name, nodes, selected_key, on_select,
-                 auto_route_usable=True, auto_route_candidate_count=None,
+                 auto_route_usable=True, auto_route_candidate_count=None, has_ai_targets=False,
                  selected_keys=None, on_select_pool=None):
         super().__init__(master)
         self.title("选择节点与备用")
@@ -78,6 +90,7 @@ class RouteNodeDialog(DraftChoiceDialog):
             "nodes": self._nodes, "auto_route_candidate_count": auto_route_candidate_count,
         })
         self._auto_route_usable = auto_route_usable is True and self._candidate_count > 0
+        self._has_ai_targets = has_ai_targets
         self._selected_key = selected_key
         self._on_select = on_select
         source_keys = [selected_keys] if isinstance(selected_keys, str) else (selected_keys or ())
@@ -350,10 +363,15 @@ class RouteNodeDialog(DraftChoiceDialog):
         if self._mode == AUTO_MODE:
             text = "使用订阅首选；备用按服务策略筛选，仅在此订阅内故障切换；未锁定国家。"
             valid = bool(self._nodes) and self._auto_route_usable
-            if not self._nodes or not self._candidate_count:
+            if self._nodes and self._has_ai_targets and not self._candidate_count:
+                text = NO_AI_CANDIDATES
+            elif not self._nodes or not self._candidate_count:
                 text = "该订阅暂无可用缓存，请返回编辑器重读缓存或先拉取订阅。"
             elif not self._auto_route_usable:
                 text = "当前订阅首选无法独立运行，请选择固定节点，或返回订阅区更换首选后重读缓存。"
+            elif self._has_ai_targets:
+                text = ("AI 筛选后仅 1 个候选，暂无备用可切换。" if self._candidate_count == 1 else
+                        f"AI 筛选后有 {self._candidate_count} 个缓存候选，主备均按服务策略筛选。")
             elif self._candidate_count == 1:
                 text = "仅 1 个独立候选节点，暂无备用可切换；将使用订阅首选。"
             if widening:

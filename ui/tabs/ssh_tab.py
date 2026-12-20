@@ -6,6 +6,7 @@ from tkinter import filedialog
 import customtkinter as ctk
 from core.lazy_imports import LazyAttribute, LazyModule
 from core.proxy_update_result import ProxyUpdateResult, with_update_message
+from ui import subscription_fetch
 from ui.async_progress import CoalescedProgress
 from ui.feedback import infer_feedback_severity, safe_feedback_text
 from ui.proxy_node_draft import (
@@ -279,6 +280,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         self._proxy_latency_results = {}
         self._proxy_latency_server_count = 0
         self._proxy_latency_target_signature = None
+        self._proxy_latency_target_generation = 0
         self._proxy_quality_results = {}
         self._proxy_prefer_quality_sort = False
         self._proxy_busy = False
@@ -2534,24 +2536,28 @@ class SSHTab(ctk.CTkScrollableFrame):
             for name in sorted(set(server_names))
         )
 
-    def _sync_proxy_latency_target_context(self, server_names):
+    def _sync_proxy_latency_target_context(self, server_names, *, repaint=True):
         """Never display/merge another machine's endpoint measurements."""
         signature = self._proxy_latency_source_signature(server_names)
         if signature == getattr(self, "_proxy_latency_target_signature", None):
             return
+        # A -> B -> A must invalidate the first A task, including pending
+        # probes that have not yet resolved a server alias to its endpoint.
+        self._proxy_latency_target_generation = getattr(self, "_proxy_latency_target_generation", 0) + 1
+        event = getattr(self, "_proxy_latency_cancel_event", None)
+        if event is not None:
+            event.set()
         had_results = bool(getattr(self, "_proxy_latency_results", {}))
         self._proxy_latency_target_signature = signature
         self._proxy_latency_results = {}
         self._proxy_latency_server_count = 0
-        if had_results and getattr(self, "_proxy_subscription_nodes", ()):
+        if repaint and had_results and getattr(self, "_proxy_subscription_nodes", ()):
             self._set_proxy_subscription_nodes(self._proxy_subscription_nodes)
 
     def _retain_proxy_subscription_latencies(self, nodes):
         """Keep unchanged nodes' own SSH results through subscription refresh."""
-        signature = self._proxy_latency_source_signature(getattr(self, "_selected_server_names", ()))
-        if signature != getattr(self, "_proxy_latency_target_signature", None):
-            self._proxy_latency_target_signature = signature
-            self._proxy_latency_results = {}
+        self._sync_proxy_latency_target_context(getattr(self, "_selected_server_names", ()), repaint=False)
+        if not self._proxy_latency_results:
             self._proxy_latency_server_count = 0
             return
         keys = {remote_proxy.proxy_subscription_node_key(item) for item in nodes}
@@ -3907,11 +3913,7 @@ class SSHTab(ctk.CTkScrollableFrame):
 
             # 保存订阅会激活对应分组；必须与后续拉取和运行态更新共用同一把
             # 跨标签锁，避免先切换全局分组、随后才发现另一页正在热更新。
-            self._proxy_subscription_hot_update_lock_owned = True
-            try:
-                profile = self._save_proxy_subscription_profile(show_message=False)
-            finally:
-                self._proxy_subscription_hot_update_lock_owned = False
+            profile = subscription_fetch.save_reserved_profile(self, scope="ssh")
             if not profile:
                 remote_proxy.release_proxy_subscription_hot_update()
                 lock_owned = False
@@ -3943,7 +3945,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             if lock_owned:
                 remote_proxy.release_proxy_subscription_hot_update()
                 lock_owned = False
-            message = f"SSH 代理{mode}热更新启动失败: {exc}"
+            message = safe_feedback_text(f"SSH 代理{mode}热更新启动失败: {exc}")
             self._set_proxy_cache_status(f"本机缓存: SSH {mode}热更新未启动", "warning")
             self._set_proxy_status(message, "error" if manual else "warning")
             if manual:
@@ -3970,6 +3972,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                         url,
                         profile_id=profile_id,
                         activate=False,
+                        **subscription_fetch.download_options(profile),
                         allow_direct_fallback=allow_direct_fallback,
                         recovery_proxy_provider=(
                             local_proxy.local_proxy_subscription_recovery_session
@@ -3982,6 +3985,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                     payload["result"] = result
                     try:
                         state = remote_proxy.load_proxy_subscription_state()
+                        subscription_fetch.check_current(state, profile, result)
                         profiles = state.get("profiles") if isinstance(state.get("profiles"), dict) else {}
                         profile_snapshot = dict(profiles.get(profile_id) or profile)
                         payload["profile"] = profile_snapshot
@@ -4071,6 +4075,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                         if manual:
                             show_toast(self.winfo_toplevel(), message, is_error=True)
                         return
+                    subscription_fetch.check_current(current_state, profile, result)
                     current_profiles = (
                         current_state.get("profiles")
                         if isinstance(current_state.get("profiles"), dict)
@@ -4141,27 +4146,24 @@ class SSHTab(ctk.CTkScrollableFrame):
                     if manual:
                         show_toast(self.winfo_toplevel(), message, is_error=severity != "success")
                 except Exception as exc:
-                    message = f"SSH 订阅已刷新，但界面同步失败: {exc}"
+                    message = safe_feedback_text(f"SSH 订阅已刷新，但界面同步失败: {exc}")
+                    self._set_proxy_cache_status("本机缓存: 未同步到当前列表，请重新查看", "warning")
                     self._set_proxy_status(message, "warning")
                     if manual:
                         show_toast(self.winfo_toplevel(), message, is_error=True)
                 finally:
                     self._schedule_proxy_periodic_update()
 
-            self._run_on_ui_thread(finish)
+            self._run_on_ui_thread(subscription_fetch.once_on_ui(finish))
 
         try:
-            threading.Thread(
-                target=run,
-                name=f"ssh-proxy-{mode}-hot-update",
-                daemon=True,
-            ).start()
+            subscription_fetch.start_thread(run, name=f"ssh-proxy-{mode}-hot-update")
             lock_owned = False
         except Exception as exc:
             self._proxy_periodic_update_running = False
             if busy_started:
                 self._set_proxy_busy(False)
-            message = f"SSH 代理{mode}热更新启动失败: {exc}"
+            message = safe_feedback_text(f"SSH 代理{mode}热更新启动失败: {exc}")
             self._set_proxy_cache_status(f"本机缓存: SSH {mode}热更新未启动", "warning")
             self._set_proxy_status(message, "error" if manual else "warning")
             if manual:
@@ -4292,26 +4294,30 @@ class SSHTab(ctk.CTkScrollableFrame):
             )
         except Exception:
             previous_active_id = ""
-        profile = self._save_proxy_subscription_profile(show_message=False)
-        if not profile:
+        release = subscription_fetch.reserve_download()
+        if release is None:
+            message = "另一项订阅更新正在进行，请稍后再拉取"
+            self._set_proxy_status(message, "warning")
+            if show_message:
+                show_toast(self.winfo_toplevel(), message, is_error=True)
             return
-
-        self._proxy_saved_subscription_load_generation += 1
-        generation = self._proxy_saved_subscription_load_generation
-        profile_id = str(profile.get("id") or "")
-        self._set_proxy_busy(True)
-        self._set_proxy_cache_status("本机缓存: 正在刷新订阅..." if auto else "本机缓存: 正在拉取订阅...")
-        self._set_proxy_status("正在自动刷新订阅..." if auto else "正在拉取订阅并解析节点...")
-        launch_lock = threading.Lock()
-        worker_started = False
-        startup_failed = False
+        ready = False
+        try:
+            profile = subscription_fetch.save_reserved_profile(self, scope="ssh")
+            if not profile:
+                return
+            self._proxy_saved_subscription_load_generation += 1
+            generation = self._proxy_saved_subscription_load_generation
+            profile_id = str(profile.get("id") or "")
+            self._set_proxy_busy(True)
+            self._set_proxy_cache_status("本机缓存: 正在刷新订阅..." if auto else "本机缓存: 正在拉取订阅...")
+            self._set_proxy_status("正在自动刷新订阅..." if auto else "正在拉取订阅并解析节点...")
+            ready = True
+        finally:
+            if not ready:
+                release()
 
         def run():
-            nonlocal worker_started
-            with launch_lock:
-                if startup_failed:
-                    return
-                worker_started = True
             try:
                 allow_direct_fallback = (
                     local_proxy.local_proxy_subscription_direct_fallback_allowed()
@@ -4320,6 +4326,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                     url,
                     profile_id=profile_id,
                     activate=False,
+                    **subscription_fetch.download_options(profile),
                     allow_direct_fallback=allow_direct_fallback,
                     recovery_proxy_provider=(
                         local_proxy.local_proxy_subscription_recovery_session
@@ -4358,6 +4365,8 @@ class SSHTab(ctk.CTkScrollableFrame):
                     "cached_state": cached_state,
                     "qualities": qualities,
                 }
+            finally:
+                release()
 
             def finish():
                 if not self.winfo_exists():
@@ -4367,15 +4376,17 @@ class SSHTab(ctk.CTkScrollableFrame):
                     return
                 try:
                     current_state = remote_proxy.load_proxy_subscription_state()
-                except Exception:
-                    current_state = dict(payload.get("cached_state") or profile)
-                    current_state["active_profile_id"] = profile_id
-                    if payload["ok"] and payload.get("result") is not None:
-                        current_state.update(
-                            saved_path=str(payload["result"].saved_path or ""),
-                            last_fetched_at=str(payload["result"].last_fetched_at or ""),
-                            url=url,
+                    if str(current_state.get("active_profile_id") or "") == profile_id:
+                        subscription_fetch.check_current(
+                            current_state, profile, payload["result"], cached=payload["cached_state"],
                         )
+                except Exception as exc:
+                    message = safe_feedback_text(f"未覆盖当前节点列表: {exc}")
+                    self._set_proxy_cache_status("本机缓存: 订阅状态有变，请重新查看", "warning")
+                    self._set_proxy_status(message, "warning")
+                    if show_message:
+                        show_toast(self.winfo_toplevel(), message, is_error=True)
+                    return
                 if str(current_state.get("active_profile_id") or "") != profile_id:
                     self._refresh_proxy_subscription_profile_options(current_state)
                     self._apply_proxy_subscription_profile_inputs(current_state)
@@ -4459,17 +4470,12 @@ class SSHTab(ctk.CTkScrollableFrame):
                 if show_message:
                     show_toast(self.winfo_toplevel(), message)
 
-            self._run_on_ui_thread(finish)
+            self._run_on_ui_thread(subscription_fetch.once_on_ui(finish))
 
         try:
-            threading.Thread(target=run, name="ssh-proxy-subscription-fetch", daemon=True).start()
+            subscription_fetch.start_thread(run, name="ssh-proxy-subscription-fetch")
         except Exception as exc:
-            with launch_lock:
-                # A custom thread launcher may raise after starting the worker.
-                # Let that worker own completion; otherwise prevent a late start.
-                if worker_started:
-                    return
-                startup_failed = True
+            release()
             self._set_proxy_busy(False)
             message = safe_feedback_text(
                 f"订阅拉取任务未能启动 ({type(exc).__name__}): {exc}；已有节点及缓存未改动，可重新拉取。"
@@ -4513,6 +4519,7 @@ class SSHTab(ctk.CTkScrollableFrame):
         target_label = self._format_server_target(server_names)
         self._sync_proxy_latency_target_context(server_names)
         target_signature = self._proxy_latency_source_signature(server_names)
+        target_generation = getattr(self, "_proxy_latency_target_generation", 0)
         scope_nodes = tuple(self._proxy_subscription_nodes if all_nodes else self._proxy_subscription_batch_nodes())
         scope_label = (
             f"当前订阅全部 {len(scope_nodes)} 个节点（忽略筛选与勾选）"
@@ -4527,45 +4534,70 @@ class SSHTab(ctk.CTkScrollableFrame):
         generation = self._proxy_saved_subscription_load_generation
         selected_key = (self._selected_proxy_subscription_node_key()
                         if getattr(self, "_proxy_subscription_picker", None) else "")
-        existing_results = dict(self._proxy_latency_results)
-        scope_keys = {remote_proxy.proxy_subscription_node_key(item) for item in scope_nodes}
+        scope_by_key = {remote_proxy.proxy_subscription_node_key(item): item for item in scope_nodes}
+        scope_keys = scope_by_key.keys()
+        expected_count = len(scope_keys) * len(server_names)
         cancel_event = threading.Event()
         self._proxy_latency_cancel_event = cancel_event
+
+        def coverage(values):
+            # A node can be usable on one server and untested on another.
+            # Count the same (server, node) pairs during progress and at finish.
+            passed = failed = cancelled = incomplete = 0
+            for value in values:
+                if remote_proxy.proxy_node_latency_ok(value):
+                    passed += 1
+                elif remote_proxy.proxy_node_latency_cancelled(value):
+                    cancelled += 1
+                elif (value is None or remote_proxy.proxy_node_latency_incomplete(value)
+                      or remote_proxy.proxy_node_latency_invalid(value)):
+                    incomplete += 1
+                else:
+                    failed += 1
+            return f"可连 {passed}，失败 {failed}，取消 {cancelled}，未完成 {incomplete}", passed, bool(cancelled)
+
+        def same_targets():
+            return (target_generation == getattr(self, "_proxy_latency_target_generation", 0)
+                    and target_signature == self._proxy_latency_source_signature(
+                        getattr(self, "_selected_server_names", server_names),
+                    ))
 
         def same_context():
             return bool(
                 not getattr(self, "_destroyed", False)
                 and generation == self._proxy_saved_subscription_load_generation
                 and profile_id == self._current_proxy_subscription_profile_id()
-                and target_signature == self._proxy_latency_source_signature(
-                    getattr(self, "_selected_server_names", server_names),
-                )
+                and same_targets()
             )
 
+        previous_snapshot = {}
+
         def show_progress(partial):
+            nonlocal previous_snapshot
             if not same_context() or self._proxy_latency_cancel_event is not cancel_event:
                 return
             by_server = {name: {} for name in server_names}
-            for (name, key), value in partial.items():
+            changed_keys = set()
+            for pair, value in partial.items():
+                name, key = pair
                 by_server[name][key] = value
+                if previous_snapshot.get(pair) is not value:
+                    changed_keys.add(key)
+            previous_snapshot = partial
             # A failure on the first server is not a verdict for the other
-            # servers. Paint a node only after every selected source returned.
-            completed_nodes = [item for item in scope_nodes if all(
-                remote_proxy.proxy_subscription_node_key(item) in values for values in by_server.values()
-            )]
-            captured = dict(existing_results)
-            captured.update(self._aggregate_proxy_latency_results(by_server, len(server_names), completed_nodes))
-            if captured != self._proxy_latency_results:
-                self._proxy_latency_results = captured
+            # servers. Do not re-date unchanged verdicts on each partial paint.
+            completed_nodes = [scope_by_key[key] for key in changed_keys
+                               if all(key in values for values in by_server.values())]
+            if completed_nodes:
+                updated = self._aggregate_proxy_latency_results(by_server, len(server_names), completed_nodes)
+                self._proxy_latency_results = {**self._proxy_latency_results, **updated}
                 self._proxy_prefer_quality_sort = False
                 self._set_proxy_subscription_nodes(self._proxy_subscription_nodes, preserve_key=selected_key)
-            passed = sum(remote_proxy.proxy_node_latency_ok(value) for value in partial.values())
-            cancelled = sum(remote_proxy.proxy_node_latency_cancelled(value) for value in partial.values())
-            incomplete = sum(remote_proxy.proxy_node_latency_incomplete(value) for value in partial.values())
+            summary, _, _ = coverage(partial.values())
             phase = "正在停止，等待当前 SSH 建连或远端小批结束" if cancel_event.is_set() else "正在快测"
             self._set_proxy_status(
-                f"{target_label}：{scope_label} {phase}，已返回 {len(partial)}/{len(scope_keys) * len(server_names)} 项；"
-                f"可连 {passed}，失败 {len(partial) - passed - cancelled - incomplete}，取消 {cancelled}，未完成 {incomplete}。"
+                f"{target_label}：{scope_label} {phase}，已返回 {len(partial)}/{expected_count} 项；"
+                f"{summary}。"
                 "仅测 TCP 端口，不代表 UDP/AI 可用。"
             )
 
@@ -4597,6 +4629,9 @@ class SSHTab(ctk.CTkScrollableFrame):
                 progress.close()
 
         def done(payload):
+            if getattr(self, "_destroyed", False) or self._proxy_latency_cancel_event is not cancel_event:
+                progress.close()
+                return
             clear_task()
             if not payload["ok"]:
                 message = f"远端节点测速失败: {payload.get('error') or '未返回有效结果'}"
@@ -4606,7 +4641,8 @@ class SSHTab(ctk.CTkScrollableFrame):
 
             result = payload.get("result") or {}
             failures = result.get("failures", [])
-            server_results = result.get("results", {})
+            returned = result.get("results") or {}
+            server_results = {name: returned.get(name) or {} for name in server_names}
             if (
                 generation != self._proxy_saved_subscription_load_generation
                 or profile_id != self._current_proxy_subscription_profile_id()
@@ -4615,33 +4651,29 @@ class SSHTab(ctk.CTkScrollableFrame):
                 self._set_proxy_status(message, "warning")
                 show_toast(self.winfo_toplevel(), message)
                 return
-            current_targets = self._proxy_latency_source_signature(getattr(self, "_selected_server_names", server_names))
-            if current_targets != target_signature:
+            if not same_targets():
                 message = "原服务器的测速已完成；目标服务器已变化，未覆盖当前延迟或节点选择，请重新测速。"
                 self._set_proxy_status(message, "warning")
                 show_toast(self.winfo_toplevel(), message)
                 return
             self._proxy_latency_server_count = len(server_names)
             aggregate = self._aggregate_proxy_latency_results(server_results, len(server_names), scope_nodes)
-            self._proxy_latency_results = dict(existing_results)
-            self._proxy_latency_results.update(aggregate)
+            self._proxy_latency_results = {**self._proxy_latency_results, **aggregate}
             self._proxy_prefer_quality_sort = False
             self._set_proxy_subscription_nodes(self._proxy_subscription_nodes, preserve_key=selected_key)
-            ok_nodes = sum(remote_proxy.proxy_node_latency_ok(value) for value in aggregate.values())
-            cancelled_nodes = sum(remote_proxy.proxy_node_latency_cancelled(value) for value in aggregate.values())
-            incomplete_nodes = sum(remote_proxy.proxy_node_latency_incomplete(value) for value in aggregate.values())
-            stopped = cancel_event.is_set()
+            summary, passed, stopped = coverage(
+                values.get(key) for values in server_results.values() for key in scope_keys
+            )
+            scope_count = f"（{len(server_names)} 台 × {len(scope_keys)} 个节点）" if len(server_names) > 1 else ""
             phase = "已停止" if stopped else "完成"
             coverage_label = (
-                f"{target_label}：{scope_label} TCP 端口快测{phase}，已返回 {len(aggregate)}/{len(scope_keys)}，"
-                f"可连 {ok_nodes}，失败 {len(aggregate) - ok_nodes - cancelled_nodes - incomplete_nodes}，"
-                f"取消 {cancelled_nodes}，未完成 {incomplete_nodes}。"
+                f"{target_label}：{scope_label} TCP 端口快测{phase}{scope_count}，{summary}。"
                 "TCP 端口结果不代表 UDP 协议或 AI 服务已可用。"
             )
             message = f"{coverage_label}结果保留在当前服务器范围，未自动更换或保存节点选择。"
             if failures:
                 message += " 部分服务器失败: " + "；".join(failures)
-            severity = "warning" if failures or stopped or ok_nodes < len(aggregate) else "success"
+            severity = "warning" if failures or stopped or passed < expected_count else "success"
             self._set_proxy_status(message, severity)
             show_toast(
                 self.winfo_toplevel(), message, severity=severity,
@@ -4965,14 +4997,24 @@ class SSHTab(ctk.CTkScrollableFrame):
         partial = {name: {} for name in server_names}
         lock = threading.Lock()
 
-        def report(server_name, completed, total, value):
-            if value.node_key not in source_keys:
+        def report(server_name, value):
+            key = getattr(value, "node_key", None)
+            if not isinstance(key, str) or key not in source_keys:
                 return
             with lock:
-                partial[server_name][value.node_key] = value
+                # Streaming adapters also return the full result map. Avoid
+                # replaying completed nodes or resetting the progress counter.
+                received = partial[server_name]
+                previous = received.get(key)
+                if previous is not None and (previous == value or not (previous.cancelled or previous.incomplete)):
+                    return
+                if remote_proxy.proxy_node_latency_invalid(value):
+                    return
+                received[key] = value
+                completed = len(received)
             if progress_callback is not None:
                 try:
-                    progress_callback(server_name, completed, total, value)
+                    progress_callback(server_name, completed, len(source_keys), value)
                 except Exception:
                     pass
 
@@ -4983,8 +5025,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             if quick or cancel_event is not None or progress_callback is not None:
                 extra = {
                     "quick": quick, "cancel_event": cancel_event,
-                    "progress_callback": lambda completed, total, result:
-                        report(server_name, completed, total, result),
+                    "progress_callback": lambda _completed, _total, result: report(server_name, result),
                 }
             values = remote_proxy.measure_proxy_node_latencies_on_server(
                 server_name,
@@ -4994,9 +5035,10 @@ class SSHTab(ctk.CTkScrollableFrame):
                 max_workers=remote_proxy.PROXY_LATENCY_DEFAULT_MAX_WORKERS,
                 **extra,
             )
-            if quick or progress_callback is not None:
-                for completed, value in enumerate((values or {}).values(), 1):
-                    report(server_name, completed, len(source_keys), value)
+            if extra:
+                for key, value in (values or {}).items():
+                    if key == getattr(value, "node_key", None):
+                        report(server_name, value)
             return values
 
         try:
@@ -5023,7 +5065,6 @@ class SSHTab(ctk.CTkScrollableFrame):
             for name in server_names:
                 with lock:
                     values = dict(partial[name])
-                values.update(results.get(name) or {})
                 for key in source_keys:
                     if key not in values:
                         cancelled = cancel_event is not None and cancel_event.is_set()
@@ -5031,9 +5072,8 @@ class SSHTab(ctk.CTkScrollableFrame):
                         values[key] = remote_proxy.ProxyNodeLatencyResult(
                             key, False, detail=detail, cancelled=cancelled, incomplete=not cancelled,
                         )
+                        report(name, values[key])
                 results[name] = values
-                for completed, value in enumerate(values.values(), 1):
-                    report(name, completed, len(source_keys), value)
         return {
             "results": results,
             "failures": failures,
@@ -5055,7 +5095,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                 attempts = max(attempts, remote_proxy.proxy_node_latency_attempts(result))
                 if latency is not None and remote_proxy.proxy_node_latency_ok(result):
                     latencies.append(latency)
-                elif result is not None:
+                elif result is not None and not remote_proxy.proxy_node_latency_invalid(result):
                     cancelled += bool(remote_proxy.proxy_node_latency_cancelled(result))
                     incomplete += bool(remote_proxy.proxy_node_latency_incomplete(result))
                     detail = remote_proxy.proxy_node_latency_detail(result)

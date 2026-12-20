@@ -15,6 +15,8 @@ def view(monkeypatch):
     picker._destroyed = False
     picker._page_bar = Root()
     picker._page_label = Root()
+    picker._page_picker = Root()
+    picker._page_picker.set = lambda text: picker._page_picker.values.update(text=text)
     picker._previous_page_button = Root()
     picker._next_page_button = Root()
     picker._visible_checkboxes = {}
@@ -38,17 +40,17 @@ def change_page(view, direction):
     view.drain()
 
 
-@pytest.mark.parametrize("count", [0, 1, 25, 120, 121, 1000])
+@pytest.mark.parametrize("count", [0, 1, 25, 40, 41, 120, 121, 1000])
 def test_cold_render_is_bounded_without_limiting_batch_scope(view, count):
     nodes = [node(index) for index in range(count)]
     view.picker.set_nodes(nodes)
     assert view.picker.filtered_items() == nodes
     assert view.picker.batch_items() == nodes
     view.drain()
-    assert displayed(view) == nodes[:120]
+    assert displayed(view) == nodes[:40]
     assert view.picker._last_match_count == count
-    assert view.picker._last_visible_count == min(count, 120)
-    assert view.picker._page_bar.packed is (count > 120)
+    assert view.picker._last_visible_count == min(count, 40)
+    assert view.picker._page_bar.packed is (count > 40)
 
 
 def test_navigation_reaches_every_node_and_keeps_selection_and_all_checks(view):
@@ -68,11 +70,46 @@ def test_navigation_reaches_every_node_and_keeps_selection_and_all_checks(view):
         assert picker.selected_item() == nodes[7]
     assert visited == nodes
     assert picker._last_visible_count == 40
-    assert "9/9" in picker._page_label.values["text"]
+    assert picker._page_picker.values["text"] == "第 25/25 页"
     assert "961–1000" in picker._page_label.values["text"]
     assert "翻页不改变勾选/检测范围" in picker._page_label.values["text"]
     change_page(view, -1)
-    assert displayed(view) == nodes[840:960]
+    assert displayed(view) == nodes[920:960]
+
+
+def test_jump_to_partial_page_rejects_stale_commands_and_keeps_all_checks(view):
+    nodes = [node(index) for index in range(1001)]
+    picker = view.picker
+    picker.set_nodes(nodes)
+    view.drain()
+    picker._set_matching_checked(True)
+    jump = picker._page_picker.values["command"]
+    view.rendered.clear()
+    jump("第 26/26 页")
+    view.drain()
+    assert displayed(view) == nodes[1000:]
+    assert picker.batch_items() == nodes
+    jump("第 2/26 页")
+    assert picker._page_index == 25
+    picker.set_enabled(False)
+    assert picker._page_picker.values["state"] == "disabled"
+    picker._page_picker.values["command"]("第 1/26 页")
+    assert picker._page_index == 25
+
+
+def test_repeated_refresh_does_not_starve_partial_render(view):
+    nodes = [node(index) for index in range(100)]
+    picker = view.picker
+    picker.set_nodes(nodes)
+    generation = picker._render_generation
+    for _ in range(5):
+        view.pending.pop(next(iter(view.pending)))()
+        assert displayed(view)
+        picker.set_nodes(nodes)
+        assert picker._render_generation == generation
+    view.drain()
+    assert displayed(view) == nodes[:40]
+    assert picker._rendered_signature and not picker._render_plan_pending
 
 
 def test_search_resets_page_but_select_all_matching_includes_hidden_pages(view):
@@ -86,13 +123,13 @@ def test_search_resets_page_but_select_all_matching_includes_hidden_pages(view):
     view.rendered.clear()
     picker._render_nodes()
     view.drain()
-    assert displayed(view) == nodes[200:320]
+    assert displayed(view) == nodes[200:240]
     assert picker._page_index == 0
     assert picker.batch_items() == nodes[200:700]
     picker._set_matching_checked(True)
     assert picker.checked_items() == nodes[200:700]
     change_page(view, 1)
-    assert displayed(view) == nodes[320:440]
+    assert displayed(view) == nodes[240:280]
     picker._set_matching_checked(False)
     assert not picker.checked_items()
 
@@ -140,7 +177,7 @@ def test_result_reorder_keeps_page_and_membership_shrink_resets_safely(view):
     picker.set_nodes(ranked)
     view.drain()
     assert picker._page_index == 1
-    assert displayed(view) == ranked[120:240]
+    assert displayed(view) == ranked[40:80]
     picker.set_nodes(nodes[:25])
     view.drain()
     assert picker._page_index == 0
@@ -155,12 +192,12 @@ def test_filter_results_shrink_clamps_page_without_dropping_checked_nodes(view):
     for _ in range(3):
         change_page(view, 1)
     picker._checked_keys = {picker._node_key(nodes[-1])}
-    picker._filtered_nodes = lambda: nodes[:250]
+    picker._filtered_nodes = lambda: nodes[:90]
     view.rendered.clear()
     picker._render_nodes()
     view.drain()
     assert picker._page_index == 2
-    assert displayed(view) == nodes[240:250]
+    assert displayed(view) == nodes[80:90]
     assert picker.checked_items() == [nodes[-1]]
     assert picker.batch_items() == [nodes[-1]]
 

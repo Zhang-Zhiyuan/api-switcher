@@ -3,6 +3,9 @@
 import urllib.request
 import os
 import threading
+from types import SimpleNamespace
+
+import pytest
 
 from core import api_tester
 from core.api_tester import APITester, InvalidProxySettingsInspection
@@ -426,10 +429,12 @@ def test_clear_invalid_local_proxy_env_deletes_windows_user_values(monkeypatch):
         "create_connection",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(ConnectionRefusedError()),
     )
-    monkeypatch.setattr(
-        "core.persistent_env.delete_local_user_env",
-        lambda names: deleted.append(tuple(names)),
-    )
+    def delete(names, *, expected_values):
+        assert expected_values == dict.fromkeys(names, "http://127.0.0.1:17897")
+        deleted.append(tuple(names))
+        return SimpleNamespace(variable_names=list(names))
+
+    monkeypatch.setattr("core.persistent_env.delete_local_user_env", delete)
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:17897")
     monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:17897")
 
@@ -537,6 +542,44 @@ def test_vscode_cleanup_keeps_field_changed_after_confirmation(monkeypatch):
 
     assert removed == ()
     assert writes == []
+
+
+@pytest.mark.parametrize("keep_stale_terminal", [False, True])
+def test_vscode_cleanup_rechecks_the_editor_after_slow_probes(monkeypatch, keep_stale_terminal):
+    from contextlib import nullcontext
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from core import local_proxy, vscode_parser
+
+    old, replacement = "http://127.0.0.1:17897", "http://127.0.0.1:7897"
+    terminal = "terminal.integrated.env.windows"
+    settings = {"http.proxy": old, "editor.fontSize": 13, terminal: {"HTTPS_PROXY": old}}
+    writes = []
+
+    def probe(value, *, force):
+        assert force and value == old
+        settings["http.proxy"] = replacement
+        settings["editor.fontSize"] = 16
+        settings[terminal]["UNRELATED"] = "keep"
+        if not keep_stale_terminal:
+            settings[terminal]["HTTPS_PROXY"] = replacement
+        return ("127.0.0.1", 17897), False
+
+    monkeypatch.setattr(api_tester, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(APITester, "_check_loopback_proxy", probe)
+    monkeypatch.setattr(local_proxy, "_local_proxy_operation_lock", lambda *_: nullcontext())
+    monkeypatch.setattr(vscode_parser, "read_vscode_settings", lambda: deepcopy(settings))
+    monkeypatch.setattr(vscode_parser, "write_vscode_settings", writes.append)
+    fields = ("http.proxy", terminal + ".HTTPS_PROXY")
+    removed = APITester.clear_invalid_vscode_local_proxy_fields(
+        fields, expected_endpoints=tuple((field, "127.0.0.1", 17897) for field in fields),
+    )
+    if keep_stale_terminal:
+        assert removed == (terminal + ".HTTPS_PROXY",)
+        assert writes == [{"http.proxy": replacement, "editor.fontSize": 16, terminal: {"UNRELATED": "keep"}}]
+    else:
+        assert removed == () and not writes
 
 
 def test_explicit_cleanup_summary_never_contains_proxy_credentials():
@@ -712,6 +755,160 @@ def test_owned_dead_proxy_restores_all_managed_settings_before_request(monkeypat
 
     assert "已自动恢复本程序启动前保存的 Windows 环境变量" in warning
     assert "VS Code 和系统代理设置" in warning
+
+
+def test_request_cleanup_respects_port_reclaimed_after_refusal(monkeypatch):
+    from contextlib import nullcontext
+    from core import local_proxy
+
+    endpoint = ("127.0.0.1", 17897)
+    url = "http://127.0.0.1:17897"
+    monkeypatch.setattr(local_proxy, "_local_proxy_operation_lock", lambda *_a, **_kw: nullcontext())
+    monkeypatch.setattr(local_proxy, "_load_state", lambda: {})
+    monkeypatch.setattr(local_proxy, "_managed_local_proxy_is_running", lambda _state: False)
+    monkeypatch.setattr(APITester, "_check_loopback_proxy", lambda *_a, **_kw: (endpoint, False))
+    monkeypatch.setattr(APITester, "_local_proxy_env_values", lambda: {"HTTPS_PROXY": url})
+    monkeypatch.setattr(APITester, "invalid_local_proxy_env_names", lambda **_kw: ("HTTPS_PROXY",))
+    monkeypatch.setattr(APITester, "_program_owned_invalid_local_proxy_env_names", lambda *_: ("HTTPS_PROXY",))
+    monkeypatch.setattr(local_proxy, "reconcile_local_ai_proxy_startup_settings",
+                        lambda: "本机代理端口由其他进程监听，未自动改动代理设置")
+    removed = []
+    monkeypatch.setattr(APITester, "clear_invalid_local_proxy_env", lambda names, **_kw: removed.extend(names))
+    monkeypatch.setattr(APITester, "_clear_program_owned_proxy_marker", lambda *_: removed.append("marker"))
+    assert APITester._auto_clear_program_owned_invalid_proxy(url, endpoint) == ((), "transitioning")
+    assert removed == []
+
+
+@pytest.fixture
+def isolated_legacy_cleanup(monkeypatch, tmp_path):
+    from core import local_proxy, persistent_env
+
+    url = "http://127.0.0.1:17897"
+    process = {"HTTPS_PROXY": url, "API_SWITCHER_AI_PROXY_URL": url}
+    user = dict(process)
+    deleted = []
+    monkeypatch.setattr(api_tester.os, "name", "nt")
+    monkeypatch.setattr(api_tester.os, "environ", process)
+    monkeypatch.setattr(local_proxy, "LOCAL_PROXY_DIR", tmp_path)
+    monkeypatch.setattr(local_proxy, "_load_state", lambda: {"proxy_url": url, "previous_env": {}})
+    monkeypatch.setattr(local_proxy, "_managed_local_proxy_is_running", lambda _state: False)
+    monkeypatch.setattr(local_proxy, "reconcile_local_ai_proxy_startup_settings", lambda: "")
+    monkeypatch.setattr(persistent_env, "_local_user_env_value_strict", user.get)
+    def delete(names, *, expected_values):
+        applied = [name for name in names if user.get(name) == expected_values[name]]
+        deleted.extend(applied)
+        return SimpleNamespace(variable_names=applied)
+
+    monkeypatch.setattr(persistent_env, "delete_local_user_env", delete)
+    monkeypatch.setattr(api_tester.socket, "create_connection", lambda *_a, **_kw: pytest.fail("real network"))
+    monkeypatch.setattr(
+        APITester, "_check_loopback_proxy",
+        lambda value, **_kw: (APITester._local_proxy_endpoint(value), False),
+    )
+    return process, user, deleted
+
+
+@pytest.mark.parametrize("when", ["reconciliation", "registry_probe"])
+def test_legacy_cleanup_preserves_replaced_refused_proxy_and_marker(
+    monkeypatch, isolated_legacy_cleanup, when,
+):
+    from core import local_proxy
+
+    process, user, deleted = isolated_legacy_cleanup
+    original = process["HTTPS_PROXY"]
+    replacement = "http://127.0.0.1:7897"
+
+    def change_endpoint():
+        process["HTTPS_PROXY"] = user["HTTPS_PROXY"] = replacement
+        return ""
+
+    if when == "reconciliation":
+        monkeypatch.setattr(local_proxy, "reconcile_local_ai_proxy_startup_settings", change_endpoint)
+    else:
+        # Same endpoint with a trailing slash identifies the registry probe.
+        user["HTTPS_PROXY"] = original + "/"
+
+        def probe(value, **_kwargs):
+            if value == original + "/":
+                change_endpoint()
+            return APITester._local_proxy_endpoint(value), False
+
+        monkeypatch.setattr(APITester, "_check_loopback_proxy", probe)
+
+    result = APITester._auto_clear_program_owned_invalid_proxy(original, ("127.0.0.1", 17897))
+    assert result == ((), "changed")
+    assert process["HTTPS_PROXY"] == user["HTTPS_PROXY"] == replacement
+    assert process["API_SWITCHER_AI_PROXY_URL"] == original
+    assert deleted == []
+
+
+@pytest.mark.parametrize("expected", [(), (("ALL_PROXY", "127.0.0.1", 17897),)])
+def test_empty_or_missing_endpoint_expectation_cannot_authorize_cleanup(
+    monkeypatch, isolated_legacy_cleanup, expected,
+):
+    process, user, deleted = isolated_legacy_cleanup
+    monkeypatch.setattr(APITester, "invalid_local_proxy_env_names", lambda **_kw: ("HTTPS_PROXY",))
+    # A non-loopback replacement parses as None. A missing expectation must
+    # never compare equal just because both sides are None.
+    process["HTTPS_PROXY"] = user["HTTPS_PROXY"] = "https://proxy.example.test"
+    assert APITester.clear_invalid_local_proxy_env(("HTTPS_PROXY",), expected_endpoints=expected) == ()
+    assert process["HTTPS_PROXY"] == "https://proxy.example.test"
+    assert deleted == []
+
+
+def test_legacy_cleanup_removes_unchanged_refused_proxy_with_marker(isolated_legacy_cleanup):
+    process, _user, deleted = isolated_legacy_cleanup
+    result = APITester._auto_clear_program_owned_invalid_proxy(process["HTTPS_PROXY"], ("127.0.0.1", 17897))
+    assert result == (("HTTPS_PROXY", "API_SWITCHER_AI_PROXY_URL"), "")
+    assert deleted == ["HTTPS_PROXY", "API_SWITCHER_AI_PROXY_URL"]
+    assert "HTTPS_PROXY" not in process and "API_SWITCHER_AI_PROXY_URL" not in process
+
+
+@pytest.mark.parametrize("replacement", ["http://127.0.0.1:7897", "socks5://127.0.0.1:17897"])
+def test_cleanup_cannot_erase_a_proxy_changed_when_opening_registry(
+    monkeypatch, isolated_legacy_cleanup, replacement,
+):
+    from core import persistent_env
+
+    process, user, deleted = isolated_legacy_cleanup
+    old = process["HTTPS_PROXY"]
+    guarded_delete = persistent_env.delete_local_user_env
+
+    def switch(names, *, expected_values):
+        process["HTTPS_PROXY"] = user["HTTPS_PROXY"] = replacement
+        return guarded_delete(names, expected_values=expected_values)
+
+    monkeypatch.setattr(persistent_env, "delete_local_user_env", switch)
+    assert APITester._auto_clear_program_owned_invalid_proxy(old, ("127.0.0.1", 17897)) == ((), "changed")
+    assert not deleted
+    assert process["HTTPS_PROXY"] == user["HTTPS_PROXY"] == replacement
+    assert process["API_SWITCHER_AI_PROXY_URL"] == old
+
+
+def test_legacy_cleanup_does_not_delete_marker_reassigned_during_cleanup(
+    monkeypatch, isolated_legacy_cleanup,
+):
+    from core import persistent_env
+
+    process, user, deleted = isolated_legacy_cleanup
+    marker = "API_SWITCHER_AI_PROXY_URL"
+    replacement = "http://127.0.0.1:7897"
+
+    def delete(names, *, expected_values):
+        # The Windows registry adapter also removes the process value.
+        for name in names:
+            assert user[name] == expected_values[name]
+            deleted.append(name)
+            user.pop(name, None)
+            process.pop(name, None)
+        if "HTTPS_PROXY" in names:
+            process[marker] = replacement
+        return SimpleNamespace(variable_names=list(names))
+
+    monkeypatch.setattr(persistent_env, "delete_local_user_env", delete)
+    result = APITester._auto_clear_program_owned_invalid_proxy(process["HTTPS_PROXY"], ("127.0.0.1", 17897))
+    assert result == (("HTTPS_PROXY",), "")
+    assert deleted == ["HTTPS_PROXY"] and process[marker] == replacement
 
 
 def test_owned_dead_system_proxy_restores_checkpoint_without_proxy_env(monkeypatch):

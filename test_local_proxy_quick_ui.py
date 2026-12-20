@@ -169,6 +169,70 @@ def test_cancel_preserves_completed_results_and_does_not_cache_remaining_as_unre
     assert not tab._busy
 
 
+def test_late_cancel_during_queued_finish_does_not_relabel_success(quick_tab):
+    tab, calls = quick_tab
+    tab._measure_subscription_latencies()
+    assert calls.saved and tab._busy
+    tab._cancel_subscription_test()
+    flush(calls)
+    assert calls.toasts[-1] == {"severity": "success", "title": "快测已结束"}
+    assert "快测完成" in calls.status[-1][0] and "取消 0" in calls.status[-1][0]
+
+
+def test_cancelled_return_map_cannot_erase_completed_streamed_result(quick_tab, monkeypatch):
+    tab, calls = quick_tab
+    tab._subscription_batch_nodes = lambda: tab._subscription_nodes[::2]
+
+    def measure(items, **kwargs):
+        kwargs["progress_callback"](1, len(items), result(items[0]))
+        kwargs["cancel_event"].set()
+        return {value.node_key: value for value in (result(item, cancelled=True) for item in items)}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies", measure)
+    tab._measure_subscription_latencies()
+    flush(calls)
+    first, other, last = map(remote_proxy.proxy_subscription_node_key, tab._subscription_nodes)
+    saved = calls.saved[0][0]
+    assert saved[first].ok and saved[last].cancelled and other not in saved
+    assert tab._latency_results[first].ok and tab._latency_results[last].cancelled
+    assert calls.toasts[-1] == {"severity": "warning", "title": "快测已取消"}
+
+
+@pytest.mark.parametrize("malformed", ["missing", "invalid", "wrong_key"])
+def test_bad_checked_result_never_drops_valid_sibling_or_overwrites_unchecked_node(
+    quick_tab, monkeypatch, malformed,
+):
+    tab, calls = quick_tab
+    tab._subscription_batch_nodes = lambda: tab._subscription_nodes[::2]
+    first, other, last = map(remote_proxy.proxy_subscription_node_key, tab._subscription_nodes)
+    old = tab._latency_results[other] = result(tab._subscription_nodes[1])
+
+    def measure(items, **kwargs):
+        bad = {
+            "missing": None,
+            "invalid": remote_proxy.ProxyNodeLatencyResult(first, True, latency_ms=0),
+            "wrong_key": remote_proxy.ProxyNodeLatencyResult(last, True, latency_ms=3),
+        }[malformed]
+        return {first: bad, last: result(items[-1]), other: result(tab._subscription_nodes[1], cancelled=True)}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies", measure)
+    tab._measure_subscription_latencies()
+    flush(calls)
+    saved = calls.saved[0][0]
+    assert set(saved) == {first, last}
+    assert saved[first].incomplete and saved[last].latency_ms == 12
+    assert tab._latency_results[other] is old
+    assert "可连 1，失败 0，取消 0，未完成 1" in calls.status[-1][0]
+
+
+def test_no_filtered_matches_does_not_start_or_suggest_refetch(quick_tab):
+    tab, calls = quick_tab
+    tab._subscription_batch_nodes = lambda: []
+    tab._measure_subscription_latencies()
+    assert not calls.options and not calls.saved and not tab._busy
+    assert "筛选" in calls.status[-1][0] and "拉取订阅" not in calls.status[-1][0]
+
+
 @pytest.mark.parametrize("change", ["profile", "generation", "destroyed", "replaced"])
 def test_stale_completion_does_not_overwrite_new_context(quick_tab, change):
     tab, calls = quick_tab
@@ -294,16 +358,23 @@ def test_large_batches_throttle_repaints_without_truncating_final_coverage(quick
     tab, calls = quick_tab
     tab._subscription_nodes = [node(index) for index in range(count)]
     intervals = []
+    updates = []
     original = module.CoalescedProgress
 
-    def progress(*args, **kwargs):
-        intervals.append(kwargs["interval"])
-        return original(*args, **kwargs)
+    class Progress(original):
+        def __init__(self, *args, **kwargs):
+            intervals.append(kwargs["interval"])
+            super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(module, "CoalescedProgress", progress)
+        def update(self, key, value):
+            updates.append(key)
+            super().update(key, value)
+
+    monkeypatch.setattr(module, "CoalescedProgress", Progress)
     tab._measure_subscription_latencies(all_nodes=True)
     flush(calls)
     assert intervals == [interval]
+    assert len(updates) == len(set(updates)) == count
     assert len(tab._latency_results) == count + 1
     assert f"结果 {count}/{count}" in calls.status[-1][0]
     assert not tab._busy

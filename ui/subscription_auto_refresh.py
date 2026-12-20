@@ -110,6 +110,7 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
     worker_started = False
     start_failed = False
     completed = False
+    poll_generation = 0
 
     def release():
         nonlocal lock_owned
@@ -147,7 +148,13 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
             )
             hint = normalized_refresh_delay_seconds(payload.get("next_delay_seconds"))
             current_interval = _saved_interval_seconds(getattr(tab, prefix + "periodic_update_interval_saved", 60))
-            if hint is not None and current_interval == interval_seconds:
+            if scope == "ssh" and names != subscription_auto_refresh.saved_server_names(
+                getattr(tab, "_proxy_periodic_update_servers", ())
+            ):
+                # The old server set's next deadline says nothing about newly
+                # confirmed targets. Give them the normal one-minute first tick.
+                retry = True
+            elif hint is not None and current_interval == interval_seconds:
                 schedule_options["delay_seconds"] = hint
             result_sources = payload.get("result_sources")
             has_source_identity = "result_sources" in payload
@@ -171,7 +178,7 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
                         )
                     }
                     if len(valid) != len(results):
-                        errors.append("订阅来源已变化，未用旧链接节点覆盖当前列表")
+                        errors.append("订阅来源或缓存已更新，未用旧链接节点覆盖当前列表")
                         retry = True
                         schedule_options.clear()
                     results = valid
@@ -209,10 +216,12 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
         finally:
             schedule(retry=retry, **schedule_options)
 
-    def poll():
-        setattr(tab, poll_attr, None)
-        if completed or getattr(tab, "_destroyed", False):
+    def poll(generation=0):
+        nonlocal poll_generation, completed
+        if completed or generation != poll_generation or getattr(tab, "_destroyed", False):
             return
+        poll_generation += 1
+        setattr(tab, poll_attr, None)
         try:
             payload = channel.get_nowait()
         except queue.Empty:
@@ -231,16 +240,21 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
                     status(latest_progress, "info")
                 except Exception:
                     pass  # Advisory feedback must not strand the worker lock.
+
+            def next_poll(ticket=poll_generation):
+                poll(ticket)
+
             try:
-                setattr(tab, poll_attr, tab.after(150, poll))
+                setattr(tab, poll_attr, tab.after(150, next_poll))
             except Exception:
                 if getattr(tab, "_destroyed", False):
                     return
                 try:
                     # Tk can reject a timed callback during a transient widget
                     # transition; keep completion on the main thread.
-                    setattr(tab, poll_attr, tab.after_idle(poll))
+                    setattr(tab, poll_attr, tab.after_idle(next_poll))
                 except Exception as exc:
+                    completed = True
                     setattr(tab, running_attr, False)
                     set_busy(False)
                     status(f"{label} 刷新结果调度失败：{exc}；后台任务会自行释放订阅锁。", "warning")
@@ -256,9 +270,10 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
     def run():
         nonlocal worker_started
         with start_guard:
-            if start_failed:
+            if start_failed or worker_started:
                 return
             worker_started = True
+        payload = {"errors": ["后台刷新任务意外退出"], "results": {}}
         try:
             payload = subscription_auto_refresh.refresh_saved_subscriptions(
                 scope, server_names=names, interval_seconds=interval_seconds,
@@ -279,7 +294,8 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
                 payload["errors"] = [*errors, f"订阅刷新锁释放失败：{exc}"]
                 payload["retryable"] = True
                 payload.pop("next_delay_seconds", None)
-        channel.put(payload)
+            # Even an interrupted worker must wake the UI's completion poll.
+            channel.put(payload)
 
     try:
         cancel()

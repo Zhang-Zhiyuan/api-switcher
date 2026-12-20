@@ -598,12 +598,15 @@ def test_status_summary_distinguishes_process_health_from_upstream_health():
     assert "进程运行，但上游健康检查失败" in status.summary()
 
 
-def test_reconcile_repairs_only_missing_owned_environment_values(monkeypatch):
+def test_reconcile_repairs_only_missing_owned_environment_values(monkeypatch, tmp_path):
+    monkeypatch.setattr(local_proxy, "LOCAL_PROXY_DIR", tmp_path)
+    monkeypatch.setattr(local_proxy.vscode_parser, "read_vscode_settings", lambda: {})
+    monkeypatch.setattr(local_proxy, "_read_windows_system_proxy_values", lambda: {})
     expected = local_proxy._local_proxy_env_values(17897)
     current = dict(expected)
     current["HTTPS_PROXY"] = None
     current["https_proxy"] = ""
-    current["ALL_PROXY"] = "http://127.0.0.1:19999"
+    current["NO_PROXY"] = current["no_proxy"] = "intranet.test"
     writes = []
     process_env = {}
     monkeypatch.setattr(local_proxy.os, "name", "nt", raising=False)
@@ -616,11 +619,13 @@ def test_reconcile_repairs_only_missing_owned_environment_values(monkeypatch):
         "_local_user_env_value_strict",
         lambda name: current[name],
     )
-    monkeypatch.setattr(
-        local_proxy.persistent_env,
-        "set_local_user_env",
-        lambda updates: writes.append(dict(updates)),
-    )
+    def write(updates, *, expected_values):
+        assert expected_values == {"HTTPS_PROXY": None, "https_proxy": ""}
+        writes.append(dict(updates))
+        current.update(updates)
+        return local_proxy.persistent_env.EnvWriteResult("test", list(updates))
+
+    monkeypatch.setattr(local_proxy.persistent_env, "set_local_user_env", write)
 
     message = local_proxy.reconcile_running_local_ai_proxy_settings()
 
@@ -631,9 +636,231 @@ def test_reconcile_repairs_only_missing_owned_environment_values(monkeypatch):
         }
     ]
     assert process_env["HTTP_PROXY"] == expected["HTTP_PROXY"]
-    assert "ALL_PROXY" not in process_env
+    assert "NO_PROXY" not in process_env
     assert "HTTPS_PROXY" in message and "https_proxy" in message
-    assert "ALL_PROXY" in message and "未覆盖" in message
+    assert "NO_PROXY" in message and "未覆盖" in message
+
+
+@pytest.fixture
+def isolated_startup(monkeypatch, tmp_path):
+    state = _managed_state()
+    settings = {}
+    monkeypatch.setattr(local_proxy.os, "name", "nt")
+    monkeypatch.setattr(local_proxy.os, "environ", {})
+    monkeypatch.setattr(local_proxy, "LOCAL_PROXY_DIR", tmp_path)
+    monkeypatch.setattr(local_proxy.vscode_parser, "read_vscode_settings", lambda: {})
+    monkeypatch.setattr(local_proxy.vscode_parser, "write_vscode_settings", lambda *_: pytest.fail("editor mutation"))
+    monkeypatch.setattr(local_proxy, "_load_state", lambda: dict(state))
+    monkeypatch.setattr(local_proxy, "_load_local_proxy_routing_preferences_strict",
+                        lambda: {"start_on_login": True, "last_node": _node("saved", "test.invalid")})
+    monkeypatch.setattr(local_proxy, "LOCAL_PROXY_PID_PATH", tmp_path / "mihomo.pid")
+    monkeypatch.setattr(local_proxy, "_managed_local_proxy_is_running", lambda _state: False)
+    monkeypatch.setattr(local_proxy, "_is_port_listening", lambda _port: False)
+    monkeypatch.setattr(local_proxy, "_read_windows_system_proxy_values", lambda: settings)
+    monkeypatch.setattr(local_proxy.persistent_env, "_local_user_env_value_strict", lambda _key: None)
+    monkeypatch.setattr(local_proxy.persistent_env, "set_local_user_env", lambda *_: pytest.fail("env mutation"))
+    monkeypatch.setattr(local_proxy, "_restore_managed_settings", lambda *_: pytest.fail("unexpected restore"))
+    monkeypatch.setattr(local_proxy, "_existing_local_proxy_fallback_nodes", lambda *_: pytest.fail("unexpected start"))
+    return state, settings
+
+
+@pytest.mark.parametrize("settings", [
+    {"ProxyEnable": 1, "ProxyServer": "127.0.0.1:7897"},
+    {"ProxyEnable": 1, "ProxyServer": "http=127.0.0.1:7890;https=127.0.0.1:7891"},
+    {"ProxyEnable": 1, "ProxyServer": "127.0.0.1:17897", "ProxyOverride": "changed"},
+    {"ProxyEnable": 0, "AutoConfigURL": "https://test.invalid/private-value"},
+    {"ProxyEnable": "unexpected"},
+])
+def test_automatic_actions_respect_external_windows_proxy(monkeypatch, isolated_startup, settings):
+    _state, current = isolated_startup
+    current.update(settings)
+    result = local_proxy.auto_start_local_ai_proxy_if_enabled()
+    assert "跳过自启" in result and "private-value" not in result
+    monkeypatch.setattr(local_proxy, "_managed_local_proxy_is_running", lambda _state: True)
+    monkeypatch.setattr(local_proxy, "_is_port_listening", lambda _port: True)
+    assert "未自动补写" in local_proxy.reconcile_running_local_ai_proxy_settings()
+    assert not set(remote_proxy.PROXY_ENV_KEYS).intersection(local_proxy.os.environ)
+
+
+@pytest.mark.parametrize("source", ["process", "persistent"])
+def test_autostart_respects_external_proxy_env_without_disclosing_values(monkeypatch, isolated_startup, source):
+    value = "http://private-value@127.0.0.1:7890"
+    if source == "process":
+        local_proxy.os.environ["HTTPS_PROXY"] = value
+    else:
+        monkeypatch.setattr(local_proxy.persistent_env, "_local_user_env_value_strict",
+                            lambda key: value if key == "HTTPS_PROXY" else None)
+    result = local_proxy.auto_start_local_ai_proxy_if_enabled()
+    assert "HTTPS_PROXY" in result and "跳过自启" in result and "private-value" not in result
+
+
+def test_startup_needs_complete_ownership_for_same_windows_endpoint(isolated_startup):
+    state, settings = isolated_startup
+    settings.update(local_proxy._windows_system_proxy_expected_values(17897))
+    assert local_proxy._automatic_proxy_conflict(state, 17897, starting=True) == ""
+    state.clear()
+    assert "跳过自启" in local_proxy.auto_start_local_ai_proxy_if_enabled()
+
+
+def test_repair_preserves_an_explicit_process_proxy(monkeypatch, isolated_startup):
+    monkeypatch.setattr(local_proxy, "_managed_local_proxy_is_running", lambda _state: True)
+    monkeypatch.setattr(local_proxy, "_is_port_listening", lambda _port: True)
+    expected = local_proxy._local_proxy_env_values(17897)
+    monkeypatch.setattr(local_proxy.persistent_env, "_local_user_env_value_strict", expected.get)
+    local_proxy.os.environ["HTTPS_PROXY"] = "http://127.0.0.1:7897"
+    assert "未覆盖" in local_proxy.reconcile_running_local_ai_proxy_settings()
+    assert local_proxy.os.environ["HTTPS_PROXY"] == "http://127.0.0.1:7897"
+
+
+@pytest.mark.parametrize("source", ["process", "persistent"])
+def test_running_repair_rechecks_external_proxy_after_broadcast(monkeypatch, isolated_startup, source):
+    monkeypatch.setattr(local_proxy, "_managed_local_proxy_is_running", lambda _state: True)
+    monkeypatch.setattr(local_proxy, "_is_port_listening", lambda _port: True)
+    registry = local_proxy._local_proxy_env_values(17897)
+    registry.pop("NO_PROXY")
+    monkeypatch.setattr(local_proxy.persistent_env, "_local_user_env_value_strict", registry.get)
+    target = local_proxy.os.environ if source == "process" else registry
+    external = "http://127.0.0.1:7897"
+
+    def write(updates, *, expected_values):
+        assert expected_values == {"NO_PROXY": None}
+        registry.update(updates)
+        target["ALL_PROXY"] = external
+        return local_proxy.persistent_env.EnvWriteResult("test", list(updates))
+
+    monkeypatch.setattr(local_proxy.persistent_env, "set_local_user_env", write)
+    message = local_proxy.reconcile_running_local_ai_proxy_settings()
+    assert "ALL_PROXY" in message and external not in message
+    assert target["ALL_PROXY"] == external
+    assert "HTTPS_PROXY" not in local_proxy.os.environ
+
+
+@pytest.mark.parametrize("source", ["process", "persistent"])
+@pytest.mark.parametrize("changed", ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"])
+def test_repair_never_shadows_an_external_proxy_with_a_missing_alias(
+    monkeypatch, isolated_startup, source, changed,
+):
+    monkeypatch.setattr(local_proxy, "_managed_local_proxy_is_running", lambda _state: True)
+    monkeypatch.setattr(local_proxy, "_is_port_listening", lambda _port: True)
+    value = "http://private-value@127.0.0.1:7897"
+    user_env = {"API_SWITCHER_AI_PROXY_URL": "http://127.0.0.1:17897"}
+    monkeypatch.setattr(local_proxy.persistent_env, "_local_user_env_value_strict", user_env.get)
+    if source == "process":
+        local_proxy.os.environ[changed] = value
+    else:
+        user_env[changed] = value
+    before = dict(local_proxy.os.environ)
+    message = local_proxy.reconcile_running_local_ai_proxy_settings()
+    assert "未自动补写" in message and changed in message and "private-value" not in message
+    assert local_proxy.os.environ == before
+
+
+@pytest.mark.parametrize("settings", [
+    {"http.proxy": "http://private-value@127.0.0.1:7897"},
+    {"http.proxySupport": "off"},
+    {"terminal.integrated.env.windows": {"HTTPS_PROXY": "http://private-value@127.0.0.1:7897"}},
+    {"terminal.integrated.env.windows": {"all_proxy": "http://private-value@127.0.0.1:7897"}},
+])
+def test_automatic_actions_preserve_independent_vscode_proxy(monkeypatch, isolated_startup, settings):
+    monkeypatch.setattr(local_proxy.vscode_parser, "read_vscode_settings", lambda: settings)
+    result = local_proxy.auto_start_local_ai_proxy_if_enabled()
+    assert "VS Code" in result and "跳过自启" in result and "private-value" not in result
+    monkeypatch.setattr(local_proxy, "_managed_local_proxy_is_running", lambda _state: True)
+    monkeypatch.setattr(local_proxy, "_is_port_listening", lambda _port: True)
+    assert "未自动补写" in local_proxy.reconcile_running_local_ai_proxy_settings()
+    assert not set(remote_proxy.PROXY_ENV_KEYS).intersection(local_proxy.os.environ)
+
+
+def test_vscode_proxy_check_requires_ownership_for_same_endpoint(monkeypatch, isolated_startup):
+    state, _settings = isolated_startup
+    editor, _ = local_proxy._apply_local_vscode_proxy_settings({}, 17897)
+    monkeypatch.setattr(local_proxy.vscode_parser, "read_vscode_settings", lambda: editor)
+    assert local_proxy._automatic_proxy_conflict(state, 17897, starting=True) == ""
+    state.clear()
+    assert "跳过自启" in local_proxy.auto_start_local_ai_proxy_if_enabled()
+
+
+@pytest.mark.parametrize("external", ["http://127.0.0.1:7897", None])
+def test_restore_does_not_disable_an_external_vscode_proxy(external):
+    settings = {"http.proxySupport": "off"}
+    previous = local_proxy._capture_vscode_proxy_state(settings)
+    editor, _ = local_proxy._apply_local_vscode_proxy_settings(settings, 17897)
+    if external is None:
+        editor.pop("http.proxy")
+    else:
+        editor["http.proxy"] = external
+    restored, changed = local_proxy._restore_vscode_proxy_settings(editor, previous, 17897)
+    assert changed and "terminal.integrated.env.windows" not in restored
+    assert restored.get("http.proxy") == external
+    assert restored["http.proxySupport"] == "override"
+
+
+def test_reused_port_does_not_allow_automatic_takeover_or_restore(monkeypatch, isolated_startup):
+    monkeypatch.setattr(local_proxy, "_is_port_listening", lambda _port: True)
+    assert "跳过自启" in local_proxy.auto_start_local_ai_proxy_if_enabled()
+    assert "保留代理设置" in local_proxy.stop_local_ai_proxy()
+
+
+def test_failed_stop_keeps_ownership_and_settings(monkeypatch, isolated_startup):
+    local_proxy.LOCAL_PROXY_PID_PATH.write_text("1234", encoding="ascii")
+    monkeypatch.setattr(local_proxy, "_is_pid_running", lambda _pid: True)
+    monkeypatch.setattr(local_proxy, "_is_managed_mihomo_pid", lambda *_a, **_kw: True)
+    monkeypatch.setattr(local_proxy.os, "kill", lambda *_: (_ for _ in ()).throw(PermissionError()))
+    with pytest.raises(RuntimeError, match="仍在运行"):
+        local_proxy.stop_local_ai_proxy()
+    assert local_proxy._read_pid() == 1234
+
+
+@pytest.mark.parametrize("claim_at", ["core", "env", "editor"])
+def test_autostart_loses_race_to_external_proxy(monkeypatch, tmp_path, isolated_startup, claim_at):
+    original, settings = isolated_startup
+    states = []
+    cleaned = []
+    monkeypatch.setattr(local_proxy, "LOCAL_PROXY_CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(local_proxy, "_ensure_local_dirs", lambda: None)
+    monkeypatch.setattr(local_proxy, "_ensure_mihomo_binary", lambda: tmp_path / "mihomo.exe")
+    monkeypatch.setattr(local_proxy, "_select_local_mixed_port", lambda _port: 17897)
+    monkeypatch.setattr(local_proxy, "_capture_previous_env", lambda: {})
+    editor = {}
+    monkeypatch.setattr(local_proxy.vscode_parser, "read_vscode_settings", lambda: dict(editor))
+    monkeypatch.setattr(local_proxy, "_capture_windows_system_proxy_state", lambda: {})
+    monkeypatch.setattr(local_proxy, "_build_local_mihomo_config", lambda *_a, **_kw: "proxies: []")
+    monkeypatch.setattr(local_proxy, "_read_pid", lambda: 1234)
+    monkeypatch.setattr(local_proxy, "_save_state", lambda value: states.append(dict(value)))
+    def claim(stage):
+        if stage == claim_at:
+            if stage == "env":
+                editor["http.proxy"] = "http://127.0.0.1:7897"
+            else:
+                settings.update(ProxyEnable=1, ProxyServer="127.0.0.1:7897")
+
+    def write_editor(updated):
+        assert claim_at == "editor", "automatic startup overwrote an external editor proxy"
+        editor.update(updated)
+        claim("editor")
+
+    restored = []
+    monkeypatch.setattr(local_proxy, "_start_local_mihomo", lambda *_: claim("core"))
+    monkeypatch.setattr(local_proxy, "_apply_local_env", lambda _port: claim("env"))
+    monkeypatch.setattr(local_proxy.vscode_parser, "write_vscode_settings", write_editor)
+    monkeypatch.setattr(local_proxy, "_apply_windows_system_proxy", lambda *_: pytest.fail("proxy takeover"))
+    monkeypatch.setattr(local_proxy, "_restore_managed_settings", lambda state, _port: restored.append(state) or [])
+    monkeypatch.setattr(local_proxy, "_cleanup_managed_process", lambda *_: cleaned.append(True))
+    with pytest.raises(RuntimeError, match="中止本机代理自启"):
+        local_proxy.install_local_ai_proxy("{ name: test, type: http, server: test.invalid, port: 443 }",
+                                           _automatic=True)
+    assert cleaned == [True]
+    if claim_at == "env":
+        assert editor == {"http.proxy": "http://127.0.0.1:7897"}
+        assert len(restored) == 1 and "previous_env" in restored[0]
+        assert "previous_system_proxy" not in restored[0] and "previous_vscode" not in restored[0]
+        return
+    assert settings["ProxyServer"] == "127.0.0.1:7897"
+    if claim_at == "core":
+        assert states[-1] == original and not restored
+    else:
+        assert len(restored) == 1 and "previous_system_proxy" not in restored[0]
+        assert "previous_env" in restored[0] and "previous_vscode" in restored[0]
 
 
 def test_reconcile_never_writes_without_complete_ownership(monkeypatch):
@@ -703,12 +930,12 @@ def test_restore_env_drops_stale_process_value_after_persistent_value_changed(
     monkeypatch.setattr(
         local_proxy.persistent_env,
         "set_local_user_env",
-        lambda updates: writes.append(dict(updates)),
+        lambda updates, **_kw: writes.append(dict(updates)),
     )
     monkeypatch.setattr(
         local_proxy.persistent_env,
         "delete_local_user_env",
-        lambda names: deletes.append(tuple(names)),
+        lambda names, **_kw: deletes.append(tuple(names)),
     )
 
     local_proxy._restore_local_env(
@@ -725,6 +952,103 @@ def test_restore_env_drops_stale_process_value_after_persistent_value_changed(
     assert process_env["HTTP_PROXY"] == "http://127.0.0.1:19000"
     assert "HTTPS_PROXY" not in {name for batch in deletes for name in batch}
     assert not any("HTTP_PROXY" in update for update in writes)
+
+
+@pytest.mark.parametrize("race", ["open", "after_first_write", "field", "none"])
+def test_wininet_restore_rechecks_ownership_at_write_time(monkeypatch, race):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import sys
+
+    current = local_proxy._windows_system_proxy_expected_values(17897)
+    external = "127.0.0.1:7897"
+    writes = []
+    notified = []
+
+    def take_over():
+        current.update(ProxyEnable=1, ProxyServer=external, ProxyOverride="external")
+
+    def open_key(*_args):
+        if race == "open":
+            take_over()
+        if race == "field":
+            current["ProxyOverride"] = "user-choice"
+        return nullcontext()
+
+    def record(_key, name, _reserved, _kind, value):
+        assert current.get("ProxyServer") != external, "wrote after another program took over"
+        writes.append(name)
+        current[name] = value
+        if race == "after_first_write" and len(writes) == 1:
+            take_over()
+
+    fake = SimpleNamespace(
+        HKEY_CURRENT_USER=0, KEY_SET_VALUE=1, REG_DWORD=4, REG_SZ=1,
+        CreateKeyEx=open_key, SetValueEx=record,
+        DeleteValue=lambda key, name: record(key, name, 0, 0, None),
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    monkeypatch.setattr(local_proxy, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(local_proxy, "_read_windows_system_proxy_value", lambda name: (True, current[name], 1))
+    monkeypatch.setattr(local_proxy, "_notify_windows_proxy_change", lambda: notified.append(True))
+    previous = {"ProxyEnable": {"exists": True, "value": 0}}
+    local_proxy._restore_windows_system_proxy({"previous_system_proxy": previous}, 17897)
+    if race in {"open", "after_first_write"}:
+        assert current["ProxyEnable"] == 1 and current["ProxyServer"] == external
+        assert current["ProxyOverride"] == "external"
+        assert len(writes) == (0 if race == "open" else 1)
+    else:
+        assert current["ProxyEnable"] == 0 and current["ProxyServer"] is None
+        assert writes[-1] == "ProxyServer"
+        if race == "field":
+            assert current["ProxyOverride"] == "user-choice"
+    assert notified == ([True] if writes else [])
+
+
+@pytest.mark.parametrize("switch_during_broadcast", [False, True])
+def test_restore_user_env_never_replaces_a_newer_process_proxy(monkeypatch, switch_during_broadcast):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import sys
+
+    old = "http://127.0.0.1:17897"
+    external = "http://127.0.0.1:7897"
+    previous = "http://127.0.0.1:8999"
+    process = {"HTTP_PROXY": external, "HTTPS_PROXY": external, "ALL_PROXY": old}
+    registry = {"HTTP_PROXY": old, "HTTPS_PROXY": old, "ALL_PROXY": old}
+    fake_os = SimpleNamespace(name="nt", environ=process)
+    fake = SimpleNamespace(
+        HKEY_CURRENT_USER=0, KEY_SET_VALUE=1, REG_SZ=1, REG_EXPAND_SZ=2,
+        CreateKeyEx=lambda *_args: nullcontext(),
+        SetValueEx=lambda _k, name, _r, _t, value: registry.update({name: value}),
+        DeleteValue=lambda _k, name: registry.pop(name, None),
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    monkeypatch.setattr(local_proxy, "os", fake_os)
+    monkeypatch.setattr(local_proxy.persistent_env, "os", fake_os)
+    monkeypatch.setattr(local_proxy.persistent_env, "_local_user_env_value_strict", registry.get)
+    broadcasts = []
+
+    def broadcast():
+        if switch_during_broadcast and not broadcasts:
+            registry.update(HTTPS_PROXY=external, ALL_PROXY=external)
+        broadcasts.append(dict(process))
+
+    monkeypatch.setattr(local_proxy.persistent_env, "_broadcast_windows_environment_change", broadcast)
+    local_proxy._restore_local_env(
+        {"previous_env": {"HTTP_PROXY": {"exists": True, "value": previous}}}, 17897,
+    )
+    extra = {"ALL_PROXY": external} if switch_during_broadcast else {}
+    assert registry == ({"HTTP_PROXY": previous, "HTTPS_PROXY": external, **extra}
+                        if switch_during_broadcast else {"HTTP_PROXY": previous})
+    assert process == {"HTTP_PROXY": external, "HTTPS_PROXY": external, **extra}
+    assert len(broadcasts) == (1 if switch_during_broadcast else 2)
+    assert all(p.get("HTTP_PROXY") == p.get("HTTPS_PROXY") == external for p in broadcasts)
+
+    # Ordinary, explicit changes still update both views.
+    local_proxy.persistent_env.set_local_user_env({"HTTP_PROXY": previous})
+    local_proxy.persistent_env.delete_local_user_env(["HTTPS_PROXY"])
+    assert process == registry == {"HTTP_PROXY": previous, **extra}
 
 
 @pytest.mark.parametrize(("managed", "listening"), [(True, False), (False, True)])

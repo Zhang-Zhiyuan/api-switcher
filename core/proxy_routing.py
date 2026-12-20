@@ -17,6 +17,7 @@ import threading
 from core.atomic_io import atomic_write_bytes, atomic_write_text
 from core.lazy_imports import LazyModule
 from core.local_proxy_constants import (
+    LOCAL_PROXY_AI_SERVICE_IDS,
     LOCAL_PROXY_AI_SERVICES,
     LOCAL_PROXY_BUILTIN_SITES,
     LOCAL_PROXY_SERVICE_ROUTE_IDS,
@@ -147,6 +148,12 @@ def node_pools(preferences: dict) -> dict[str, list[str]]:
     return result
 
 
+def _active_route_services(preferences: dict) -> set[str]:
+    blueprint = local_proxy._service_route_blueprint(preferences)
+    used = set(blueprint["proxy_domain_routes"].values()) | set(blueprint["proxy_ip_cidr_routes"].values())
+    return {service for service, group in blueprint["service_routes"].items() if group in used}
+
+
 def node_pool_warnings(preferences: dict, *, profile_id: str = "", active_only: bool = False) -> tuple[str, ...]:
     """Resolve only selected pools, returning non-secret partial-cache notices."""
     pools = node_pools(preferences)
@@ -155,10 +162,8 @@ def node_pool_warnings(preferences: dict, *, profile_id: str = "", active_only: 
         # or entirely overridden targets which emit no outbound at all. Keep
         # their persisted authority untouched; editor validation still checks
         # every saved pool before enabling or changing it.
-        blueprint = local_proxy._service_route_blueprint(preferences)
-        used_groups = set(blueprint["proxy_domain_routes"].values()) | set(blueprint["proxy_ip_cidr_routes"].values())
-        pools = {service: keys for service, keys in pools.items()
-                 if blueprint["service_routes"].get(service) in used_groups}
+        active = _active_route_services(preferences)
+        pools = {service: keys for service, keys in pools.items() if service in active}
     profiles, caches = {}, {}
     notices = []
     for service, keys in pools.items():
@@ -329,12 +334,16 @@ def _remote_has_route_authority(content: str) -> bool:
 
 def validate_routes(preferences: dict) -> dict:
     normalized = normalize_routes(preferences)
-    # Also validate disabled bindings: selecting an unavailable source must be
-    # actionable in the editor, never silently saved as a future broken route.
+    # config_options resolves active routes once with the actual deployment
+    # policy and a shared cache snapshot. Check only disabled/shadowed bindings
+    # separately so an unusable saved choice cannot go unnoticed.
+    active = _active_route_services(normalized)
     for service, profile_id in normalized["service_profile_bindings"].items():
+        if service in active:
+            continue
         profile = local_proxy._proxy_subscription_profile_for_route(profile_id)
         local_proxy._selected_subscription_route_pool(
-            profile, ai_sensitive=False,
+            profile, ai_sensitive=service in LOCAL_PROXY_AI_SERVICE_IDS,
             node_key=normalized["service_node_bindings"].get(service, ""),
             node_keys=normalized["service_node_pools"].get(service, ()),
         )
@@ -375,34 +384,32 @@ def load_route_catalog() -> list[dict]:
             cached = remote_proxy.load_cached_proxy_subscription(profile)
             if cached:
                 qualities = remote_proxy.load_proxy_subscription_qualities(profile)
-                entry["nodes"] = [
-                    {"key": remote_proxy.proxy_subscription_node_key(item),
-                     "label": str(item.node.get("name") or f"节点 {index}"),
-                     "region": remote_proxy.proxy_subscription_node_region(item),
-                     "ai_auto_selectable": remote_proxy.proxy_subscription_node_ai_auto_selectable(
-                         item, qualities.get(remote_proxy.proxy_subscription_node_key(item)))}
-                    for index, item in enumerate(cached.nodes, 1)
-                    if not str(item.node.get("dialer-proxy") or "").strip()
-                ]
                 # Node keys include display names; aliases of one connection
                 # are not separate fallback exits. Count only independent,
                 # normalized connections using the already loaded cache.
-                connection_keys, ai_connection_keys = set(), set()
-                for item in cached.nodes:
+                nodes, connection_keys, ai_connection_keys = [], set(), set()
+                for index, item in enumerate(cached.nodes, 1):
                     if str(item.node.get("dialer-proxy") or "").strip():
                         continue
+                    key = remote_proxy.proxy_subscription_node_key(item)
+                    eligible = remote_proxy.proxy_subscription_node_ai_auto_selectable(item, qualities.get(key))
+                    nodes.append({
+                        "key": key, "label": str(item.node.get("name") or f"节点 {index}"),
+                        "region": remote_proxy.proxy_subscription_node_region(item),
+                        "ai_auto_selectable": eligible,
+                    })
                     try:
                         connection_key = remote_proxy._proxy_node_connection_key(item.node)
                         connection_keys.add(connection_key)
-                        if remote_proxy.proxy_subscription_node_ai_auto_selectable(
-                                item, qualities.get(remote_proxy.proxy_subscription_node_key(item))):
+                        if eligible:
                             ai_connection_keys.add(connection_key)
                     except (TypeError, ValueError):
                         continue
+                entry["nodes"] = nodes
                 entry["auto_route_candidate_count"] = len(connection_keys)
                 entry["ai_auto_route_candidate_count"] = len(ai_connection_keys)
-                # Deployment uses the saved primary, or the first original
-                # node when it disappeared; never the first filtered node.
+                # Websites use the saved primary or the first original node.
+                # AI chooses its primary from the filtered candidates instead.
                 if cached.nodes:
                     primary = next((item for item in cached.nodes if remote_proxy.proxy_subscription_node_key(item)
                                     == profile.get("selected_node_key")), cached.nodes[0])
@@ -521,11 +528,39 @@ def recover_ssh_routes(ssh_name: str) -> dict:
     return routes
 
 
-def ssh_config_options(ssh_name: str, old_config: str = "", override=None) -> dict:
+class SSHRouteConflictError(RuntimeError):
+    """A running deployment has routing intent not present on this computer."""
+
+
+def check_ssh_route_snapshot(old_config: str, routes: dict) -> None:
+    # Legacy deployments lack a comparable record. Do not infer a conflict
+    # from node credentials, pool availability or generated rule differences.
+    if ROUTE_SNAPSHOT_MARKER not in old_config or not any(
+        line.startswith(ROUTE_SNAPSHOT_MARKER) for line in old_config.splitlines()
+    ):
+        return
+    try:
+        remote_routes = recover_routes_from_config(old_config)
+    except (RuntimeError, ValueError) as exc:
+        raise SSHRouteConflictError(
+            "远端分流记录与现行规则无法核对，已保留远端配置。请在“目标分流”核对后保存并应用。"
+        ) from exc
+    if remote_routes != normalize_routes(routes):
+        raise SSHRouteConflictError(
+            "远端分流与本机记录不同，已保留远端配置。请在“目标分流”核对，本机缺少记录时可先恢复。"
+        )
+
+
+def ssh_config_options(ssh_name: str, old_config: str = "", override=None, *, allow_route_change: bool = False) -> dict:
     if override is None and not _host_path(ssh_name).exists() and _remote_has_route_authority(old_config):
         raise RuntimeError(f"{ssh_name}: 远端已有独立线路或分流规则，但本机没有对应绑定；"
                            "请在“目标分流”恢复本地分流记录，或核对后重新设置。远端配置未覆盖。")
-    return config_options(load_ssh_routes(ssh_name) if override is None else override)
+    routes = load_ssh_routes(ssh_name) if override is None else override
+    # A bound subscription refresh passes its own snapshot as override, too.
+    # Only explicit edits and cold installation may replace existing intent.
+    if not allow_route_change:
+        check_ssh_route_snapshot(old_config, routes)
+    return config_options(routes)
 
 
 def ssh_probe_kwargs(ssh_name: str) -> dict:
@@ -579,7 +614,7 @@ def apply_ssh_routes(ssh_name: str, preferences: dict, *, expected=None, mixed_p
         try:
             message = remote_proxy.reload_ai_proxy(
                 ssh_name, remote_proxy.format_proxy_node(current), mixed_port,
-                persist_selection=False, routing_preferences=updated,
+                persist_selection=False, routing_preferences=updated, _explicit_route_edit=True,
             )
             if "已跳过" in message:
                 raise RuntimeError("代理运行状态已变化，请重新检查后应用")

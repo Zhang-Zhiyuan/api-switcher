@@ -1661,6 +1661,56 @@ def apply_local_proxy_routing_to_running() -> str:
                          warning=result.warning or bool(warnings))
 
 
+_PROXY_ENDPOINT_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+
+
+def _automatic_vscode_proxy_conflict(settings: dict, mixed_port: int, *, owned: bool) -> str:
+    """VS Code can use a separate proxy even when WinINET is disabled."""
+    expected = _proxy_url(mixed_port)
+    if str(settings.get("http.proxySupport") or "").casefold() == "off":
+        return "VS Code 已明确禁用代理"
+    proxy = settings.get("http.proxy")
+    if str(proxy or "").strip() and (not owned or proxy != expected):
+        return "VS Code 正在使用其他代理"
+    terminal = settings.get("terminal.integrated.env.windows")
+    if isinstance(terminal, dict):
+        for name, value in terminal.items():
+            if str(name).upper() in _PROXY_ENDPOINT_KEYS and str(value or "").strip():
+                if not owned or value != expected:
+                    return "VS Code 终端正在使用其他代理"
+    return ""
+
+
+def _automatic_proxy_conflict(state: dict, mixed_port: int, *, starting: bool) -> str:
+    """An automatic action must not take over an existing Windows proxy.
+
+    Never include registry or environment values in the result: PAC URLs and
+    proxy URLs may contain credentials. No traffic is sent to external proxies.
+    """
+    try:
+        values = _read_windows_system_proxy_values()
+        owned = _state_owns_local_proxy_settings(state, mixed_port)
+        if str(values.get("AutoConfigURL") or "").strip():
+            return "检测到其他代理的自动配置脚本 (PAC)"
+        if int(values.get("ProxyEnable") or 0):
+            if not owned or not _windows_system_proxy_matches_values(values, mixed_port):
+                return "Windows 正在使用其他代理设置"
+        if starting:
+            # An explicit install can take over by user request. Unattended
+            # startup must also respect proxies configured only via env.
+            for name in _PROXY_ENDPOINT_KEYS:
+                for value in (os.environ.get(name), persistent_env._local_user_env_value_strict(name)):
+                    if str(value or "").strip() and (not owned or value != _proxy_url(mixed_port)):
+                        return f"检测到其他代理环境变量 {name}"
+        # The post-write check also runs on first install, when startup_state
+        # has no ownership yet but we just wrote this exact editor endpoint.
+        return _automatic_vscode_proxy_conflict(
+            vscode_parser.read_vscode_settings(), mixed_port, owned=owned or not starting,
+        )
+    except (OSError, ValueError, TypeError, OverflowError, ImportError) as exc:
+        return f"无法确认 Windows 代理设置归属 ({type(exc).__name__})"
+
+
 @_serialized_local_proxy_operation("自动启动本机代理")
 def auto_start_local_ai_proxy_if_enabled() -> str:
     preferences = _load_local_proxy_routing_preferences_strict()
@@ -1673,11 +1723,17 @@ def auto_start_local_ai_proxy_if_enabled() -> str:
         state.get("mixed_port") or DEFAULT_LOCAL_MIXED_PORT,
         "本机代理端口",
     )
-    if _managed_local_proxy_is_running(state) and _is_port_listening(mixed_port):
-        return f"Win11 本机代理已在运行: {_proxy_url(mixed_port)}"
+    if _is_port_listening(mixed_port):
+        if _managed_local_proxy_is_running(state):
+            return f"Win11 本机代理已在运行: {_proxy_url(mixed_port)}"
+        if _state_owns_local_proxy_settings(state, mixed_port):
+            return "本机代理端口已由其他进程使用，已跳过自启"
     node = preferences.get("last_node") or _read_local_managed_proxy_node()
     if not node:
         return "Win11 本机代理自启已开启，但还没有保存过可启动节点"
+    conflict = _automatic_proxy_conflict(state, mixed_port, starting=True)
+    if conflict:
+        return f"{conflict}，已跳过自启。如需接管，请手动启动本机代理"
     # Rebuilding from only ``last_node`` used to silently collapse a verified
     # multi-node fallback group to one Selector after reboot.  Reuse only nodes
     # from our marked, bounded local config; the helper validates and
@@ -1693,6 +1749,7 @@ def auto_start_local_ai_proxy_if_enabled() -> str:
     install_message = install_local_ai_proxy(
         remote_proxy.format_proxy_node(node),
         fallback_nodes=fallback_nodes,
+        _automatic=True,
     )
     return _verify_new_local_proxy_start(
         install_message,
@@ -1821,6 +1878,7 @@ def install_local_ai_proxy(
     mixed_port: int = DEFAULT_LOCAL_MIXED_PORT,
     *,
     fallback_nodes: tuple[dict, ...] | list[dict] | None = None,
+    _automatic: bool = False,
 ) -> str:
     if os.name != "nt":
         raise RuntimeError("本机 AI 代理目前只支持 Windows")
@@ -1849,6 +1907,8 @@ def install_local_ai_proxy(
     service_route_groups = _managed_service_route_count(config_content)
 
     state = _load_state()
+    # Capture the old ownership, not the record we are about to create.
+    startup_state = dict(state) if _automatic else None
     if not isinstance(state.get("previous_env"), dict):
         state["previous_env"] = _capture_previous_env()
     if not isinstance(state.get("previous_vscode"), dict):
@@ -1931,6 +1991,9 @@ def install_local_ai_proxy(
     _save_state(state)
 
     wsl_result = None
+    settings_started = False
+    editor_started = False
+    wininet_started = False
     try:
         atomic_write_text(config_path, config_content)
         _start_local_mihomo(binary_path, mixed_port)
@@ -1938,8 +2001,34 @@ def install_local_ai_proxy(
         applied_config_sha256 = _local_config_sha256(config_path)
         if not applied_pid or not applied_config_sha256:
             raise RuntimeError("本机代理已启动，但无法记录已应用配置指纹")
+        if startup_state is not None:
+            # A different client can finish starting while we prepare mihomo.
+            conflict = _automatic_proxy_conflict(startup_state, mixed_port, starting=True)
+            if conflict:
+                raise RuntimeError(f"{conflict}，已中止本机代理自启")
+        settings_started = True
         _apply_local_env(mixed_port)
-        _apply_local_vscode_proxy(mixed_port)
+        if startup_state is None:
+            _apply_local_vscode_proxy(mixed_port)
+        else:
+            # Broadcasting the Windows env can block. Recheck the very
+            # editor snapshot that will be modified after the broadcast.
+            settings = vscode_parser.read_vscode_settings()
+            conflict = _automatic_vscode_proxy_conflict(
+                settings, mixed_port, owned=_state_owns_local_proxy_settings(startup_state, mixed_port),
+            )
+            if conflict:
+                raise RuntimeError(f"{conflict}，已中止本机代理自启")
+            editor_started = True
+            _apply_local_vscode_proxy(mixed_port, settings=settings)
+        if startup_state is not None:
+            # Broadcasting env changes and updating the editor can both block.
+            # Recheck immediately before taking over WinINET. If another
+            # client won, undo only our env/editor writes, never its settings.
+            conflict = _automatic_proxy_conflict(startup_state, mixed_port, starting=False)
+            if conflict:
+                raise RuntimeError(f"{conflict}，已中止本机代理自启")
+        wininet_started = True
         _apply_windows_system_proxy(mixed_port)
         if wsl_target is not None:
             wsl_result = wsl_proxy.install_proxy_integration(
@@ -1971,6 +2060,17 @@ def install_local_ai_proxy(
                 if wsl_proxy._owned_firewall_rule_name(previous_rule)
                 else ""
             )
+        if startup_state is not None and not settings_started:
+            # Do not "restore" untouched WinINET/env/editor settings if a
+            # different proxy has just claimed them during automatic startup.
+            _cleanup_managed_process(binary_path, state)
+            _save_state(startup_state)
+            raise
+        if startup_state is not None:
+            if not editor_started:
+                state.pop("previous_vscode", None)
+            if not wininet_started:
+                state.pop("previous_system_proxy", None)
         restore_errors = _restore_managed_settings(state, mixed_port)
         _cleanup_managed_process(binary_path, state)
         _save_restore_retry_state(state, mixed_port, restore_errors)
@@ -3098,8 +3198,12 @@ def stop_local_ai_proxy(restore_settings: bool = True) -> str:
     if pid and _is_pid_running(pid):
         if _is_managed_mihomo_pid(pid, state=state):
             stopped = _terminate_pid(pid)
+            if not stopped:
+                raise RuntimeError("本机代理进程仍在运行，已保留进程记录和代理设置，请稍后重试")
         else:
             skipped_unmanaged = True
+    if restore_settings and state and not stopped and _is_port_listening(mixed_port):
+        return "本机代理端口由其他进程监听，已保留代理设置和恢复记录"
     LOCAL_PROXY_PID_PATH.unlink(missing_ok=True)
     restore_errors = []
     if restore_settings:
@@ -5545,27 +5649,57 @@ def reconcile_running_local_ai_proxy_settings() -> str:
         return ""
     if not _state_owns_local_proxy_settings(state, mixed_port):
         return "本机代理正在运行，但环境变量所有权记录不完整，未自动修复"
+    conflict = _automatic_proxy_conflict(state, mixed_port, starting=False)
+    if conflict:
+        return f"{conflict}，未自动补写代理环境变量"
 
     expected = _local_proxy_env_values(mixed_port)
     updates = {}
+    missing_values = {}
     conflicts = []
+    process_updates = {}
     try:
         for key in remote_proxy.PROXY_ENV_KEYS:
+            inherited = os.environ.get(key)
+            if str(inherited or "").strip() and inherited != expected[key]:
+                conflicts.append(key)
+                continue
             current = persistent_env._local_user_env_value_strict(key)
             if current is None or not str(current).strip():
                 updates[key] = expected[key]
+                missing_values[key] = current
             elif current == expected[key]:
-                os.environ[key] = expected[key]
+                process_updates[key] = expected[key]
             else:
                 conflicts.append(key)
     except Exception as exc:
         return f"Windows 用户环境变量核对失败，未自动修复: {type(exc).__name__}"
+    # HTTP(S)_PROXY can take precedence over ALL_PROXY. Filling even an
+    # empty sibling can silently redirect requests away from another client.
+    if any(key.upper() in _PROXY_ENDPOINT_KEYS for key in conflicts):
+        return "检测到用户另行修改的代理变量，未覆盖且未自动补写: " + "、".join(conflicts)
+    written_names = []
     if updates:
-        persistent_env.set_local_user_env(updates)
+        written_names = persistent_env.set_local_user_env(updates, expected_values=missing_values).variable_names
+    # Broadcasting registry changes can take long enough for another client
+    # to take over. Don't copy the earlier snapshot back into this process.
+    try:
+        for key in (*process_updates, *missing_values):
+            current = persistent_env._local_user_env_value_strict(key)
+            inherited = os.environ.get(key)
+            if current != expected[key] or (str(inherited or "").strip() and inherited != expected[key]):
+                conflicts.append(key)
+    except Exception as exc:
+        return f"Windows 用户环境变量复核失败，已停止更新进程环境: {type(exc).__name__}"
+    if not any(key.upper() in _PROXY_ENDPOINT_KEYS for key in conflicts):
+        for key, value in process_updates.items():
+            if key not in conflicts and not str(os.environ.get(key) or "").strip():
+                os.environ[key] = value
 
     pieces = []
-    if updates:
-        pieces.append("已补齐本工具缺失的 Windows 用户环境变量: " + "、".join(updates))
+    repaired = [key for key in written_names if key not in conflicts]
+    if repaired:
+        pieces.append("已补齐本工具缺失的 Windows 用户环境变量: " + "、".join(repaired))
     if conflicts:
         pieces.append("检测到用户另行修改的代理变量，未覆盖: " + "、".join(conflicts))
     return "；".join(pieces)
@@ -5657,21 +5791,9 @@ def _restore_local_env(state: dict, mixed_port: int) -> None:
     expected = _local_proxy_env_values(mixed_port)
     updates = {}
     deletes = []
-    process_updates = {}
-    process_deletes = []
     for key in remote_proxy.PROXY_ENV_KEYS:
         current = persistent_env._local_user_env_value_strict(key)
-        expected_value = expected.get(key)
-        process_current = os.environ.get(key)
-        if current != expected_value:
-            # The persistent value was changed or removed after this app
-            # started. Preserve that newer user choice, but do not leave this
-            # already-running process holding the app's refused old endpoint.
-            if process_current == expected_value:
-                if current is None:
-                    process_deletes.append(key)
-                else:
-                    process_updates[key] = current
+        if current != expected.get(key):
             continue
         item = previous.get(key)
         if isinstance(item, dict) and item.get("exists") and item.get("value"):
@@ -5679,13 +5801,21 @@ def _restore_local_env(state: dict, mixed_port: int) -> None:
         else:
             deletes.append(key)
     if updates:
-        persistent_env.set_local_user_env(updates)
+        persistent_env.set_local_user_env(updates, expected_values=expected)
     if deletes:
-        persistent_env.delete_local_user_env(deletes)
-    for key, value in process_updates.items():
-        os.environ[key] = value
-    for key in process_deletes:
-        os.environ.pop(key, None)
+        persistent_env.delete_local_user_env(deletes, expected_values=expected)
+    # A user change can also happen during the environment broadcast. Adopt
+    # it only if this process still points at the old managed endpoint.
+    for key, value in expected.items():
+        if os.environ.get(key) != value:
+            continue
+        current = persistent_env._local_user_env_value_strict(key)
+        if os.environ.get(key) != value or current == value:
+            continue
+        if current is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = current
 
 
 def _restore_managed_settings(state: dict, mixed_port: int) -> list[str]:
@@ -5847,10 +5977,6 @@ def _restore_windows_system_proxy(state: dict, mixed_port: int) -> None:
         return
 
     expected = _windows_system_proxy_expected_values(mixed_port)
-    current = {
-        name: _read_windows_system_proxy_value(name)
-        for name in WINDOWS_SYSTEM_PROXY_KEYS
-    }
     # ProxyEnable and the remaining WinINET fields are coupled.  The exact
     # app endpoint is the ownership anchor; if another program changed
     # ProxyServer, do not disable or rewrite its new proxy.  When the endpoint
@@ -5858,16 +5984,20 @@ def _restore_windows_system_proxy(state: dict, mixed_port: int) -> None:
     # value written by this application.  This tolerates harmless drift in one
     # field without abandoning the refused ProxyServer and discarding the
     # restore checkpoint as if everything had succeeded.
-    proxy_server = current.get("ProxyServer", (False, "", None))
+    proxy_server = _read_windows_system_proxy_value("ProxyServer")
     if not proxy_server[0] or str(proxy_server[1] or "") != str(expected["ProxyServer"]):
         return
 
     import winreg
 
     changed = False
+    # Keep the ownership anchor until the last write. A separate proxy
+    # application does not participate in our lifecycle lock.
+    restore_order = [name for name in WINDOWS_SYSTEM_PROXY_KEYS if name != "ProxyServer"]
+    restore_order.append("ProxyServer")
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, WINDOWS_SYSTEM_PROXY_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-        for name in WINDOWS_SYSTEM_PROXY_KEYS:
-            exists, current_value, _current_type = current.get(name, (False, "", None))
+        for name in restore_order:
+            exists, current_value, _current_type = _read_windows_system_proxy_value(name)
             expected_value = expected[name]
             if name in {"ProxyEnable", "AutoDetect"}:
                 try:
@@ -5880,6 +6010,8 @@ def _restore_windows_system_proxy(state: dict, mixed_port: int) -> None:
                 current_matches = exists and str(current_value or "") == str(expected_value)
             if not current_matches:
                 continue
+            if _read_windows_system_proxy_value("ProxyServer") != proxy_server:
+                break
             item = previous.get(name)
             if isinstance(item, dict) and item.get("exists"):
                 value = item.get("value")
@@ -6051,8 +6183,9 @@ def _apply_local_vscode_proxy_settings(settings: dict, mixed_port: int) -> tuple
     return updated, changed
 
 
-def _apply_local_vscode_proxy(mixed_port: int) -> None:
-    settings = vscode_parser.read_vscode_settings()
+def _apply_local_vscode_proxy(mixed_port: int, *, settings: dict | None = None) -> None:
+    if settings is None:
+        settings = vscode_parser.read_vscode_settings()
     updated, changed = _apply_local_vscode_proxy_settings(settings, mixed_port)
     if changed:
         vscode_parser.write_vscode_settings(updated)
@@ -6073,8 +6206,11 @@ def _restore_vscode_proxy_settings(settings: dict, previous: dict, mixed_port: i
     env = _local_proxy_env_values(mixed_port)
     updated = dict(settings or {})
     changed = False
-    changed = _restore_vscode_key(updated, "http.proxy", previous, env["API_SWITCHER_AI_PROXY_URL"]) or changed
-    changed = _restore_vscode_key(updated, "http.proxySupport", previous, "override") or changed
+    # Restoring a previous "off" would disable a different client's new
+    # proxy. Treat the current editor endpoint as the ownership anchor.
+    if _restore_vscode_key(updated, "http.proxy", previous, env["API_SWITCHER_AI_PROXY_URL"]):
+        _restore_vscode_key(updated, "http.proxySupport", previous, "override")
+        changed = True
 
     terminal_key = "terminal.integrated.env.windows"
     terminal_env = updated.get(terminal_key)
@@ -7530,7 +7666,7 @@ def _terminate_pid(pid: int) -> bool:
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
-        return True
+        return not _is_pid_running(pid)
     for _ in range(20):
         if not _is_pid_running(pid):
             return True

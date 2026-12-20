@@ -1,4 +1,5 @@
 """Picker freshness transitions without GUI timers, user files or network."""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import time
 from types import SimpleNamespace
@@ -175,3 +176,80 @@ def test_bad_or_absent_timestamp_never_enters_unreachable(clock):
     obj = picker(values)
     assert matches(obj, "不可连") == matches(obj, "可连") == []
     assert obj._metadata_next_expiry is None
+
+
+def parsed_picker(records):
+    obj = picker(records)
+    obj._nodes = [replace(item, node_key=obj._node_key(item), region=obj._node_region(item))
+                  for item in obj._nodes]
+    obj._build_node_metadata()
+    return obj
+
+
+def test_ranked_progress_recomputes_only_changed_and_expiring_nodes(clock, monkeypatch):
+    obj = parsed_picker([record(clock, age=1799), record(clock), None, record(clock)])
+    expires, stays, new, removed = obj._nodes
+    rebuilt = []
+    build = obj._build_item_metadata
+
+    def spy(item):
+        rebuilt.append(item)
+        return build(item)
+
+    monkeypatch.setattr(obj, "_build_item_metadata", spy)
+    obj._nodes = [new, stays, expires]
+    obj._latency_results[new.node_key] = remote_proxy.ProxyNodeLatencyResult(
+        new.node_key, True, latency_ms=13, measured_at=clock["now"].isoformat(),
+    )
+    obj._build_node_metadata()
+    assert rebuilt == [new]
+    assert id(removed) not in obj._node_meta
+    assert matches(obj, "可连") == obj._nodes
+    clock["now"] += timedelta(seconds=2)
+    assert matches(obj, "已过期") == [expires]
+    assert rebuilt == [new, expires]
+    assert obj._summary_counts["ok"] == 2
+    clock["now"] -= timedelta(seconds=10)
+    assert matches(obj, "可连") == obj._nodes
+
+
+def test_mutating_cached_results_updates_badge_search_and_filter(clock):
+    obj = parsed_picker([record(clock)])
+    item, = obj._nodes
+    key = item.node_key
+    obj._quality_results[key] = {"ok": True, "sources": ["ipapi"], "quality_label": "住宅"}
+    obj._build_node_metadata()
+    before = obj._metadata_for(item)
+    obj._quality_results[key]["sources"].clear()
+    obj._quality_results[key]["quality_label"] = "机房"
+    # Equality between True and 1 must not revive malformed cached evidence.
+    obj._latency_results[key]["ok"] = 1
+    obj._build_node_metadata()
+    assert obj._metadata_for(item) is not before
+    assert obj._metadata_for(item)["quality_sources"] == ()
+    assert "机房" in obj._search_blob(item) and "住宅" not in obj._search_blob(item)
+    assert matches(obj, "可连") == [] and matches(obj, "未测速") == [item]
+    item.node["name"] = "改名"
+    obj._build_node_metadata()
+    assert "改名" in obj._search_blob(item)
+    retired = obj._latency_results[key]
+    obj._latency_results[key] = dict(retired)
+    obj._build_node_metadata()
+    retired["ok"] = True
+    assert obj._latency_for(item) is obj._latency_results[key]
+
+
+@pytest.mark.parametrize("stamp", ["0001-01-01T00:00:00+12:00", "9999-12-31T23:59:59-12:00"])
+def test_bad_timezone_boundary_cannot_break_all_latency_rows(clock, stamp):
+    broken = dict(record(clock), measured_at=stamp)
+    obj = parsed_picker([broken, record(clock)])
+    assert matches(obj, "可连") == obj._nodes[1:]
+    assert matches(obj, "已过期") == obj._nodes[:1]
+    assert remote_proxy.sort_proxy_subscription_nodes(obj._nodes, obj._latency_results)[0] is obj._nodes[1]
+
+
+def test_latency_ranking_does_not_repeat_quality_classification(clock, monkeypatch):
+    obj = parsed_picker([record(clock), None])
+    monkeypatch.setattr(remote_proxy, "proxy_node_quality_for_ai_proxy_ok",
+                        lambda result: pytest.fail("quality only affects quality ranking"))
+    assert list(remote_proxy.sort_proxy_subscription_nodes(obj._nodes, obj._latency_results)) == obj._nodes

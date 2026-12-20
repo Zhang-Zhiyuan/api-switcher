@@ -474,48 +474,70 @@ def _broadcast_windows_environment_change() -> None:
         logger.debug("Failed to broadcast Windows environment change: %s", e)
 
 
-def set_local_user_env(updates: Mapping[str, str]) -> EnvWriteResult:
-    """Persist environment variables for the current Windows user."""
+def set_local_user_env(
+    updates: Mapping[str, str], *, expected_values: Mapping[str, str | None] | None = None,
+) -> EnvWriteResult:
+    """Persist user variables, optionally restoring only still-owned values."""
     variables = normalize_env_updates(updates)
     if os.name != "nt":
         raise RuntimeError("本机永久环境变量写入目前支持 Windows 当前用户")
 
     import winreg
 
+    written = []
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
         for name, value in variables.items():
             value_type = _windows_registry_value_type(name, value)
+            if expected_values is not None and (
+                name not in expected_values or _local_user_env_value_strict(name) != expected_values[name]
+            ):
+                continue
             winreg.SetValueEx(key, name, 0, value_type, value)
-            os.environ[name] = value
+            written.append(name)
+            # The current process may already use a different proxy, even
+            # when the persisted user setting still belongs to the app.
+            if expected_values is None or os.environ.get(name) in (None, expected_values[name]):
+                os.environ[name] = value
 
-    _broadcast_windows_environment_change()
+    if written:
+        _broadcast_windows_environment_change()
     return EnvWriteResult(
         target="当前 Windows 用户",
-        variable_names=list(variables.keys()),
+        variable_names=written,
         details="新打开的终端会自动读取；已经打开的终端需要重开。",
     )
 
 
-def delete_local_user_env(names: Iterable[str] | str) -> EnvWriteResult:
-    """Delete persistent environment variables for the current Windows user."""
+def delete_local_user_env(
+    names: Iterable[str] | str, *, expected_values: Mapping[str, str] | None = None,
+) -> EnvWriteResult:
+    """Delete user variables, optionally removing only still-owned values."""
     variable_names = normalize_env_names(names)
     if os.name != "nt":
         raise RuntimeError("本机永久环境变量删除目前支持 Windows 当前用户")
 
     import winreg
 
+    deleted = []
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
         for name in variable_names:
+            if expected_values is not None and (
+                name not in expected_values or _local_user_env_value_strict(name) != expected_values[name]
+            ):
+                continue
             try:
                 winreg.DeleteValue(key, name)
             except FileNotFoundError:
                 pass
-            os.environ.pop(name, None)
+            deleted.append(name)
+            if expected_values is None or os.environ.get(name) == expected_values[name]:
+                os.environ.pop(name, None)
 
-    _broadcast_windows_environment_change()
+    if deleted:
+        _broadcast_windows_environment_change()
     return EnvWriteResult(
         target="当前 Windows 用户",
-        variable_names=variable_names,
+        variable_names=deleted,
         action="已删除",
         details="新打开的终端会看到删除后的环境；已经打开的终端需要重开。",
     )

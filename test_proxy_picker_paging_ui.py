@@ -59,7 +59,7 @@ def view(tk_root, monkeypatch):
 
 def test_large_subscription_has_bounded_native_rows_but_complete_test_scope(view):
     picker = view.picker
-    assert len(picker._row_cache) == len(picker._visible_node_rows) == 120
+    assert len(picker._row_cache) == len(picker._visible_node_rows) == 40
     assert picker.filtered_items() == picker.batch_items() == view.nodes
     picker._visible_group_headers[0]["toggle"].invoke()
     assert picker.checked_items() == picker.batch_items() == view.nodes
@@ -85,7 +85,7 @@ def test_finished_latency_results_replace_untested_labels_across_pages(view):
         )
     picker.set_nodes(view.nodes, results)
     drain(view)
-    for page in (0, 4, 8):
+    for page in (0, 12, 24):
         picker._page_index = page
         picker._render_nodes()
         drain(view)
@@ -121,16 +121,16 @@ def test_last_page_search_and_return_preserve_hidden_selection_and_checks(view):
     picker._set_matching_checked(True)
     # Invoke real navigation commands without waiting for intermediate native
     # paints; only the latest render generation may create the final page.
-    for _ in range(8):
+    for _ in range(24):
         picker._next_page_button.invoke()
     drain(view)
-    assert picker._page_index == 8
+    assert picker._page_index == 24
     assert len(picker._row_cache) == len(picker._visible_node_rows) == 40
     assert set(picker._visible_node_rows) == {picker._node_key(item) for item in view.nodes[960:]}
     assert picker.selected_key() == selected
     assert picker.checked_items() == picker.batch_items() == view.nodes
     assert picker._next_page_button.cget("state") == "disabled"
-    assert "9/9" in picker._page_label.cget("text")
+    assert picker._page_picker.get() == "第 25/25 页"
     picker._search_entry.insert(0, "-0999-")
     picker._render_nodes()
     drain(view)
@@ -140,7 +140,81 @@ def test_last_page_search_and_return_preserve_hidden_selection_and_checks(view):
     assert picker.batch_items() == view.nodes  # Hidden checked nodes still take priority.
     picker._reset_filters()
     drain(view)
-    assert picker._page_index == 0 and len(picker._visible_node_rows) == 120
+    assert picker._page_index == 0 and len(picker._visible_node_rows) == 40
+
+
+def test_direct_jump_and_partial_teardown_round_trip(view, monkeypatch):
+    picker = view.picker
+    picker._page_picker.cget("command")("第 13/25 页")
+    drain(view)
+    assert list(picker._visible_node_rows) == [picker._node_key(item) for item in view.nodes[480:520]]
+    monkeypatch.setattr(picker, "TEARDOWN_BATCH_SIZE", 1)
+    # Tk.update() may drain multiple timer batches under load. Intercept the
+    # timer instead to interrupt exactly after the first real widget teardown.
+    batches = []
+    with monkeypatch.context() as timers:
+        timers.setattr(picker, "_schedule_teardown_batch", lambda *args: batches.append(args))
+        # Page turns now repaint in place. Change subscriptions to trigger a
+        # real teardown, then restore the first subscription during that work.
+        picker.set_nodes(nodes(80, offset=2000))
+        assert picker._page_index == 0
+        picker._teardown_roots_batch(*batches.pop(), 0)
+        assert len(picker._list_frame.winfo_children()) == 40
+    picker.set_nodes(view.nodes)
+    picker._page_picker.cget("command")("第 13/25 页")
+    picker._teardown_roots_batch(*batches.pop())  # Stale next-page timer.
+    drain(view)
+    assert picker._page_picker.get() == "第 13/25 页"
+    assert list(picker._visible_node_rows) == [picker._node_key(item) for item in view.nodes[480:520]]
+    assert all(row.winfo_exists() for row, _button in picker._visible_node_rows.values())
+
+
+def test_recycled_page_keeps_new_region_commands_and_ignores_old_clicks(view):
+    picker = view.picker
+    items = view.nodes[:40] + [
+        ProxySubscriptionNode(index, {
+            "name": f"日本-测试-{index}", "server": "jp.example.invalid", "type": "http", "port": 4000 + index,
+        }) for index in range(11)
+    ]
+    quality = []
+    picker._on_group_quality = lambda region, nodes: quality.append(region)
+    picker.set_nodes(items)
+    drain(view)
+    selected = []
+    picker._on_select = selected.append
+    rows = {entry["row"] for entry in picker._row_cache.values()}
+    first = picker._row_cache[picker._node_key(items[0])]
+    stale_select = first["button"].cget("command")
+    stale_toggle = first["checkbox"]._command  # CTkCheckBox has no cget("command").
+    old_header, = picker._visible_group_headers
+    hidden_select = picker._row_cache[picker._node_key(items[39])]["button"].cget("command")
+    picker._next_page_button.invoke()
+    drain(view)
+    assert set(picker._visible_node_rows) == {picker._node_key(item) for item in items[40:]}
+    assert {entry["row"] for entry in picker._row_cache.values()} == rows
+    header, = picker._visible_group_headers
+    assert header["region"] == "日本" and picker._list_frame.pack_slaves()[0] is header["frame"]
+    assert first["labels"][0].cget("text") == items[40].node["name"]
+    first["checkbox"].toggle()
+    stale_select()
+    hidden_select()
+    stale_toggle()
+    old_header["toggle"].invoke()
+    old_header["quality"].invoke()
+    assert not quality and not selected and picker.checked_items() == items[40:41]
+    header["quality"].invoke()
+    assert quality == ["日本"]
+    first["button"].invoke()
+    assert selected == items[40:41]
+    header["toggle"].invoke()
+    drain(view)
+    assert picker.batch_items() == items[40:]
+    picker._previous_page_button.invoke()
+    drain(view)
+    stale_select()
+    assert selected == items[40:41]
+    assert not any(var.get() for _, var in picker._visible_checkboxes.values())
+    assert picker.checked_items() == items[40:]
 
 
 def test_busy_and_stale_subscription_navigation_cannot_act_on_new_scope(view):
@@ -159,7 +233,7 @@ def test_busy_and_stale_subscription_navigation_cannot_act_on_new_scope(view):
     drain(view)
     assert picker._page_index == 0
     assert picker.batch_items() == view.nodes
-    assert len(picker._visible_node_rows) == 120
+    assert len(picker._visible_node_rows) == 40
 
 
 @pytest.mark.parametrize("scale", [1.0, 1.5, 2.5])
@@ -176,12 +250,13 @@ def test_paging_controls_fit_above_list_at_supported_dpi_and_capture(view, scale
         bar = picker._page_bar
         left, right = bar.winfo_rootx(), bar.winfo_rootx() + bar.winfo_width()
         last_right = left
-        for widget in (picker._previous_page_button, picker._page_label, picker._next_page_button):
+        for widget in (picker._previous_page_button, picker._page_picker, picker._next_page_button):
             assert widget.winfo_viewable() and widget.winfo_width() > 1
             assert widget.winfo_rootx() >= last_right
             last_right = widget.winfo_rootx() + widget.winfo_width()
             assert last_right <= right
         assert bar.winfo_rooty() + bar.winfo_height() <= picker._list_frame._parent_canvas.winfo_rooty()
+        assert picker._page_label.winfo_rooty() >= picker._page_picker.winfo_rooty() + picker._page_picker.winfo_height()
         assert picker._page_label._label.winfo_reqheight() <= picker._page_label.winfo_height()
         # Capture only this HWND; automated regression must not steal focus
         # from the user or depend on Windows accepting foreground activation.

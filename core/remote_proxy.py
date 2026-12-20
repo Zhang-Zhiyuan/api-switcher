@@ -475,6 +475,7 @@ class RemoteAIProxyStatus:
     start_script_ready: bool = True
     shell_entrypoints_ready: bool = True
     vscode_entrypoints_ready: bool = True
+    start_script_legacy_candidate: bool = False
 
     @property
     def integrations_ready(self) -> bool:
@@ -633,6 +634,9 @@ class ProxySubscriptionResult:
     url: str = ""
     last_fetched_at: str = ""
     proxy_warning: str = ""
+    # Set only by a download that committed its own cache. The coordinator
+    # can receive the result after a manual refresh has replaced that cache.
+    committed_cache_revision: str = field(default="", compare=False, repr=False)
 
 
 @dataclass
@@ -793,6 +797,8 @@ def fetch_proxy_subscription(
     activate: bool = True,
     allow_direct_fallback: bool = True,
     recovery_proxy_provider: Callable[[float], object] | None = None,
+    *,
+    _expected_identity: tuple | None = None,
 ) -> ProxySubscriptionResult:
     parsed_url = urlparse.urlparse((url or "").strip())
     if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
@@ -812,6 +818,8 @@ def fetch_proxy_subscription(
             if initial_profile and initial_profile.get("url") != normalized_url:
                 raise RuntimeError("订阅链接已变更，已取消旧链接下载，请重新拉取")
             initial_identity = _subscription_download_identity(initial_profile)
+            if _expected_identity is not None and initial_identity != _expected_identity:
+                raise RuntimeError("排队期间订阅已变更或已更新，已跳过旧下载任务")
             initial_active_id = initial_state.get("active_profile_id", "")
     proxy_diagnostic = _subscription_proxy_environment_diagnostic(normalized_url)
     proxy_diagnostic = _reconcile_subscription_proxy_environment(
@@ -893,6 +901,7 @@ def fetch_proxy_subscription(
         saved_path=str(saved_path) if saved_path is not None else "",
         url=normalized_url,
         last_fetched_at=fetched_at,
+        committed_cache_revision=profile["cache_revision"] if persist else "",
         proxy_warning="；".join(
             item
             for item in (
@@ -1153,10 +1162,12 @@ def save_proxy_subscription_profile(
         profiles[existing_id] = _normalize_proxy_subscription_profile(profile, existing_id)
         if activate:
             state["active_profile_id"] = existing_id
-        _persist_proxy_subscription_state(_sync_active_profile_to_state(state))
+        saved = _persist_proxy_subscription_state(_sync_active_profile_to_state(state))
         if not quiet:
             clear_proxy_subscription_state_cache()
-        return copy.deepcopy(profiles[existing_id])
+        # Persistence assigns source_revision on creation and URL edits.
+        # A queued download must compare against the committed identity.
+        return copy.deepcopy(saved["profiles"][existing_id])
 
 
 def set_active_proxy_subscription_profile(profile_id: str) -> dict:
@@ -2000,23 +2011,22 @@ def sort_proxy_subscription_nodes(
         node_key = proxy_subscription_node_key(item)
         region = proxy_subscription_node_region(item)
         region_index = PROXY_REGION_ORDER.index(region) if region in PROXY_REGION_ORDER else len(PROXY_REGION_ORDER)
-        quality_result = qualities.get(node_key)
-        quality_score = proxy_node_quality_score(quality_result)
-        quality_measured_sort = 0 if proxy_node_quality_measured(quality_result) else 1
-        quality_sort = -quality_score if prefer_quality else 0
-        ai_proxy_sort = 0 if proxy_node_quality_for_ai_proxy_ok(quality_result) else 1
         latency_result = latencies.get(node_key)
         latency_fresh = proxy_node_latency_fresh(latency_result)
         latency = proxy_node_latency_ms(latency_result) if latency_fresh else None
         if latency_fresh and proxy_node_latency_ok(latency_result):
             status_sort = 0
-        elif proxy_node_latency_explicitly_unreachable(latency_result):
+        elif latency_fresh and proxy_node_latency_explicitly_unreachable(latency_result):
             status_sort = 2
         else:
             status_sort = 1
         latency_sort = latency if latency is not None else 10**9
         display_name = str(item.node.get("name") or item.display_name()).lower()
         if prefer_quality:
+            quality_result = qualities.get(node_key)
+            quality_sort = -proxy_node_quality_score(quality_result)
+            quality_measured_sort = 0 if proxy_node_quality_measured(quality_result) else 1
+            ai_proxy_sort = 0 if proxy_node_quality_for_ai_proxy_ok(quality_result) else 1
             return (status_sort, ai_proxy_sort, quality_measured_sort, quality_sort, latency_sort, region_index, region, display_name)
         return (region_index, region, status_sort, latency_sort, display_name)
 
@@ -5071,7 +5081,9 @@ def install_ai_proxy(
 
     old_config = ssh_manager.read_remote_file(client, config_path) or ""
     effective_strict_privacy = _resolve_managed_strict_privacy(strict_privacy, old_config)
-    route_options = proxy_routing.ssh_config_options(ssh_name, old_config)
+    # Cold installation applies routes saved while stopped. A live deployment
+    # goes through reload_ai_proxy below and rechecks the current snapshot.
+    route_options = proxy_routing.ssh_config_options(ssh_name, old_config, allow_route_change=True)
     new_config = build_mihomo_config(
         proxy_node, mixed_port, fallback_proxy_nodes=fallback_nodes,
         health_checked_group=True, resilient_transport=True, mainland_dns=True,
@@ -5270,6 +5282,7 @@ def reload_ai_proxy(
     strict_privacy: bool | None = None,
     fallback_nodes: tuple[dict, ...] | list[dict] | None = None,
     routing_preferences: dict | None = None,
+    _explicit_route_edit: bool = False,
     _expected_config: str | None = None,
     _config_snapshot: dict | None = None,
 ) -> str:
@@ -5299,7 +5312,9 @@ def reload_ai_proxy(
         resilient_transport=True,
         mainland_dns=True,
         strict_privacy=effective_strict_privacy,
-        **proxy_routing.ssh_config_options(ssh_name, old_config, routing_preferences),
+        **proxy_routing.ssh_config_options(
+            ssh_name, old_config, routing_preferences, allow_route_change=_explicit_route_edit,
+        ),
     )
     if _config_snapshot is not None:
         _config_snapshot.update(old_config=old_config, new_config=new_config, client=client, config_path=config_path)
@@ -5553,6 +5568,10 @@ def _reload_ai_proxy_automatically_after_isolated_probe(
             if not original_config or AI_PROXY_CONFIG_MARKER not in original_config:
                 raise ValueError("未读取到可恢复的完整受管配置")
             original_routes = copy.deepcopy(proxy_routing.load_ssh_routes(ssh_name))
+            # Detect stale local intent before spending time probing candidates.
+            proxy_routing.check_ssh_route_snapshot(original_config, original_routes)
+    except proxy_routing.SSHRouteConflictError as exc:
+        return update_result(f"{ssh_name}: 已跳过自动更新，{exc}", "skipped", warning=True)
     except Exception as exc:
         return update_result(f"{ssh_name}: 无法保存自动更新前完整配置，已保留当前运行节点: {exc}",
                              "retained", retryable=True, warning=True)
@@ -5998,12 +6017,15 @@ def refresh_running_ai_proxy_from_subscription(
             if not current_node:
                 raise RuntimeError(f"{ssh_name}: 无法读取默认节点，已停止分流订阅热更新")
             snapshot = {}
-            message = reload_ai_proxy(
-                ssh_name, format_proxy_node(current_node), mixed_port,
-                persist_selection=False, routing_preferences=routes,
-                _config_snapshot=snapshot,
-                **_strict_privacy_call_kwargs(strict_privacy),
-            )
+            try:
+                message = reload_ai_proxy(
+                    ssh_name, format_proxy_node(current_node), mixed_port,
+                    persist_selection=False, routing_preferences=routes,
+                    _config_snapshot=snapshot,
+                    **_strict_privacy_call_kwargs(strict_privacy),
+                )
+            except proxy_routing.SSHRouteConflictError as exc:
+                return update_result(f"{ssh_name}: 已跳过分流热更新，{exc}", "skipped", warning=True)
             detail = str(message)
             if warnings:
                 detail += "；" + "；".join(warnings)
@@ -6146,6 +6168,11 @@ running_kernel_version=""
 running_kernel_source=""
 [ -s "$ENV_FILE" ] && grep -q "HTTP_PROXY=http://127.0.0.1:$PORT" "$ENV_FILE" 2>/dev/null && env_file=yes
 [ -x "$START_SCRIPT" ] && start_script=yes
+if [ "$start_script" = yes ] && [ -f "$START_SCRIPT" ] && [ ! -L "$START_SCRIPT" ] &&
+   grep -Fq 'API-Switcher AI proxy start' "$START_SCRIPT" 2>/dev/null &&
+   ! grep -q '^START_LOCK=' "$START_SCRIPT" 2>/dev/null; then
+  start_script=legacy_candidate
+fi
 for file in {shell_paths}; do
   [ -f "$file" ] && grep -q "# >>> API切换器 AI proxy >>>" "$file" 2>/dev/null && shell_entrypoints=$((shell_entrypoints + 1))
 done
@@ -6189,7 +6216,7 @@ printf 'installed=%s\\nrunning=%s\\npid_running=%s\\npid_managed=%s\\nport_liste
         VSCODE_SERVER_ENV_SETUP_PATHS
     )
     environment_ready = values.get("env_file") == "yes"
-    start_script_ready = values.get("start_script") == "yes"
+    start_script_ready = values.get("start_script") in {"yes", "legacy_candidate"}
     if values.get("config_owned") == "yes":
         try:
             managed_config = ssh_manager.read_remote_file(client, config_path) or ""
@@ -6279,6 +6306,7 @@ printf 'installed=%s\\nrunning=%s\\npid_running=%s\\npid_managed=%s\\nport_liste
         detail="；".join(detail_parts),
         environment_ready=environment_ready,
         start_script_ready=start_script_ready,
+        start_script_legacy_candidate=values.get("start_script") == "legacy_candidate",
         shell_entrypoints_ready=shell_entrypoints_ready,
         vscode_entrypoints_ready=vscode_entrypoints_ready,
     )
@@ -7219,7 +7247,9 @@ def _quality_checked_at_fresh(checked_at: str, cache_ttl_seconds: int) -> bool:
         return False
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
-    age = (datetime.now(timezone.utc) - timestamp.astimezone(timezone.utc)).total_seconds()
+    # Subtract aware datetimes directly. Converting a cached year-1 or
+    # year-9999 timestamp with a UTC offset can overflow the calendar.
+    age = (datetime.now(timezone.utc) - timestamp).total_seconds()
     if age < -300:
         return False
     return age <= max(0, _int_or_default(cache_ttl_seconds, PROXY_QUALITY_CACHE_TTL_SECONDS))
@@ -9029,6 +9059,33 @@ if [ -z "$BIN" ]; then
   echo "mihomo/clash-meta/clash not found" >&2
   exit 1
 fi
+# SSH shells and VS Code Server can source the startup hook concurrently.
+# Serialize the entire PID check, launch and readiness check. Only the
+# launcher owns the lock; the long-lived daemon must not inherit fd 9.
+mkdir -p "$APP_DIR"
+START_LOCK="$APP_DIR/ai-proxy.start.lock"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>>"$START_LOCK"
+  # BusyBox flock supports -n but may not implement util-linux's -w.
+  try_start_lock() {{ flock -n 9; }}
+else
+  # Minimal systems without flock. Never take over a competing launch.
+  START_LOCK="$START_LOCK.d"
+  try_start_lock() {{
+    mkdir "$START_LOCK" 2>/dev/null || return 1
+    trap 'rmdir "$START_LOCK" 2>/dev/null || true' EXIT
+    trap 'exit 8' HUP INT TERM
+  }}
+fi
+attempts=0
+until try_start_lock; do
+  if [ "$attempts" -ge 20 ]; then
+    echo "managed proxy startup lock busy; check $START_LOCK" >&2
+    exit 8
+  fi
+  attempts=$((attempts + 1))
+  sleep 1
+done
 pid_managed() {{
   pid="$1"
   if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
@@ -9067,7 +9124,7 @@ if [ -f "$PID_FILE" ]; then
           kill -0 "$old_pid" 2>/dev/null || break
           sleep 1
         done
-        if kill -0 "$old_pid" 2>/dev/null; then
+        if pid_managed "$old_pid"; then
           kill -9 "$old_pid" 2>/dev/null || true
         fi
       else
@@ -9088,7 +9145,6 @@ if port_listening; then
   echo "port $PORT is already listening before starting mihomo; please choose another port or stop the existing process" >&2
   exit 6
 fi
-mkdir -p "$APP_DIR"
 if [ -f "$LOG_FILE" ]; then
   log_size="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
   case "$log_size" in ''|*[!0-9]*) log_size=0 ;; esac
@@ -9099,10 +9155,10 @@ if [ -f "$LOG_FILE" ]; then
 fi
 printf '\\n--- API-Switcher AI proxy start %s ---\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date 2>/dev/null || true)" >>"$LOG_FILE"
 {proxy_unset}
-nohup "$BIN" -d "$CONFIG_DIR" >>"$LOG_FILE" 2>&1 &
-echo "$!" > "$PID_FILE"
+nohup "$BIN" -d "$CONFIG_DIR" 9>&- >>"$LOG_FILE" 2>&1 &
+new_pid="$!"
+echo "$new_pid" > "$PID_FILE"
 sleep 2
-new_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
 cleanup_new_process() {{
   if [ -n "$new_pid" ] && kill -0 "$new_pid" 2>/dev/null; then
     kill "$new_pid" 2>/dev/null || true
@@ -10875,6 +10931,20 @@ def _write_vscode_proxy_entrypoints(
     return written
 
 
+# The launcher generated before startup serialization. Only the header varied
+# with the remote home and port. Do not migrate user-edited or unknown versions.
+_LEGACY_LAUNCHER_BODY_SHA256 = "859d4dbcb10cf0fdf952d51d4b9ab3a6094eac088d1fa9218ec1fe81f986d157"
+
+
+def _matches_legacy_launcher(existing: str, replacement: str) -> bool:
+    header, separator, body = existing.partition("\nRESTART=")
+    return (
+        bool(separator)
+        and header == replacement.partition("\nRESTART=")[0]
+        and hashlib.sha256(body.encode("utf-8")).hexdigest() == _LEGACY_LAUNCHER_BODY_SHA256
+    )
+
+
 def _repair_remote_proxy_integrations(
     client,
     home: str,
@@ -10889,7 +10959,8 @@ def _repair_remote_proxy_integrations(
     from being restored.
     """
 
-    if status.integrations_ready:
+    inspect_launcher = status.installed and status.start_script_legacy_candidate
+    if status.integrations_ready and not inspect_launcher:
         return ""
 
     config_dir = posixpath.join(home, ".config", "mihomo")
@@ -10918,21 +10989,20 @@ def _repair_remote_proxy_integrations(
                 file_mode=0o600,
             ),
         )
-    if not status.start_script_ready:
-        attempt(
-            "启动脚本",
-            lambda: ssh_manager.write_remote_file(
-                client,
-                start_path,
-                _build_start_script(
-                    config_dir,
-                    app_dir,
-                    local_bin_dir,
-                    mixed_port,
-                ),
-                file_mode=0o700,
-            ),
-        )
+    if not status.start_script_ready or inspect_launcher:
+        launcher = _build_start_script(config_dir, app_dir, local_bin_dir, mixed_port)
+        write_launcher = not status.start_script_ready
+        if inspect_launcher:
+            try:
+                existing = ssh_manager.read_remote_file(client, start_path, max_bytes=64 * 1024)
+                write_launcher = _matches_legacy_launcher(existing or "", launcher)
+            except Exception as exc:
+                errors.append(f"未能核对旧启动脚本，已保留原文件 ({type(exc).__name__})")
+        if write_launcher:
+            attempt(
+                "启动脚本",
+                lambda: ssh_manager.write_remote_file(client, start_path, launcher, file_mode=0o700),
+            )
     if not status.shell_entrypoints_ready:
         attempt(
             "shell 入口",

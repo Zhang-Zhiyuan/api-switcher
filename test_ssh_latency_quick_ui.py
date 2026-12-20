@@ -128,6 +128,76 @@ def test_finished_batch_with_unreachable_nodes_has_clear_completion_feedback(mon
     assert obj.toasts[-1] == {"severity": "warning", "title": "快测已结束"}
 
 
+@pytest.mark.parametrize("second_source,expected", [
+    ("failed", "可连 2，失败 2，取消 0，未完成 0"),
+    ("missing", "可连 2，失败 0，取消 0，未完成 2"),
+    ("cancelled", "可连 2，失败 0，取消 2，未完成 0"),
+    ("success", "可连 4，失败 0，取消 0，未完成 0"),
+])
+def test_multi_server_completion_counts_each_source_even_when_all_nodes_have_a_success(
+    monkeypatch, second_source, expected,
+):
+    obj = view(monkeypatch, servers=("a", "b"))
+
+    def measure(name, items, **kwargs):
+        if name == "b" and second_source == "missing":
+            return {}
+        values = [result(item, ok=name == "a" or second_source == "success",
+                         cancelled=name == "b" and second_source == "cancelled") for item in items]
+        return {value.node_key: value for value in values}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", measure)
+    obj._measure_proxy_subscription_latencies()
+    complete(obj)
+    assert len(obj._proxy_latency_results) == 2
+    assert all(value.ok for value in obj._proxy_latency_results.values())
+    assert expected in obj.messages[-1]
+    assert "2 台 × 2 个节点" in obj.messages[-1]
+    severity = "success" if second_source == "success" else "warning"
+    assert obj.severities[-1] == obj.toasts[-1]["severity"] == severity
+
+
+def test_invalid_latency_is_incomplete_in_both_rows_and_summary(monkeypatch):
+    obj = view(monkeypatch)
+
+    def measure(name, items, **kwargs):
+        keys = [remote_proxy.proxy_subscription_node_key(item) for item in items]
+        return {key: remote_proxy.ProxyNodeLatencyResult(key, True, latency_ms=0) for key in keys}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", measure)
+    obj._measure_proxy_subscription_latencies()
+    complete(obj)
+    assert "可连 0，失败 0，取消 0，未完成 2" in obj.messages[-1]
+    assert all(value.incomplete for value in obj._proxy_latency_results.values())
+    assert obj.severities[-1] == "warning"
+
+
+def test_streamed_results_and_fallbacks_report_each_source_node_only_once(monkeypatch):
+    obj = view(monkeypatch)
+    progress = []
+    nodes = [node(i) for i in range(256)]
+
+    def measure(name, items, **kwargs):
+        values = [result(item) for item in items]
+        for completed, value in enumerate(values[:-1], 1):
+            kwargs["progress_callback"](completed, len(items), value)
+        if name == "b":
+            raise TimeoutError("synthetic timeout")
+        return {value.node_key: value for value in values}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", measure)
+    measured = obj._measure_proxy_nodes_for_servers(
+        ["a", "b"], nodes, quick=True, progress_callback=lambda *args: progress.append(args),
+    )
+    for source in ("a", "b"):
+        reports = [(done, total, value) for name, done, total, value in progress if name == source]
+        expected = measured["results"][source]
+        assert len(expected) == len(nodes)
+        assert reports == [(i, len(nodes), value) for i, value in enumerate(expected.values(), 1)]
+    last = remote_proxy.proxy_subscription_node_key(nodes[-1])
+    assert measured["results"]["a"][last].ok and measured["results"]["b"][last].incomplete
+
+
 def test_default_server_helper_keeps_legacy_probe_settings(monkeypatch):
     obj = view(monkeypatch)
     calls = []
@@ -169,6 +239,36 @@ def test_cancel_after_partial_batch_keeps_completed_terminal_result(monkeypatch)
     assert sum(remote_proxy.proxy_node_latency_ok(value) for value in values) == 1
     assert sum(remote_proxy.proxy_node_latency_cancelled(value) for value in values) == 1
     assert "可连 1，失败 0，取消 1" in obj.messages[-1]
+
+
+def test_late_cancel_after_all_servers_finished_is_not_a_cancelled_result(monkeypatch):
+    obj = view(monkeypatch, servers=("a", "b"))
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server",
+                        lambda _name, items, **kwargs: {value.node_key: value for value in map(result, items)})
+    obj._measure_proxy_subscription_latencies()
+    worker, done = obj.tasks.pop()
+    payload = worker()
+    obj._cancel_proxy_subscription_quality()
+    done({"ok": True, "result": payload})
+    assert "可连 4，失败 0，取消 0" in obj.messages[-1]
+    assert obj.toasts[-1] == {"severity": "success", "title": "快测已结束"}
+
+
+def test_returned_map_cannot_reassign_keys_or_drop_streamed_measurements(monkeypatch):
+    obj = view(monkeypatch, servers=("a", "b"))
+    first, second = map(result, obj._proxy_subscription_nodes)
+
+    def measure(name, items, **kwargs):
+        if name == "a":
+            kwargs["progress_callback"](1, 2, first)
+            return {first.node_key: result(items[0], cancelled=True), second.node_key: first}
+        return {first.node_key: None, second.node_key: second}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", measure)
+    obj._measure_proxy_subscription_latencies()
+    complete(obj)
+    assert "可连 2，失败 0，取消 0，未完成 2" in obj.messages[-1]
+    assert all(value.ok and "1/2 可用" in value.detail for value in obj._proxy_latency_results.values())
 
 
 def test_remote_failure_preserves_streamed_success_and_fills_missing(monkeypatch):
@@ -268,6 +368,14 @@ def test_busy_cancel_button_switches_between_latency_and_quality_events(monkeypa
 
 def test_progress_waits_for_every_server_before_painting_failure(monkeypatch):
     obj = view(monkeypatch, servers=("a", "b"))
+    aggregate = obj._aggregate_proxy_latency_results
+    recomputed = []
+
+    def track(values, count, items):
+        recomputed.extend(items)
+        return aggregate(values, count, items)
+
+    obj._aggregate_proxy_latency_results = track
     obj._measure_proxy_subscription_latencies()
     progress = obj._proxy_latency_progress
     key = result(obj._proxy_subscription_nodes[0]).node_key
@@ -278,6 +386,14 @@ def test_progress_waits_for_every_server_before_painting_failure(monkeypatch):
     progress._flush(force=True)
     assert obj._proxy_latency_results[key].ok
     assert len(obj._proxy_latency_results) == 1
+    # A partial report for another node must not repaint or re-date the first.
+    first = obj._proxy_latency_results[key]
+    other = result(obj._proxy_subscription_nodes[1])
+    progress.update(("b", other.node_key), other)
+    progress._flush(force=True)
+    assert len(obj.renders) == 1 and obj._proxy_latency_results[key] is first
+    assert recomputed == obj._proxy_subscription_nodes[:1]
+    assert "3/4" in obj.messages[-1]
     progress.close()
 
 
@@ -304,6 +420,48 @@ def test_queued_progress_and_completion_cannot_restore_old_context(monkeypatch, 
         assert not obj._proxy_latency_results
     else:
         progress.close()
+
+
+def test_server_round_trip_discards_inflight_progress_and_final_snapshot(monkeypatch):
+    obj = view(monkeypatch, servers=("a", "b"))
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server",
+                        lambda _name, items, **kwargs: {value.node_key: value for value in map(result, items)})
+    obj._measure_proxy_subscription_latencies()
+    value = result(obj._proxy_subscription_nodes[0])
+    for name in ("a", "b"):
+        obj._proxy_latency_progress.update((name, value.node_key), value)
+    for names in (["b"], ["a", "b"]):
+        obj._selected_server_names = set(names)
+        obj._sync_proxy_latency_target_context(names)
+    obj.callbacks.pop(0)()
+    assert not obj.renders and not obj._proxy_latency_results
+    complete(obj)
+    assert not obj.renders and not obj._proxy_latency_results
+    assert "目标服务器已变化" in obj.messages[-1]
+    assert obj._proxy_latency_cancel_event is None and obj._proxy_latency_progress is None
+
+
+def test_superseded_completion_does_not_touch_replacement_task(monkeypatch):
+    obj = view(monkeypatch)
+    obj._measure_proxy_subscription_latencies()
+    _, done = obj.tasks.pop()
+    obj._proxy_latency_cancel_event = threading.Event()
+    obj._proxy_latency_progress = object()
+    obj._proxy_quality_cancel_button.configure(state="normal")
+    done({"ok": True, "result": {"results": {}}})
+    assert not obj.renders and not obj.messages and not obj._proxy_latency_results
+    assert obj._proxy_quality_cancel_button.options["state"] == "normal"
+
+
+def test_unrequested_server_cannot_supply_missing_verdict(monkeypatch):
+    obj = view(monkeypatch, servers=("a", "b"))
+    obj._measure_proxy_subscription_latencies()
+    _, done = obj.tasks.pop()
+    foreign = {value.node_key: value for value in map(result, obj._proxy_subscription_nodes)}
+    done({"ok": True, "result": {"results": {"a": {}, "other": foreign}}})
+    assert len(obj._proxy_latency_results) == 2
+    assert all(value.incomplete for value in obj._proxy_latency_results.values())
+    assert "可连 0，失败 0，取消 0，未完成 4" in obj.messages[-1]
 
 
 def test_aggregate_partial_cancel_does_not_become_global_failure(monkeypatch):

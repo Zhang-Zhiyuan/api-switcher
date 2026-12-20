@@ -50,6 +50,18 @@ def _latency_transition_at(result, now):
     return expires if expires > now else None
 
 
+def _result_stamp(result):
+    # Live results are frozen objects retained by the row metadata. Persisted
+    # results are mutable dictionaries of scalars and source lists. Include the
+    # value type so a malformed flag (e.g. 1 instead of True) invalidates a row.
+    if isinstance(result, dict):
+        # A new but equal dictionary must also replace the old reference.
+        # Its former owner may continue mutating that old object.
+        return id(result), tuple((key, type(value), tuple(value) if isinstance(value, list) else value)
+                                 for key, value in result.items())
+    return id(result)
+
+
 class ProxyNodePicker(ctk.CTkFrame):
     """Searchable, scrollable picker for large proxy subscriptions."""
 
@@ -64,7 +76,9 @@ class ProxyNodePicker(ctk.CTkFrame):
     TEARDOWN_BATCH_DELAY_MS = 8
     SCROLL_IDLE_RENDER_MS = 520
     SEARCH_RENDER_DELAY_MS = 220
-    PAGE_SIZE = 120
+    # Each row is a tree of native windows. Keep high-DPI scroll/reflow cost
+    # bounded even with long names, and let users jump directly between pages.
+    PAGE_SIZE = 40
 
     def __init__(self, master, on_select=None, on_scope_change=None, on_group_quality=None, **kwargs):
         super().__init__(master, fg_color="transparent", **kwargs)
@@ -266,16 +280,20 @@ class ProxyNodePicker(ctk.CTkFrame):
             self._page_bar, text="上一页", width=64, **button_style("secondary", compact=True),
         )
         self._previous_page_button.grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self._page_picker = ctk.CTkComboBox(
+            self._page_bar, width=128, state="readonly", values=[], **combo_style(),
+        )
+        self._page_picker.grid(row=0, column=1)
         self._page_label = ctk.CTkLabel(
             self._page_bar, text="", font=font(11), text_color=COLORS["muted_soft"],
             anchor="center", justify="center",
         )
-        self._page_label.grid(row=0, column=1, sticky="ew")
+        self._page_label.grid(row=1, column=0, columnspan=3, sticky="ew")
         self._next_page_button = ctk.CTkButton(
             self._page_bar, text="下一页", width=64, **button_style("secondary", compact=True),
         )
         self._next_page_button.grid(row=0, column=2, sticky="e", padx=(6, 0))
-        bind_wraplength(self._page_bar, self._page_label, padding=152)
+        bind_wraplength(self._page_bar, self._page_label, padding=8)
         self.bind("<Configure>", self._schedule_responsive_layout, add="+")
         self._schedule_responsive_layout(delay_ms=0)
 
@@ -571,6 +589,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         pages = max(1, (count + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
         if count <= self.PAGE_SIZE:
             bar.pack_forget()
+            return
         else:
             # CTkScrollableFrame.pack delegates to its outer frame. Its inner
             # content frame is a canvas child, not a sibling pack anchor.
@@ -578,10 +597,20 @@ class ProxyNodePicker(ctk.CTkFrame):
             bar.pack(fill="x", pady=(0, 5), before=list_host)
         start, end = page * self.PAGE_SIZE + 1, min(count, (page + 1) * self.PAGE_SIZE)
         self._page_label.configure(
-            text=f"第 {page + 1}/{pages} 页 · 显示 {start if count else 0}–{end} / {count}\n翻页不改变勾选/检测范围",
+            text=f"显示 {start}–{end} / {count} · 翻页不改变勾选/检测范围",
         )
         token = (self.__dict__.get("_node_scope_generation", 0), self._render_generation, self._page_filter_state())
         enabled = self.__dict__.get("_enabled", True)
+        if self.__dict__.get("_page_choices_count") != pages:
+            self._page_choices_count = pages
+            self._page_choices = {f"第 {i + 1}/{pages} 页": i for i in range(pages)}
+            self._page_picker.configure(values=list(self._page_choices))
+        choices = self._page_choices
+        self._page_picker.configure(
+            state="readonly" if enabled else "disabled",
+            command=lambda value: self._show_node_page(choices.get(value, page), token),
+        )
+        self._page_picker.set(f"第 {page + 1}/{pages} 页")
         self._previous_page_button.configure(
             state="normal" if enabled and page > 0 else "disabled",
             command=lambda: self._show_node_page(page - 1, token),
@@ -615,23 +644,17 @@ class ProxyNodePicker(ctk.CTkFrame):
                 self.after_cancel(pending_render)
             except Exception:
                 pass
-        self._cancel_incremental_render()
         if not is_active_tab(self):
+            self._cancel_incremental_render()
             self._render_deferred = True
             self._render_plan_pending = False
             self._update_summary_label()
             return
         self._render_deferred = False
-        self._render_generation += 1
-        generation = self._render_generation
-        self._render_plan_pending = True
         if not self._list_frame:
+            self._cancel_incremental_render()
             self._render_plan_pending = False
             return
-        try:
-            old_roots = tuple(self._list_frame.winfo_children())
-        except Exception:
-            old_roots = ()
 
         matches = self._filtered_nodes()
         self._last_match_count = len(matches)
@@ -639,13 +662,25 @@ class ProxyNodePicker(ctk.CTkFrame):
         quality_count = int(self._summary_counts.get("quality") or 0)
         visible = self._page_nodes(matches)
         self._last_visible_count = len(visible)
-        self._update_page_controls()
-
-        self._update_summary_label(match_count=len(matches), visible_count=len(visible))
-        self._update_scope_label()
-
         empty_message = None if visible else self._empty_message(total, quality_count)
         signature = self._view_signature(visible, empty_message)
+        # Repeated progress notifications can arrive faster than Tk can build
+        # a page. Let an identical in-flight plan finish instead of tearing
+        # down its partial rows and starting again at the first node.
+        continuing = (
+            self._render_plan_pending and self._render_batch_after_id is not None
+            and signature is not None and signature == self._pending_render_signature
+        )
+        if not continuing:
+            self._cancel_incremental_render()
+            self._render_generation += 1
+        generation = self._render_generation
+        self._update_page_controls()
+        self._update_scope_label()
+        if continuing:
+            self._update_summary_label(match_count=len(matches), visible_count=len(visible))
+            self._emit_scope_change()
+            return
         if signature is not None and signature == getattr(self, "_rendered_signature", None):
             # Only completed generations can be reused. Keep scroll position
             # and row controls when repeated refreshes produce the same view.
@@ -657,6 +692,8 @@ class ProxyNodePicker(ctk.CTkFrame):
         # pack order below, not a half-finished signature, is authoritative.
         previous_signature = (getattr(self, "_rendered_signature", None)
                               or getattr(self, "_pending_render_signature", None))
+        self._render_plan_pending = True
+        self._update_summary_label(match_count=len(matches), visible_count=len(visible))
         self._rendered_signature = None
         self._pending_render_signature = signature
         if self._reuse_rendered_rows(previous_signature, signature, visible, generation):
@@ -664,7 +701,15 @@ class ProxyNodePicker(ctk.CTkFrame):
             return
         render_plan = self._build_render_plan(visible) if visible else []
         self._emit_scope_change()
+        try:
+            old_roots = tuple(self._list_frame.winfo_children())
+        except Exception:
+            old_roots = ()
         if old_roots:
+            # A rapid A -> B -> A page change can interrupt destruction after
+            # just one row. None of the outgoing rows is safe to reuse then.
+            self._row_cache = {}
+            self._header_cache = {}
             self._schedule_teardown_batch(generation, old_roots, render_plan, empty_message)
         else:
             self._schedule_render_plan(generation, render_plan, empty_message)
@@ -704,10 +749,9 @@ class ProxyNodePicker(ctk.CTkFrame):
     def _reuse_rendered_rows(self, previous, current, visible, generation: int) -> bool:
         """Reuse existing controls across filters and latency/quality updates.
 
-        The cache is bounded by the current subscription, never by search
-        history. A changed node scope or missing rows takes the normal teardown
-        path. An interrupted filter can resume from the actual packed widgets,
-        without treating a half-finished layout as a completed view.
+        A page turn can repaint existing native controls for different keys.
+        Keep rows for overlapping matches, and reuse only off-page slots.
+        Subscriptions with changed membership still take the teardown path.
         """
         if previous is None or current is None:
             return False
@@ -719,15 +763,27 @@ class ProxyNodePicker(ctk.CTkFrame):
             return False
         rows = getattr(self, "_row_cache", {})
         headers = getattr(self, "_header_cache", {})
-        if any(self._node_key(item) not in rows or self._node_region(item) not in headers for item in visible):
-            return False
-        if not rows:
+        if not rows or len(visible) > len(rows):
             return False
 
         groups = self._group_visible_nodes(visible)
+        keys = [self._node_key(item) for _, items in groups for item in items]
+        missing = [key for key in keys if key not in rows]
+        if missing:
+            # Use the order of the actual widgets to avoid moving 40 native
+            # rows when both pages are disjoint. Commands for the outgoing
+            # keys become inert immediately, before the first paint batch.
+            wanted_keys = set(keys)
+            spare = {value["row"]: key for key, value in rows.items() if key not in wanted_keys}
+            available = [spare.pop(row) for row in self._list_frame.pack_slaves() if row in spare]
+            available.extend(spare.values())
+            for old_key, key in zip(available, missing):
+                rows[key] = rows.pop(old_key)
+
         desired = []
         for region, items in groups:
-            desired.append((headers[region]["frame"], {"fill": "x", "padx": 5, "pady": (6, 0)}))
+            if region in headers:
+                desired.append((headers[region]["frame"], {"fill": "x", "padx": 5, "pady": (6, 0)}))
             desired.extend((rows[self._node_key(item)]["row"], {"fill": "x", "padx": 5, "pady": (4, 0)}) for item in items)
         if not visible and self._empty_label is not None:
             desired.append((self._empty_label, {"fill": "x", "padx": 12, "pady": 16}))
@@ -747,17 +803,24 @@ class ProxyNodePicker(ctk.CTkFrame):
                 options = {**options, "before": order[index]}
             plan.append(("place_cached", widget, options))
             order.insert(index, widget)
-        self._visible_group_headers = [headers[region] for region, _items in groups]
+        self._visible_group_headers = [headers[region] for region, _items in groups if region in headers]
         self._visible_checkboxes = {}
         self._visible_node_rows = {}
-        for region, items in groups:
-            plan.append(("reuse_header", region, False))
+        # The signature already holds the complete presentation of each row.
+        # Grouping can reorder a page, so look up by node key, not position.
+        presentations = {row[0]: row for row in current[2]}
+        for position, (region, items) in enumerate(groups):
+            if region in headers:
+                plan.append(("reuse_header", region, False))
+            else:
+                first_row = rows[self._node_key(items[0])]["row"]
+                plan.append(("insert_header", region, (position, first_row)))
             for item in items:
                 key = self._node_key(item)
                 cached = rows[key]
                 self._visible_checkboxes[key] = (cached["checkbox"], cached["variable"])
                 self._visible_node_rows[key] = (cached["row"], cached["button"])
-                presentation = self._row_presentation(item)
+                presentation = presentations[key]
                 if (cached["presentation"] != presentation or cached["enabled"] != self._enabled
                         or cached["selected"] != (key == self._selected_key)
                         or bool(cached["variable"].get()) != (key in self._checked_keys)):
@@ -923,17 +986,20 @@ class ProxyNodePicker(ctk.CTkFrame):
             self._render_plan_pending = False
             self._update_summary_label(match_count=self._last_match_count, visible_count=self._last_visible_count)
             return
+        def resume():
+            self._render_plan_batch(generation, render_plan, end_index)
+
         try:
-            self._render_batch_after_id = self.after(
-                self.RENDER_BATCH_DELAY_MS,
-                lambda: self._render_plan_batch(generation, render_plan, end_index),
-            )
+            if not created and render_plan[end_index][0] == "reuse_row":
+                self._render_batch_after_id = self._schedule_idle_batch("_render_batch_after_id", resume)
+            else:
+                self._render_batch_after_id = self.after(self.RENDER_BATCH_DELAY_MS, resume)
         except Exception:
             self._render_batch_after_id = None
             self._finish_render_plan_synchronously(generation, render_plan, end_index)
 
     def _schedule_idle_batch(self, slot: str, callback):
-        """Schedule cheap checkbox paint without a timer tick per small batch.
+        """Schedule cached paint without a timer tick per small batch.
 
         Idle only queues a normal timer callback. Running widget creation in
         the idle handler itself could be reentered by update_idletasks() and
@@ -961,6 +1027,9 @@ class ProxyNodePicker(ctk.CTkFrame):
             payload.pack(**extra)
         elif kind == "header":
             self._render_group_header(payload, extra)
+        elif kind == "insert_header":
+            position, first_row = extra
+            self._render_group_header(payload, None, before=first_row, position=position)
         elif kind == "row":
             self._render_row(payload)
         elif kind == "reuse_row":
@@ -1009,7 +1078,7 @@ class ProxyNodePicker(ctk.CTkFrame):
             render_plan.extend(("row", item, None) for item in group_items)
         return render_plan
 
-    def _render_group_header(self, region: str, items):
+    def _render_group_header(self, region: str, items, *, before=None, position=None):
         scope = self.__dict__.get("_node_scope_generation", 0)
         group_items = self.group_items(region)
         metas = [self._metadata_for(item) for item in group_items]
@@ -1018,7 +1087,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         ok_count = sum(1 for meta in metas if meta.get("latency_ok"))
         high_count = sum(1 for meta in metas if meta.get("quality_ai_ok"))
         header = ctk.CTkFrame(self._list_frame, fg_color=COLORS["surface_alt"], corner_radius=6)
-        header.pack(fill="x", padx=5, pady=(6, 0))
+        header.pack(fill="x", padx=5, pady=(6, 0), before=before)
         header.grid_columnconfigure(0, weight=1)
         label = ctk.CTkLabel(
             header,
@@ -1040,7 +1109,19 @@ class ProxyNodePicker(ctk.CTkFrame):
             "high": high_count,
             "quality": None,
         }
-        self._visible_group_headers.append(header_entry)
+        if position is None:
+            self._visible_group_headers.append(header_entry)
+        else:
+            self._visible_group_headers.insert(position, header_entry)
+
+        def check_quality():
+            if header_entry in self._visible_group_headers:
+                self._emit_group_quality(region, scope=scope)
+
+        def toggle_group():
+            if header_entry in self._visible_group_headers:
+                self._toggle_group_checked(header_entry["keys"], scope=scope)
+
         action_column = 1
         if self._on_group_quality:
             quality_button = ctk.CTkButton(
@@ -1048,7 +1129,7 @@ class ProxyNodePicker(ctk.CTkFrame):
                 text="检测家宽",
                 width=78,
                 state="normal" if self._enabled else "disabled",
-                command=lambda group_region=region, scope=scope: self._emit_group_quality(group_region, scope=scope),
+                command=check_quality,
                 **button_style("accent", compact=True),
             )
             quality_button.grid(row=0, column=action_column, sticky="e", padx=(0, 6), pady=5)
@@ -1059,7 +1140,7 @@ class ProxyNodePicker(ctk.CTkFrame):
             text="取消全选" if keys and checked == len(keys) else "全选本组",
             width=72,
             state="normal" if self._enabled else "disabled",
-            command=lambda group_keys=tuple(keys), scope=scope: self._toggle_group_checked(group_keys, scope=scope),
+            command=toggle_group,
             **button_style("secondary", compact=True),
         )
         toggle_button.grid(row=0, column=action_column, sticky="e", padx=(0, 6), pady=5)
@@ -1111,8 +1192,22 @@ class ProxyNodePicker(ctk.CTkFrame):
             # display value must not prevent all the other rows from loading.
             return None
 
-    def _render_row(self, item):
+    def _row_commands(self, key, variable):
+        """A queued click belongs only to the row that displayed that key."""
         scope = self.__dict__.get("_node_scope_generation", 0)
+        binding = object()
+
+        def select():
+            if key in self._visible_node_rows and self._row_cache.get(key, {}).get("binding") is binding:
+                self._select(key, scope=scope)
+
+        def toggle():
+            if key in self._visible_checkboxes and self._row_cache.get(key, {}).get("binding") is binding:
+                self._toggle_checkbox_from_control(key, variable, scope=scope)
+
+        return binding, select, toggle
+
+    def _render_row(self, item):
         node_key, title, meta_text, latency_label, latency_color, quality_badge, quality_color = self._row_presentation(item)
         selected = node_key == self._selected_key
 
@@ -1125,6 +1220,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         row.grid_columnconfigure(2, weight=1)
 
         checked_var = ctk.BooleanVar(value=node_key in self._checked_keys)
+        binding, select, toggle = self._row_commands(node_key, checked_var)
         checkbox = ctk.CTkCheckBox(
             row,
             text="",
@@ -1133,7 +1229,7 @@ class ProxyNodePicker(ctk.CTkFrame):
             checkbox_height=16,
             variable=checked_var,
             state="normal" if self._enabled else "disabled",
-            command=lambda key=node_key, var=checked_var, scope=scope: self._toggle_checkbox_from_control(key, var, scope=scope),
+            command=toggle,
             text_color=COLORS["muted"],
             font=font(11),
         )
@@ -1145,7 +1241,7 @@ class ProxyNodePicker(ctk.CTkFrame):
             text="已选" if selected else "选择",
             width=50,
             state="normal" if self._enabled else "disabled",
-            command=lambda key=node_key, scope=scope: self._select(key, scope=scope),
+            command=select,
             **button_style("primary" if selected else "secondary", compact=True),
         )
         select_button.grid(row=0, column=1, rowspan=2, sticky="w", padx=(3, 7), pady=6)
@@ -1194,6 +1290,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         quality_widget.grid(row=0, column=4, rowspan=2, sticky="e", padx=(0, 8))
         self._row_cache[node_key] = {
             "row": row, "button": select_button, "checkbox": checkbox, "variable": checked_var,
+            "binding": binding,
             "labels": (title_label, meta_label, latency_widget, quality_widget),
             "presentation": (node_key, title, meta_text, latency_label, latency_color, quality_badge, quality_color),
             "selected": selected, "enabled": self._enabled,
@@ -1274,6 +1371,11 @@ class ProxyNodePicker(ctk.CTkFrame):
         checked = key in self._checked_keys
         if bool(cached["variable"].get()) != checked:
             cached["variable"].set(checked)
+        if previous[0] != key:
+            binding, select, toggle = self._row_commands(key, cached["variable"])
+            cached["button"].configure(command=select)
+            cached["checkbox"].configure(command=toggle)
+            cached["binding"] = binding
         cached.update(presentation=presentation, selected=selected, enabled=self._enabled)
         if relayout:
             cached["row"].pack(fill="x", padx=5, pady=(4, 0))
@@ -1724,6 +1826,8 @@ class ProxyNodePicker(ctk.CTkFrame):
     def _build_node_metadata(self):
         now = time.time()
         next_expiry = None
+        checked = self.__dict__.get("_metadata_checked_at")
+        previous = self.__dict__.get("_node_meta", {}) if checked is not None and now >= checked else {}
         self._node_meta = {}
         counts = {
             "ok": 0,
@@ -1736,7 +1840,15 @@ class ProxyNodePicker(ctk.CTkFrame):
             "cached_quality": 0,
         }
         for item in self._nodes:
-            meta = self._build_item_metadata(item)
+            # A progress notification may re-sort the whole subscription
+            # while only a few results changed. Retain at most one generation.
+            stamp = self._metadata_stamp(item)
+            meta = previous.get(id(item)) if stamp is not None else None
+            if (meta is None or meta.get("stamp") != stamp
+                    or (meta["transition"] is not None and now >= meta["transition"])):
+                meta = self._build_item_metadata(item)
+                meta["stamp"] = stamp
+                meta["transition"] = _latency_transition_at(meta.get("latency"), now)
             self._node_meta[id(item)] = meta
             if meta.get("latency_ok"):
                 counts["ok"] += 1
@@ -1748,7 +1860,7 @@ class ProxyNodePicker(ctk.CTkFrame):
                 counts["incomplete"] += 1
             if meta.get("latency_expired"):
                 counts["expired"] += 1
-            transition = _latency_transition_at(meta.get("latency"), now)
+            transition = meta["transition"]
             if transition is not None and (next_expiry is None or transition < next_expiry):
                 next_expiry = transition
             if meta.get("quality_measured"):
@@ -1778,6 +1890,19 @@ class ProxyNodePicker(ctk.CTkFrame):
     def _invalidate_filter_cache(self):
         self._filter_cache_key = None
         self._filter_cache_nodes = ()
+
+    def _metadata_stamp(self, item):
+        # Only parsed subscription items have an already validated key and
+        # region. Ad-hoc entries must still be normalized on each refresh.
+        key = getattr(item, "node_key", "")
+        region = getattr(item, "region", "")
+        if not key or not region:
+            return None
+        node = item.node
+        return (
+            key, region, item.index, node.get("name"), node.get("type"), node.get("server"),
+            _result_stamp(self._latency_results.get(key)), _result_stamp(self._quality_results.get(key)),
+        )
 
     def _build_item_metadata(self, item) -> dict:
         node = item.node

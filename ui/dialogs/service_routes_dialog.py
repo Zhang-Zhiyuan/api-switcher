@@ -859,12 +859,14 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         key = draft["service_node_bindings"].get(service, "")
         pool = draft.get("service_node_pools", {}).get(service, [])
         node_label = self._node_reverse_cache[profile_id].get(key, MISSING_NODE)
+        row["info"]["enabled"] = bool(row["enabled"].get())
+        description = route_description(row["info"], draft, self._catalog)
+        if profile_id and not key and not pool and profile_id in self._mapping_profiles:
+            node_label = description["node"]
         row["nodes"] = nodes
         row["node"].set("无需代理节点" if mode == "direct" else
                         f"自选 {len(pool)} 个候选 · 自动切换" if pool else node_label if profile_id else label)
         _configure_changed(row["node"], state="normal" if active and profile_id and not self._busy else "disabled", text_color_disabled=COLORS["muted"])
-        row["info"]["enabled"] = bool(row["enabled"].get())
-        description = route_description(row["info"], draft, self._catalog)
         row["description"] = description
         dirty = self._row_changed(service)
         state = "自定义目标共用设置" if service == "custom" else ("专用线路" if active else "沿用代理范围")
@@ -1065,7 +1067,7 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         if profile is None:
             self._status.configure(text="请先为该目标选择一个有效订阅；默认线路不单独指定节点。", text_color=COLORS["warning"])
             return
-        from ui.dialogs.route_selection_dialogs import RouteNodeDialog
+        from ui.dialogs.route_selection_dialogs import RouteNodeDialog, node_picker_options
 
         # Use the same collision-safe labels as the row; apply by stable key.
         nodes = [{"key": key, "label": label} for label, key in self._node_values(profile_id).items() if key]
@@ -1075,8 +1077,7 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
             selected_keys=self._drafts[scope].get("service_node_pools", {}).get(service, []),
             on_select=lambda key: self._accept_node_choice(scope, service, profile_id, key),
             on_select_pool=lambda keys: self._accept_node_pool(scope, service, profile_id, keys),
-            auto_route_usable=profile.get("auto_route_usable", True),
-            auto_route_candidate_count=profile.get("auto_route_candidate_count"),
+            **node_picker_options(profile, [service]),
         )
 
     def _accept_node_choice(self, scope, service, profile_id, key):

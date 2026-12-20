@@ -8109,7 +8109,18 @@ def test_local_proxy_preference_setters_parse_string_booleans(monkeypatch, tmp_p
     assert enabled["enabled"] is True
 
 
-def test_local_proxy_auto_start_uses_last_saved_node(monkeypatch, tmp_path):
+@pytest.fixture
+def no_external_proxy(monkeypatch, tmp_path):
+    monkeypatch.setattr(local_proxy, "LOCAL_PROXY_DIR", tmp_path)
+    monkeypatch.setattr(local_proxy.vscode_parser, "read_vscode_settings", lambda: {})
+    monkeypatch.setattr(local_proxy.vscode_parser, "write_vscode_settings", lambda *_: pytest.fail("editor mutation"))
+    monkeypatch.setattr(local_proxy, "_read_windows_system_proxy_values", lambda: {})
+    monkeypatch.setattr(local_proxy.persistent_env, "_local_user_env_value_strict", lambda _name: None)
+    for name in remote_proxy.PROXY_ENV_KEYS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_local_proxy_auto_start_uses_last_saved_node(monkeypatch, tmp_path, no_external_proxy):
     monkeypatch.setattr(local_proxy, "LOCAL_PROXY_CONFIG_DIR", tmp_path / "mihomo")
     monkeypatch.setattr(local_proxy, "LOCAL_PROXY_BIN_DIR", tmp_path / "bin")
     monkeypatch.setattr(local_proxy, "LOCAL_PROXY_STATE_PATH", tmp_path / "state.json")
@@ -8138,7 +8149,7 @@ def test_local_proxy_auto_start_uses_last_saved_node(monkeypatch, tmp_path):
     assert "saved.example.com" in starts[0]
 
 
-def test_local_proxy_startup_node_can_be_saved_from_current_node(monkeypatch, tmp_path):
+def test_local_proxy_startup_node_can_be_saved_from_current_node(monkeypatch, tmp_path, no_external_proxy):
     monkeypatch.setattr(local_proxy, "LOCAL_PROXY_CONFIG_DIR", tmp_path / "mihomo")
     monkeypatch.setattr(local_proxy, "LOCAL_PROXY_BIN_DIR", tmp_path / "bin")
     monkeypatch.setattr(local_proxy, "LOCAL_PROXY_STATE_PATH", tmp_path / "state.json")
@@ -8208,7 +8219,7 @@ def test_local_proxy_auto_start_skips_when_managed_proxy_is_alive(monkeypatch, t
     assert "17898" in message
 
 
-def test_local_proxy_auto_start_preserves_existing_verified_fallback_pool(monkeypatch, tmp_path):
+def test_local_proxy_auto_start_preserves_existing_verified_fallback_pool(monkeypatch, tmp_path, no_external_proxy):
     monkeypatch.setattr(local_proxy, "LOCAL_PROXY_STATE_PATH", tmp_path / "state.json")
     monkeypatch.setattr(local_proxy, "LOCAL_PROXY_PREFS_PATH", tmp_path / "preferences.json")
     monkeypatch.setattr(local_proxy.os, "name", "nt", raising=False)
@@ -8236,7 +8247,7 @@ def test_local_proxy_auto_start_preserves_existing_verified_fallback_pool(monkey
     assert starts[0][1]["fallback_nodes"] == (fallback,)
 
 
-def test_local_proxy_auto_start_recovers_collapsed_pool_from_linked_cache(monkeypatch, tmp_path):
+def test_local_proxy_auto_start_recovers_collapsed_pool_from_linked_cache(monkeypatch, tmp_path, no_external_proxy):
     monkeypatch.setattr(local_proxy, "LOCAL_PROXY_STATE_PATH", tmp_path / "state.json")
     monkeypatch.setattr(local_proxy, "LOCAL_PROXY_PREFS_PATH", tmp_path / "preferences.json")
     monkeypatch.setattr(local_proxy.os, "name", "nt", raising=False)
@@ -9048,6 +9059,7 @@ def test_install_local_proxy_saves_restore_checkpoint_before_start(monkeypatch, 
 
 
 def test_stop_local_proxy_does_not_terminate_unmanaged_pid(monkeypatch, tmp_path):
+    monkeypatch.setattr(local_proxy, "_is_port_listening", lambda _port: False)
     pid_path = tmp_path / "mihomo.pid"
     pid_path.write_text("12345", encoding="utf-8")
     terminated = []
@@ -9072,6 +9084,7 @@ def test_stop_local_proxy_does_not_terminate_unmanaged_pid(monkeypatch, tmp_path
 
 
 def test_stop_local_proxy_keeps_restore_state_when_restore_fails(monkeypatch, tmp_path):
+    monkeypatch.setattr(local_proxy, "_is_port_listening", lambda _port: False)
     saved_states = []
     state = {
         "mixed_port": 17897,

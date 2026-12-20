@@ -17,6 +17,7 @@ from core.url_validation import normalize_claude_base_url, validate_api_base_url
 
 
 _MAX_CONFIG_TEXT_CHARS = 2_000_000
+_JSON_START_RE = re.compile(r"[{\[]")
 _CODE_FENCE_RE = re.compile(r"(?m)^[ \t]*```[^\r\n`]*\r?\n(?P<body>[\s\S]*?)^[ \t]*```[ \t]*(?=\r?$)")
 _TOML_PROVIDER_RE = re.compile(
     r"(?im)^[ \t]*(?:\[{1,2}[ \t]*[\"']?(?:model[_-]?providers|providers?)[\"']?(?=[.\]\s])|"
@@ -26,9 +27,11 @@ _COPIED_SHELL_LINE_RE = re.compile(
     r"(?im)^[ \t]*(?:(?:export|env|set|setx(?:\.exe)?)[ \t]+(?!=)|\$env:|"
     r"\[(?:System\.)?Environment\]::SetEnvironmentVariable\()[^\r\n]*(?:\r?\n|$)"
 )
+# Keep command separators on one line. In particular an empty key must
+# never consume the next command (often the API endpoint) as its value.
 _ASSIGNMENT_RE = re.compile(
-    r"(?:^|[\r\n;&])\s*(?:(?:export|set|env)\s+)?"
-    r"(?:\$env:)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+    r"(?:^|[\r\n;&])[ \t]*(?:(?:export|set|env)[ \t]+)?"
+    r"(?:\$env:)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?![ \t]+\#)[ \t]*"
     r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|`[^`]*`|[^\r\n;&]*?)"
     # In POSIX shells ``#`` only starts a comment when it is separated from
     # the value.  Requiring horizontal whitespace here preserves legitimate
@@ -38,18 +41,19 @@ _ASSIGNMENT_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _SETX_RE = re.compile(
-    r"(?:^|[\r\n;&])\s*setx(?:\.exe)?\s+(?:/m\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+"
+    r"(?:^|[\r\n;&])[ \t]*setx(?:\.exe)?[ \t]+(?:/m[ \t]+)?"
+    r"([A-Za-z_][A-Za-z0-9_]*)[ \t]+(?![ \t=])"
     r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\r\n;&]+)",
     re.IGNORECASE | re.MULTILINE,
 )
 _SETX_EQUALS_RE = re.compile(
-    r"(?:^|[\r\n;&])\s*setx(?:\.exe)?\s+(?:/m\s+)?"
-    r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+    r"(?:^|[\r\n;&])[ \t]*setx(?:\.exe)?[ \t]+(?:/m[ \t]+)?"
+    r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*"
     r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\r\n;&]+)",
     re.IGNORECASE | re.MULTILINE,
 )
 _CMD_SET_QUOTED_RE = re.compile(
-    r"(?:^|[\r\n;&])\s*set\s+\"([A-Za-z_][A-Za-z0-9_]*)\s*=([^\"]*)\"",
+    r"(?:^|[\r\n;&])[ \t]*set[ \t]+\"([A-Za-z_][A-Za-z0-9_]*)[ \t]*=([^\"\r\n]*)\"",
     re.IGNORECASE | re.MULTILINE,
 )
 _POWERSHELL_SET_RE = re.compile(
@@ -57,32 +61,32 @@ _POWERSHELL_SET_RE = re.compile(
     r"['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*,\s*"
     r"['\"]([^'\"]*)['\"]",
 )
-_POWER_SHELL_RE = re.compile(
-    r"(?:^|[\r\n;&])\s*\$env:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
-    r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|`[^`]*`|[^\r\n;&]*?)"
-    r"(?=(?:[ \t]+\#.*)?[ \t]*(?:[;&]|$))",
-    re.IGNORECASE | re.MULTILINE,
-)
+_LOOPBACK_RE = re.compile(r"(?i)(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/?#]|$)")
 _URL_RE = re.compile(
     r"(?i)(?<![\w@])https?://[^\s\"'<>`]+|"
-    r"(?<![\w@])(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:/[^\s\"'<>`]*)?|"
-    r"(?<![\w@])(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:/[^\s\"'<>`]*)?"
+    r"(?<![\w@.-])(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?![\w-]|\.[\w-])"
+    r"(?::\d+)?(?:[/?][^\s\"'<>`]*)?|"
+    # A dot separates labels. Letting the inner repetition also eat dots
+    # made malformed dotted text take exponential time on the UI thread.
+    r"(?<![\w@.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z]{2,63}(?![\w-]|\.[\w-])(?::\d+)?(?:[/?][^\s\"'<>`]*)?"
 )
 _HEADER_RE = re.compile(
-    r"(?i)(?:x-api-key|authorization|api[-_ ]?key|auth[-_ ]?token)\s*:\s*"
-    r"(?:bearer\s+)?(\"[^\"]+\"|'[^']+'|[^\s,}\]]+)"
+    r"(?i)(?:x-api-key|authorization|api[-_ ]?key|auth[-_ ]?token)[ \t]*:[ \t]*"
+    r"(?:bearer[ \t]+)?(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,}\]]+)"
 )
 _CLI_OPTION_RE = re.compile(
     r"(?i)(?:^|\s)--?(base[-_]?url|endpoint|api[-_]?key|auth[-_]?token|model)"
-    r"(?:\s*=\s*|\s+)(\"[^\"]*\"|'[^']*'|[^\s;&]+)"
+    r"(?![ \t]*(?:=[ \t]*)?--?[a-z])"
+    r"(?:[ \t]*=[ \t]*|[ \t]+)(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s;&]+)"
 )
 _INLINE_OPTION_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_?&])(base[ _-]?url|endpoint|api[ _-]?key|auth[ _-]?token|model)"
-    r"\s*[:=]\s*(\"[^\"]*\"|'[^']*'|[^\s,;)}\]]+)"
+    r"(?i)(?<![A-Za-z0-9_?&-])(base[ _-]?url|endpoint|api[ _-]?key|auth[ _-]?token|model)"
+    r"[ \t]*[:=](?![ \t]+\#)[ \t]*(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;)}\]]+)"
 )
 _FISH_SET_RE = re.compile(
-    r"(?:^|[\r\n;&])\s*set\s+(?:-[A-Za-z]+\s+)?"
-    r"([A-Za-z_][A-Za-z0-9_]*)\s+"
+    r"(?:^|[\r\n;&])[ \t]*set[ \t]+(?:-[A-Za-z]+[ \t]+)?"
+    r"([A-Za-z_][A-Za-z0-9_]*)[ \t]+(?![ \t=])"
     r"(\"[^\"]*\"|'[^']*'|[^\r\n;&]+)",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -191,7 +195,7 @@ class ParsedAPIConfig:
     """Normalized values suitable for either profile editor."""
 
     profile_type: str
-    token: str = ""
+    token: str = field(default="", repr=False)
     auth_scheme: str = "auth_token"
     base_url: str = ""
     model: str = ""
@@ -399,28 +403,23 @@ def _json_candidates(text: str) -> list[str]:
     # can locate a nested object without evaluating any shell content.
     decoder = json.JSONDecoder()
     source = str(text or "")
+    seen = set(candidates)
     cursor = 0
-    while cursor < len(source):
-        starts = [
-            position
-            for position in (source.find("{", cursor), source.find("[", cursor))
-            if position >= 0
-        ]
-        if not starts:
-            break
-        index = min(starts)
+    while match := _JSON_START_RE.search(source, cursor):
+        index = match.start()
         try:
-            _parsed, end = decoder.raw_decode(source[index:])
+            _parsed, end = decoder.raw_decode(source, index)
         except (TypeError, ValueError, RecursionError):
             cursor = index + 1
             continue
-        candidate = source[index : index + end].strip()
-        if candidate and candidate not in candidates:
+        candidate = source[index:end]
+        if candidate not in seen:
+            seen.add(candidate)
             candidates.append(candidate)
         # A complete outer object already contains its nested objects. Skip
         # over it to avoid quadratic work and ambiguous aliases from every
         # nested brace in a large copied configuration.
-        cursor = index + max(end, 1)
+        cursor = end
     return candidates
 
 
@@ -540,11 +539,11 @@ def _normalize_toml_provider_text(text: str) -> str:
         if start < cursor:
             continue
         try:
-            parsed, length = decoder.raw_decode(document[start:])
+            parsed, end = decoder.raw_decode(document, start)
         except (ValueError, RecursionError):
             continue
         if isinstance(parsed, dict):
-            cursor = start + length
+            cursor = end
             spans.append((match.start(), cursor))
     for start, end in reversed(spans):
         extras.append((start, document[start:end]))
@@ -646,8 +645,6 @@ def _extract_values(text: str, *, explicit_env_values: dict[str, str] | None = N
     values: dict[str, str] = {}
     for match in _ASSIGNMENT_RE.finditer(text):
         values[match.group(1).upper()] = _clean_value(match.group(2))
-    for match in _POWER_SHELL_RE.finditer(text):
-        values[match.group(1).upper()] = _clean_value(match.group(2))
     for match in _SETX_EQUALS_RE.finditer(text):
         values[match.group(1).upper()] = _clean_setx_value(match.group(2))
     for match in _SETX_RE.finditer(text):
@@ -733,7 +730,7 @@ def _extract_values(text: str, *, explicit_env_values: dict[str, str] | None = N
     for match in _HEADER_RE.finditer(text):
         value = _clean_value(match.group(1))
         if value:
-            lowered = match.group(0).lower()
+            lowered = match.group(0).partition(":")[0].lower()
             if "x-api-key" in lowered:
                 key = "ANTHROPIC_API_KEY"
             elif re.search(r"api[-_ ]?key", lowered):
@@ -770,12 +767,30 @@ def _url_candidates(text: str) -> list[str]:
         if value.lower() in {"http://", "https://"}:
             continue
         if "://" not in value:
-            local = value.casefold().startswith(("localhost", "127.", "[::1]"))
+            local = _LOOPBACK_RE.match(value)
             value = f"{'http' if local else 'https'}://{value}"
         if value not in seen:
             seen.add(value)
             result.append(value)
     return result
+
+
+def _sniff_endpoint(text: str, values: dict[str, str], explicit: str, profile_type: str) -> str:
+    # Dotted tokens and model IDs can look exactly like bare hostnames.
+    # Exclude their URL fragments before scoring, including fragments from
+    # vendor keys that have not yet been paired with a provider.
+    protected_keys = {*_CLAUDE_TOKEN_KEYS, *_CODEX_TOKEN_KEYS, *_MODEL_KEYS}
+    excluded = {
+        url
+        for key, value in values.items()
+        if key in protected_keys or key.endswith(("_API_KEY", "_AUTH_TOKEN"))
+        for url in _url_candidates(value)
+    }
+    candidates = [
+        url for url in _url_candidates(text)
+        if url not in excluded and not (explicit and _url_candidate_is_invalid_explicit_fragment(url, explicit))
+    ]
+    return _normalize_url_candidates(candidates, profile_type)
 
 
 def _choose_url_candidate(urls: list[str], profile_type: str) -> str:
@@ -846,7 +861,7 @@ def _normalize_url(value: str, *, profile_type: str, inferred: bool) -> str:
     if not raw:
         return ""
     if "://" not in raw:
-        local = raw.casefold().startswith(("localhost", "127.", "[::1]"))
+        local = _LOOPBACK_RE.match(raw)
         raw = f"{'http' if local else 'https'}://{raw}"
     try:
         parsed = urlsplit(raw)
@@ -1045,6 +1060,9 @@ def parse_api_config_text(text: str, profile_type: str | None = None) -> ParsedA
     requested_type = str(profile_type or "").strip().lower()
     if requested_type and requested_type not in {"claude", "codex"}:
         raise ValueError("API 类型只能是 Claude 或 Codex")
+    # Windows clipboard text normally uses CRLF. Normalize before multiline
+    # matching so a trailing CR cannot discard all but the last assignment.
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
     raw, selected_provider = _scope_provider_text(raw, requested_type)
     explicit_env_values: dict[str, str] = {}
     values = _extract_values(raw, explicit_env_values=explicit_env_values)
@@ -1086,25 +1104,10 @@ def parse_api_config_text(text: str, profile_type: str | None = None) -> ParsedA
             values,
             ("API_BASE_URL", "BASE_URL", "BASEURL", "ENDPOINT", "API_ENDPOINT"),
         )
-    urls = _url_candidates(raw)
-    if explicit_url:
-        normalized_candidate = _normalize_url(
-            explicit_url,
-            profile_type=target_type,
-            inferred=False,
-        )
-        url_inferred = False
-        if not normalized_candidate:
-            fallback_candidates = [
-                url
-                for url in urls
-                if not _url_candidate_is_invalid_explicit_fragment(url, explicit_url)
-            ]
-            normalized_candidate = _normalize_url_candidates(fallback_candidates, target_type)
-            url_inferred = bool(normalized_candidate)
-    else:
-        normalized_candidate = _normalize_url_candidates(urls, target_type)
-        url_inferred = True
+    normalized_candidate = _normalize_url(explicit_url, profile_type=target_type, inferred=False)
+    url_inferred = not normalized_candidate
+    if url_inferred:
+        normalized_candidate = _sniff_endpoint(raw, values, explicit_url, target_type)
 
     token_keys = _CLAUDE_TOKEN_KEYS if target_type == "claude" else _CODEX_TOKEN_KEYS
     token, token_key = _pick_value(values, token_keys)
@@ -1125,6 +1128,8 @@ def parse_api_config_text(text: str, profile_type: str | None = None) -> ParsedA
             token, token_key = vendor_token, vendor_key
     if token.lower().startswith("bearer "):
         token = token[7:].strip()
+    elif token.casefold() == "bearer":
+        token = ""
 
     model_keys = _CLAUDE_MODEL_KEYS if target_type == "claude" else _CODEX_MODEL_KEYS
     model, model_key = _pick_value(values, model_keys + _GENERIC_MODEL_KEYS)

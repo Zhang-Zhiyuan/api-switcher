@@ -6,8 +6,8 @@ import copy
 import customtkinter as ctk
 
 from core import proxy_routing
-from core.subscription_routing_policy import preferred_network_type, route_candidate_count, suggest_tagged_routes
-from ui.dialogs.route_selection_dialogs import DraftChoiceDialog, RouteNodeDialog
+from core.subscription_routing_policy import preferred_network_type, suggest_tagged_routes
+from ui.dialogs.route_selection_dialogs import DraftChoiceDialog, NO_AI_CANDIDATES, RouteNodeDialog, node_picker_options
 from ui.feedback import safe_feedback_text
 from ui.route_labels import DEFAULT_PROFILE, DIRECT_PROFILE, ORIGINAL_RULES, RESUME_ROUTE
 from ui.theme import COLORS, bind_wraplength, button_style, center_window, combo_style, font
@@ -52,8 +52,12 @@ def apply_route_batch(preferences, catalog, services, operation, *, profile_id="
         if (len(keys) > proxy_routing.MAX_SERVICE_NODE_POOL_SIZE or len(set(keys)) != len(keys)
                 or any(key not in available for key in keys)):
             raise ValueError("自选候选列表已变化或超过数量限制，请重新选择")
-        if not node_key and not keys and (profile.get("auto_route_usable") is False or not route_candidate_count(profile)):
-            raise ValueError("该订阅没有可独立运行的首选节点，请指定节点或候选池")
+        if not node_key and not keys:
+            options = node_picker_options(profile, chosen)
+            if options["has_ai_targets"] and not options["auto_route_candidate_count"]:
+                raise ValueError(NO_AI_CANDIDATES)
+            if not options["auto_route_usable"]:
+                raise ValueError("该订阅没有可独立运行的首选节点，请指定节点或候选池")
     notices = []
     for service in chosen:
         row = rows[service]
@@ -312,7 +316,7 @@ class RouteBulkDialog(DraftChoiceDialog):
         elif self._node_key:
             text = "固定节点 · 不自动切换 ›"
         else:
-            text = "订阅首选 + 故障切换 ›" if self._profile_id else "先选择订阅，再设置节点"
+            text = "订阅自动 · 按目标筛选 ›" if self._profile_id else "先选择订阅，再设置节点"
         self._node_button.configure(text=text)
 
     def _open_nodes(self):
@@ -327,8 +331,7 @@ class RouteBulkDialog(DraftChoiceDialog):
             selected_key=self._node_key, selected_keys=self._node_keys,
             on_select=lambda key: self._choose_node(key, profile_id=profile["id"]),
             on_select_pool=lambda keys: self._choose_pool(keys, profile_id=profile["id"]),
-            auto_route_usable=profile.get("auto_route_usable", True),
-            auto_route_candidate_count=profile.get("auto_route_candidate_count"),
+            **node_picker_options(profile, [key for key, var in self._vars.items() if var.get()]),
         )
 
     def _choice_is_current(self, profile_id, keys):

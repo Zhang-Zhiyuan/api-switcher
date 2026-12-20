@@ -12,6 +12,7 @@ from core.local_proxy_constants import (
     LOCAL_PROXY_BUILTIN_SITES,
     LOCAL_PROXY_CUSTOM_ROUTE_ID,
 )
+from ui import subscription_fetch
 from ui.async_progress import CoalescedProgress
 from ui.dialogs.confirm_dialog import ConfirmDialog
 from ui.feedback import infer_feedback_severity, safe_feedback_text
@@ -2821,18 +2822,6 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             return
         lock_owned = False
         busy_started = False
-        release_guard = threading.Lock()
-        lock_released = False
-
-        def release_lock_once():
-            nonlocal lock_released
-            with release_guard:
-                if lock_released:
-                    return
-                self._subscription_hot_update_lock_owned = False
-                remote_proxy.release_proxy_subscription_hot_update()
-                lock_released = True
-
         try:
             if not remote_proxy.try_acquire_proxy_subscription_hot_update():
                 message = "另一个订阅热更新正在进行，请稍后再试"
@@ -2842,11 +2831,10 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 self._schedule_periodic_update()
                 return
             lock_owned = True
-            self._subscription_hot_update_lock_owned = True
 
             # Saving may activate a different subscription profile. Keep that state
             # transition inside the same cross-tab reservation as fetch + apply.
-            profile = self._save_subscription_profile(show_message=False)
+            profile = subscription_fetch.save_reserved_profile(self, scope="local")
             if not profile:
                 self._schedule_periodic_update()
                 return
@@ -2883,6 +2871,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                             url,
                             profile_id=profile_id,
                             activate=False,
+                            **subscription_fetch.download_options(profile),
                             allow_direct_fallback=allow_direct_fallback,
                             recovery_proxy_provider=(
                                 local_proxy.local_proxy_subscription_recovery_session
@@ -2895,6 +2884,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                         payload["result"] = result
                         try:
                             state = remote_proxy.load_proxy_subscription_state()
+                            subscription_fetch.check_current(state, profile, result)
                             profiles = state.get("profiles") if isinstance(state.get("profiles"), dict) else {}
                             profile_snapshot = dict(profiles.get(profile_id) or profile)
                             payload["profile"] = profile_snapshot
@@ -2944,7 +2934,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                         except Exception as exc:
                             payload["apply_error"] = f"无法确认当前订阅分组，已跳过运行态更新: {exc}"
                 finally:
-                    release_lock_once()
+                    remote_proxy.release_proxy_subscription_hot_update()
 
                 def finish():
                     if not self.winfo_exists():
@@ -3008,6 +2998,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                             if manual:
                                 show_toast(self.winfo_toplevel(), message, is_error=True)
                             return
+                        subscription_fetch.check_current(current_state, profile, result)
                         current_profiles = (
                             current_state.get("profiles")
                             if isinstance(current_state.get("profiles"), dict)
@@ -3048,26 +3039,23 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                                 severity=severity,
                             )
                     except Exception as exc:
-                        message = f"订阅已刷新，但界面同步失败: {exc}"
+                        message = safe_feedback_text(f"订阅已刷新，但界面同步失败: {exc}")
+                        self._set_cache_status("本机缓存: 未同步到当前列表，请重新查看", "warning")
                         self._set_status(message, "warning")
                         if manual:
                             show_toast(self.winfo_toplevel(), message, is_error=True)
                     finally:
                         self._schedule_periodic_update()
 
-                self._run_on_ui_thread(finish)
+                self._run_on_ui_thread(subscription_fetch.once_on_ui(finish))
 
-            threading.Thread(
-                target=run,
-                name=f"local-proxy-{mode}-hot-update",
-                daemon=True,
-            ).start()
+            subscription_fetch.start_thread(run, name=f"local-proxy-{mode}-hot-update")
             lock_owned = False
         except Exception as exc:
             self._periodic_update_running = False
             if busy_started:
                 self._set_busy(False)
-            message = f"Win11 代理{mode}热更新启动失败: {exc}"
+            message = safe_feedback_text(f"Win11 代理{mode}热更新启动失败: {exc}")
             self._set_cache_status(f"本机缓存: {mode}热更新未启动", "warning")
             self._set_status(message, "error" if manual else "warning")
             if manual:
@@ -3075,7 +3063,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             self._schedule_periodic_update()
         finally:
             if lock_owned:
-                release_lock_once()
+                remote_proxy.release_proxy_subscription_hot_update()
 
     def _periodic_update_message_severity(self, message: str) -> str:
         text = str(message or "")
@@ -3200,26 +3188,30 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             )
         except Exception:
             previous_active_id = ""
-        profile = self._save_subscription_profile(show_message=False)
-        if not profile:
+        release = subscription_fetch.reserve_download()
+        if release is None:
+            message = "另一项订阅更新正在进行，请稍后再拉取"
+            self._set_status(message, "warning")
+            if show_message:
+                show_toast(self.winfo_toplevel(), message, is_error=True)
             return
-
-        self._saved_subscription_load_generation += 1
-        generation = self._saved_subscription_load_generation
-        profile_id = str(profile.get("id") or "")
-        self._set_busy(True)
-        self._set_cache_status("本机缓存: 正在刷新订阅..." if auto else "本机缓存: 正在拉取订阅...")
-        self._set_status("正在自动刷新订阅..." if auto else "正在拉取订阅并解析节点...")
-        launch_lock = threading.Lock()
-        worker_started = False
-        startup_failed = False
+        ready = False
+        try:
+            profile = subscription_fetch.save_reserved_profile(self, scope="local")
+            if not profile:
+                return
+            self._saved_subscription_load_generation += 1
+            generation = self._saved_subscription_load_generation
+            profile_id = str(profile.get("id") or "")
+            self._set_busy(True)
+            self._set_cache_status("本机缓存: 正在刷新订阅..." if auto else "本机缓存: 正在拉取订阅...")
+            self._set_status("正在自动刷新订阅..." if auto else "正在拉取订阅并解析节点...")
+            ready = True
+        finally:
+            if not ready:
+                release()
 
         def run():
-            nonlocal worker_started
-            with launch_lock:
-                if startup_failed:
-                    return
-                worker_started = True
             try:
                 allow_direct_fallback = (
                     local_proxy.local_proxy_subscription_direct_fallback_allowed()
@@ -3228,6 +3220,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     url,
                     profile_id=profile_id,
                     activate=False,
+                    **subscription_fetch.download_options(profile),
                     allow_direct_fallback=allow_direct_fallback,
                     recovery_proxy_provider=(
                         local_proxy.local_proxy_subscription_recovery_session
@@ -3237,6 +3230,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 route_apply_error = ""
                 try:
                     if local_proxy.local_proxy_service_bindings_for_profile(profile_id):
+                        subscription_fetch.check_current(
+                            remote_proxy.load_proxy_subscription_state(), profile, result,
+                        )
                         route_apply = (
                             local_proxy.refresh_running_local_service_routes_from_subscription(
                                 result.nodes,
@@ -3287,6 +3283,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     "route_apply": "",
                     "route_apply_error": "",
                 }
+            finally:
+                release()
 
             def finish():
                 if not self.winfo_exists():
@@ -3298,15 +3296,17 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     return
                 try:
                     current_state = remote_proxy.load_proxy_subscription_state()
-                except Exception:
-                    current_state = dict(payload.get("cached_state") or profile)
-                    current_state["active_profile_id"] = profile_id
-                    if payload["ok"] and payload.get("result") is not None:
-                        current_state.update(
-                            saved_path=str(payload["result"].saved_path or ""),
-                            last_fetched_at=str(payload["result"].last_fetched_at or ""),
-                            url=url,
+                    if str(current_state.get("active_profile_id") or "") == profile_id:
+                        subscription_fetch.check_current(
+                            current_state, profile, payload["result"], cached=payload["cached_state"],
                         )
+                except Exception as exc:
+                    message = safe_feedback_text(f"未覆盖当前节点列表: {exc}")
+                    self._set_cache_status("本机缓存: 订阅状态有变，请重新查看", "warning")
+                    self._set_status(message, "warning")
+                    if show_message:
+                        show_toast(self.winfo_toplevel(), message, is_error=True)
+                    return
                 if str(current_state.get("active_profile_id") or "") != profile_id:
                     self._refresh_subscription_profile_options(current_state)
                     self._apply_subscription_profile_inputs(current_state)
@@ -3399,17 +3399,12 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 if show_message:
                     show_toast(self.winfo_toplevel(), message)
 
-            self._run_on_ui_thread(finish)
+            self._run_on_ui_thread(subscription_fetch.once_on_ui(finish))
 
         try:
-            threading.Thread(target=run, name="local-proxy-subscription-fetch", daemon=True).start()
+            subscription_fetch.start_thread(run, name="local-proxy-subscription-fetch")
         except Exception as exc:
-            with launch_lock:
-                # A custom thread launcher may raise after starting the worker.
-                # Let that worker own completion; otherwise prevent a late start.
-                if worker_started:
-                    return
-                startup_failed = True
+            release()
             self._set_busy(False)
             message = safe_feedback_text(
                 f"订阅拉取任务未能启动 ({type(exc).__name__}): {exc}；已有节点及缓存未改动，可重新拉取。"
@@ -3569,7 +3564,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             return
         nodes = tuple(self._subscription_nodes if all_nodes else self._subscription_batch_nodes())
         if not nodes:
-            self._set_status("当前范围没有可测速的节点，请先拉取订阅", "warning")
+            message = ("当前范围没有可测速的节点，请调整筛选或点击「快测全部节点」"
+                       if self._subscription_nodes else "没有可测速的节点，请先拉取订阅")
+            self._set_status(message, "warning")
             return
         scope_label = (
             f"当前订阅全部 {len(nodes)} 个节点（忽略筛选与勾选）"
@@ -3578,9 +3575,15 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         profile_id = self._current_subscription_profile_id()
         generation = self._saved_subscription_load_generation
         selected_key = self._selected_subscription_node_key()
-        scope_keys = {remote_proxy.proxy_subscription_node_key(item) for item in nodes}
-        tcp_nodes = tuple(item for item in nodes if local_proxy._proxy_node_uses_known_tcp_transport(item.node))
-        udp_nodes = tuple(item for item in nodes if not local_proxy._proxy_node_uses_known_tcp_transport(item.node))
+        scope_keys = set()
+        tcp_nodes, udp_nodes = [], []
+        for item in nodes:
+            key = remote_proxy.proxy_subscription_node_key(item)
+            if key in scope_keys:
+                continue
+            scope_keys.add(key)
+            group = tcp_nodes if local_proxy._proxy_node_uses_known_tcp_transport(item.node) else udp_nodes
+            group.append(item)
         cancel = threading.Event()
         self._latency_cancel_event = cancel
         started = time.monotonic()
@@ -3604,10 +3607,17 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             )
 
         def summary(values):
-            passed = sum(remote_proxy.proxy_node_latency_ok(value) for value in values.values())
-            cancelled = sum(remote_proxy.proxy_node_latency_cancelled(value) for value in values.values())
-            incomplete = sum(remote_proxy.proxy_node_latency_incomplete(value) for value in values.values())
-            return f"可连 {passed}，失败 {len(values) - passed - cancelled - incomplete}，取消 {cancelled}，未完成 {incomplete}"
+            passed = cancelled = incomplete = 0
+            for value in values.values():
+                if value.cancelled:
+                    cancelled += 1
+                elif value.incomplete:
+                    incomplete += 1
+                elif remote_proxy.proxy_node_latency_ok(value):
+                    passed += 1
+            failed = len(values) - passed - cancelled - incomplete
+            text = f"可连 {passed}，失败 {failed}，取消 {cancelled}，未完成 {incomplete}"
+            return text, bool(cancelled), passed < len(values)
 
         def show_progress(partial):
             if not same_context():
@@ -3615,10 +3625,13 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             self._latency_results = {**self._latency_results, **partial}
             self._prefer_quality_sort = False
             self._set_subscription_nodes(self._subscription_nodes, preserve_key=selected_key)
-            self._set_status(
-                f"{scope_label}：快测 {len(partial)}/{len(scope_keys)}，{summary(partial)}；"
-                + ("正在取消并回收临时资源…" if cancel.is_set() else "其余节点仍在检测。")
-            )
+            counts, _, _ = summary(partial)
+            phase = "其余节点仍在检测。"
+            if cancel.is_set():
+                phase = "正在取消并回收临时资源…"
+            elif len(partial) == len(scope_keys):
+                phase = "结果已收齐，正在回收临时资源…"
+            self._set_status(f"{scope_label}：快测 {len(partial)}/{len(scope_keys)}，{counts}；{phase}")
 
         progress = CoalescedProgress(
             self._run_on_ui_thread, show_progress,
@@ -3626,16 +3639,25 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         )
 
         def report(_completed, _total, result):
-            if result.node_key in scope_keys:
-                with result_lock:
-                    results[result.node_key] = result
-                progress.update(result.node_key, result)
+            key = getattr(result, "node_key", None)
+            if not isinstance(key, str) or key not in scope_keys:
+                return
+            with result_lock:
+                # The final map repeats streamed results. Keep completed probes
+                # even if cancellation later yields placeholders for the batch.
+                previous = results.get(key)
+                if previous is not None and (previous == result or not (previous.cancelled or previous.incomplete)):
+                    return
+                if remote_proxy.proxy_node_latency_invalid(result):
+                    return
+                results[key] = result
+            progress.update(key, result)
 
         def measure(items, action):
             try:
                 values = action() or {}
                 for key, value in values.items():
-                    if key in scope_keys:
+                    if key == getattr(value, "node_key", None):
                         report(0, 0, value)
             except Exception as exc:
                 detail = (str(exc).strip() or type(exc).__name__).splitlines()[0][:140]
@@ -3680,12 +3702,15 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 progress.close()
             if group_errors:
                 error = "；".join([error, *group_errors]).strip("；")
-            for key in scope_keys:
-                cancelled = cancel.is_set()
-                results.setdefault(key, remote_proxy.ProxyNodeLatencyResult(
+            cancelled = cancel.is_set()
+            for key in scope_keys.difference(results):
+                results[key] = remote_proxy.ProxyNodeLatencyResult(
                     key, False, detail="已取消" if cancelled else f"检测未完成: {error or '任务未返回结果'}",
                     cancelled=cancelled, incomplete=not cancelled,
-                ))
+                )
+            # The cancel button can still be clicked while saving or while the
+            # final UI callback is queued. Only cancelled probes count as such.
+            final_summary, was_cancelled, has_failed = summary(results)
             save_error = ""
             try:
                 if not profile_id:
@@ -3708,8 +3733,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     self._prefer_quality_sort = False
                     self._set_subscription_nodes(self._subscription_nodes, preserve_key=selected_key)
                 message = (
-                    f"{scope_label}：快测{'已取消' if cancel.is_set() else '完成'}，"
-                    f"结果 {len(results)}/{len(scope_keys)}，{summary(results)}，耗时 {elapsed:.1f} 秒。"
+                    f"{scope_label}：快测{'已取消' if was_cancelled else '完成'}，"
+                    f"结果 {len(results)}/{len(scope_keys)}，{final_summary}，耗时 {elapsed:.1f} 秒。"
                     "TCP 仅检查端口，UDP/其他传输检查 HTTPS；不代表 AI 稳定可用。"
                     "需要多轮与长传输检测时，请点击「AI 稳定验证」（较慢）。已保留原节点。"
                 )
@@ -3719,12 +3744,11 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     message += f" 结果缓存失败: {save_error}"
                 if error:
                     message += f" 检测任务异常: {error}"
-                has_failed = any(not remote_proxy.proxy_node_latency_ok(value) for value in results.values())
-                severity = "warning" if cancel.is_set() or error or save_error or not context_matches or has_failed else "success"
+                severity = "warning" if error or save_error or not context_matches or has_failed else "success"
                 self._set_status(message, severity)
                 show_toast(
                     self.winfo_toplevel(), message, severity=severity,
-                    title="快测已取消" if cancel.is_set() else "快测已结束",
+                    title="快测已取消" if was_cancelled else "快测已结束",
                 )
 
             self._run_on_ui_thread(finish)

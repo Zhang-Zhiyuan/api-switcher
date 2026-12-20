@@ -72,6 +72,89 @@ def test_parse_unquoted_cmd_set_block():
     assert parsed.auth_scheme == "auth_token"
 
 
+@pytest.mark.parametrize("prefix", ["export ", "set ", "setx ", "$env:", ""])
+def test_windows_clipboard_preserves_explicit_endpoint_and_key(prefix):
+    parsed = parse_api_config_text(
+        f'{prefix}OPENAI_BASE_URL = "https://relay.example.test"\r\n'
+        f'{prefix}OPENAI_API_KEY = "fixture-key"\r\n'
+        f'{prefix}OPENAI_MODEL = "fixture-model"\r\n',
+        "codex",
+    )
+
+    assert parsed.token == "fixture-key"
+    assert parsed.base_url == "https://relay.example.test"
+    assert not parsed.url_inferred
+    assert parsed.model == "fixture-model"
+
+
+@pytest.mark.parametrize(
+    "empty_key",
+    [
+        "ANTHROPIC_AUTH_TOKEN=",
+        "export OPENAI_API_KEY= ",
+        "$env:OPENAI_API_KEY = ",
+        "setx OPENAI_API_KEY=",
+        "setx OPENAI_API_KEY",
+        "set -gx OPENAI_API_KEY",
+        "api_key:",
+        "Authorization:",
+        "Authorization: Bearer",
+        "client --api-key",
+        "client --api-key --model fixture-model",
+        "export OPENAI_API_KEY= # enter key",
+    ],
+)
+def test_empty_credentials_never_take_the_next_line(empty_key):
+    with pytest.raises(ValueError, match="API Key/Auth Token"):
+        parse_api_config_text(f"{empty_key}\nBASE_URL=https://relay.example.test")
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "OPENAI_API_KEY=api.test.secret",
+        '{"env":{"ANTHROPIC_AUTH_TOKEN":"api.test.secret"}}',
+        "Authorization: Bearer api.test.secret",
+    ],
+)
+def test_dotted_credentials_never_become_endpoint_or_profile_name(snippet):
+    with pytest.raises(ValueError, match="未找到 API 端点"):
+        parse_api_config_text(snippet)
+    parsed = parse_api_config_text(f"{snippet}\nendpoint: relay.example.test")
+    assert parsed.base_url.split("/")[2] == "relay.example.test"
+    assert parsed.token == "api.test.secret"
+    assert "secret" not in parsed.name
+    assert parsed.token not in repr(parsed)
+
+
+def test_bearer_header_type_is_independent_of_token_contents():
+    parsed = parse_api_config_text(
+        "Authorization: Bearer fixture-api-key\nendpoint: relay.example.test",
+        "claude",
+    )
+    assert parsed.auth_scheme == "auth_token"
+    assert parsed.token == "fixture-api-key"
+
+
+@pytest.mark.parametrize("field", ["endpoint: ", "OPENAI_BASE_URL="])
+def test_remote_domain_starting_with_localhost_preserves_host_and_query(field):
+    parsed = parse_api_config_text(
+        f"OPENAI_API_KEY=fixture-key\n{field}localhost.example.test?region=test",
+        "codex",
+    )
+    expected_path = "/v1" if field == "endpoint: " else ""
+    assert parsed.base_url == f"https://localhost.example.test{expected_path}?region=test"
+
+
+def test_sniffing_skips_long_non_domain_and_preserves_full_domain():
+    parsed = parse_api_config_text(
+        "OPENAI_API_KEY=fixture-key\n" + "a." * 100 + "1\n"
+        "endpoint: relay-us.api.example.test/v1/models",
+        "codex",
+    )
+    assert parsed.base_url == "https://relay-us.api.example.test/v1"
+
+
 def test_parse_json_env_and_infer_url_from_bare_text():
     parsed = parse_api_config_text(
         '{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-json",'

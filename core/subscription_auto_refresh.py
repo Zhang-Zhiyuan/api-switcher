@@ -10,7 +10,9 @@ import copy
 import hashlib
 import json
 import math
+import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 
 from core.lazy_imports import LazyModule
@@ -38,8 +40,29 @@ class _RefreshDownload:
 
 
 def subscription_source_identity(profile_id: str, profile: dict) -> str:
-    """Opaque source identity for queued UI results; never expose saved URLs."""
-    return make_source_key(profile_id, **{key: profile.get(key, "") for key in _SOURCE_FIELDS})
+    """Bind queued UI results to the actual cache commit, even for the same URL."""
+    source = make_source_key(profile_id, **{key: profile.get(key, "") for key in _SOURCE_FIELDS})
+    revision = profile.get("cache_revision")
+    return hashlib.sha256(f"{source}:{revision}".encode()).hexdigest() if revision else source
+
+
+def _submit_download(executor, fetch, item):
+    # ThreadPoolExecutor can enqueue a task before raising on thread creation.
+    # Another worker may pick it up later. Never let that orphan write a cache
+    # after the caller has already rejected its reservation.
+    accepted = False
+    gate = threading.Lock()
+
+    def run():
+        with gate:
+            if not accepted:
+                return None
+        return fetch(item)
+
+    with gate:
+        future = executor.submit(run)
+        accepted = True
+    return future
 
 
 def _current_source(profile_id: str, original: dict) -> dict:
@@ -133,6 +156,8 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
     profile_ids = list(dict.fromkeys([active_id, *sorted(bound_ids)]))
     original_keys = _cached_node_keys(profiles.get(active_id) or {}) if active_id else set()
     results = {}
+    result_sources = {}
+    rejected_caches = set()
     apply_messages = []
     steps = []
     ready = {name: set() for name in scopes}
@@ -187,9 +212,12 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
     def fetch(item):
         # Recheck immediately before starting I/O, including jobs whose slot
         # became available after an earlier source finished.
-        _current_source(item.profile_id, item.profile)
+        current = _current_source(item.profile_id, item.profile)
+        if current.get("cache_revision") != item.profile.get("cache_revision"):
+            raise RuntimeError("排队期间订阅缓存已更新，已跳过重复下载")
         return remote_proxy.fetch_proxy_subscription(
             item.url, profile_id=item.profile_id, activate=False,
+            _expected_identity=remote_proxy._subscription_download_identity(item.profile),
             allow_direct_fallback=allow_direct,
             recovery_proxy_provider=local_proxy.local_proxy_subscription_recovery_session,
         )
@@ -205,7 +233,10 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
                 raise error
             if not scheduled or token is not None:
                 fetched = future.result()
-                _current_source(profile_id, profile)
+                current = _current_source(profile_id, profile)
+                committed = getattr(fetched, "committed_cache_revision", "")
+                if committed and committed != current.get("cache_revision"):
+                    raise RuntimeError("下载后订阅缓存再次更新，已丢弃旧结果")
                 results[profile_id] = fetched
                 counts["downloaded_count"] += 1
                 if scheduled:
@@ -235,6 +266,8 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
                 outcome = "cached"
             else:
                 counts["waiting_count"] += 1
+            if profile_id in results:
+                result_sources[profile_id] = subscription_source_identity(profile_id, current)
             for name in interested:
                 if not scheduled or (decisions.get(name) and decisions[name].action == "cached"
                                      and decisions[name].revision == revisions.get(profile_id, (None,))[0]):
@@ -245,6 +278,7 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
             if token is not None:
                 scheduler.finish_failure(token)
             results.pop(profile_id, None)
+            result_sources.pop(profile_id, None)
             for available in ready.values():
                 available.discard(profile_id)
             name = str(profile.get("name") or "订阅")
@@ -258,12 +292,14 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
                 try:
                     pending = {name: cache_decision(key, name)
                                for name in interested}
-                    cached = remote_proxy.load_cached_proxy_subscription(_current_source(profile_id, profile))
+                    current = _current_source(profile_id, profile)
+                    cached = remote_proxy.load_cached_proxy_subscription(current)
                     revision = _content_revision(cached) if cached else ""
                     reusable = {name: item for name, item in pending.items()
                                 if item.action == "cached" and item.revision == revision}
                     if reusable:
                         results[profile_id] = cached
+                        result_sources[profile_id] = subscription_source_identity(profile_id, current)
                         revisions[profile_id] = (revision, next(iter(reusable.values())).version)
                         for name in reusable:
                             ready[name].add(profile_id)
@@ -283,7 +319,10 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
     # Recovery sessions retain their existing binary lock and total deadline:
     # two ordinary downloads overlap, but disposable mihomo recovery is serialized.
     if downloads:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="subscription-download") as executor:
+        # Unwind only after the executor joins all running downloads. cancel()
+        # ignores tokens already settled normally or superseded by a newer job.
+        with (ExitStack() as cleanup,
+              ThreadPoolExecutor(max_workers=2, thread_name_prefix="subscription-download") as executor):
             pending = {}
             remaining = iter(downloads)
             exhausted = False
@@ -301,9 +340,10 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
                                 item.decisions[name] = decision
                                 if decision.action == "fetch":
                                     item.token = decision.token
+                                    cleanup.callback(scheduler.cancel, item.token)
                                     break
                         if not scheduled or item.token is not None:
-                            pending[executor.submit(fetch, item)] = item
+                            pending[_submit_download(executor, fetch, item)] = item
                         else:
                             complete(item)
                     except Exception as exc:
@@ -343,11 +383,16 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
         try:
             for profile_id in available:
                 current = _current_source(profile_id, profiles[profile_id])
+                if result_sources[profile_id] != subscription_source_identity(profile_id, current):
+                    raise RuntimeError("订阅缓存已更新，未应用旧结果")
                 if scheduled:
-                    cached = remote_proxy.load_cached_proxy_subscription(current)
-                    if cached is None or _content_revision(cached) != revisions[profile_id][0]:
-                        scheduler.invalidate(contexts[profile_id][0])
-                        raise RuntimeError("订阅缓存已变化，未应用本轮旧结果")
+                    try:
+                        cached = remote_proxy.load_cached_proxy_subscription(current)
+                        if cached is None or _content_revision(cached) != revisions[profile_id][0]:
+                            raise RuntimeError("订阅缓存已变化，未应用本轮旧结果")
+                    except Exception:
+                        rejected_caches.add(profile_id)
+                        raise
             if scope == "local":
                 current_bound = _binding_ids(local_proxy._load_local_proxy_routing_preferences_strict())
                 updated_bound = sorted(previously_bound & current_bound & available)
@@ -420,17 +465,19 @@ def refresh_saved_subscriptions(scope: str, *, server_names=(), interval_seconds
     # An earlier download may become stale while another source/host is being
     # processed. Runtime guards alone do not protect the UI node list, which
     # consumes this mapping after the worker returns.
-    result_sources = {}
     for profile_id in tuple(results):
         try:
-            _current_source(profile_id, profiles[profile_id])
-            result_sources[profile_id] = subscription_source_identity(profile_id, profiles[profile_id])
+            current = _current_source(profile_id, profiles[profile_id])
+            if (profile_id in rejected_caches
+                    or result_sources[profile_id] != subscription_source_identity(profile_id, current)):
+                raise RuntimeError("缓存已被更新")
         except Exception:
             results.pop(profile_id, None)
+            result_sources.pop(profile_id, None)
             if scheduled:
                 scheduler.invalidate(contexts[profile_id][0])
             untracked_retry = True
-            message = "订阅来源已变化或无法确认，已丢弃旧来源的界面缓存结果"
+            message = "订阅来源或缓存已变化，已丢弃旧的界面结果"
             errors.append(message)
             steps.append(_step("cache", update_result(message, "skipped", warning=True, retryable=True),
                                profile_id=profile_id))

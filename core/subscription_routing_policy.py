@@ -48,7 +48,7 @@ def route_candidate_count(profile: dict) -> int:
                 if isinstance(node, dict) and isinstance(node.get("key"), str) and node["key"]})
 
 
-def auto_route_unavailable_reason(profile: dict) -> str:
+def auto_route_unavailable_reason(profile: dict, *, ai_only: bool = False) -> str:
     if not isinstance(profile.get("id"), str) or not profile["id"].strip():
         return "订阅标识无效"
     nodes = profile.get("nodes")
@@ -60,6 +60,12 @@ def auto_route_unavailable_reason(profile: dict) -> str:
     }
     if not node_keys or not route_candidate_count(profile):
         return "无可用节点缓存"
+    # A modern catalog reports independent, policy-eligible AI connections.
+    # Their primary is selected *after* filtering, so a chained website
+    # primary is irrelevant. Legacy catalogs keep their original safeguards.
+    ai_count = profile.get("ai_auto_route_candidate_count")
+    if ai_only and type(ai_count) is int and ai_count > 0:
+        return ""
     if "auto_route_usable" in profile:
         # The catalog checks the actual primary before filtering chained nodes.
         # A known-good result also covers a stale saved key whose safe fallback
@@ -160,8 +166,8 @@ def suggest_tagged_routes(
         eligible = {}
         reasons = {}
         for profile in tagged:
-            reason = auto_route_unavailable_reason(profile)
-            if not reason and network_type == "residential" and not ai_route_candidate_nodes(profile):
+            reason = auto_route_unavailable_reason(profile, ai_only=network_type == "residential")
+            if not reason and network_type == "residential" and not ai_route_candidate_count(profile):
                 reason = "无符合 AI 自动筛选的节点（排除香港及已知不合格节点）"
             if reason:
                 reasons[reason] = reasons.get(reason, 0) + 1

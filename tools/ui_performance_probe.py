@@ -39,6 +39,7 @@ def _write_probe_report(output, args, results, errors, *, completed, current_pha
             traceback.print_exc()
     report = {"scenario": args.scenario, "count": args.count,
               "width": args.width, "long_names": args.long_names,
+              "latency_updates": getattr(args, "latency_updates", False),
               "scroll": getattr(args, "scroll", False), "scroll_history": getattr(args, "scroll_history", 0),
               "completed": bool(completed), "success": bool(completed and not errors),
               "current_phase": current_phase, "progress": progress or {},
@@ -56,6 +57,8 @@ def main():
     parser.add_argument("--count", type=int, default=20)
     parser.add_argument("--width", type=int, default=1040, help="Window width in logical pixels")
     parser.add_argument("--long-names", action="store_true", help="Exercise wrapping with long synthetic node names")
+    parser.add_argument("--latency-updates", action="store_true",
+                        help="Exercise node ranking and incremental results with a synthetic subscription")
     parser.add_argument("--label", choices=("before", "after", "check"), default="check")
     parser.add_argument("--run-id", type=audit_run_id, help="Keep this run in a separate output subdirectory")
     parser.add_argument("--screenshot", action="store_true")
@@ -64,6 +67,8 @@ def main():
                         help="Simulate previously closed scrollable dialogs before measuring (0-100)")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.latency_updates and args.scenario != "nodes":
+        parser.error("--latency-updates requires --scenario nodes")
     if not 1 <= args.count <= 1000:
         parser.error("count must be between 1 and 1000")
     if not 320 <= args.width <= 2000:
@@ -194,6 +199,13 @@ def main():
             for item in nodes:
                 item.node["name"] += " · 合成测试长节点名称" * 5
                 item.node["server"] = "long-synthetic-host.example.invalid"
+        if args.latency_updates:
+            from dataclasses import replace
+            from core import remote_proxy
+
+            # Real parsed subscriptions already have keys and regions.
+            nodes = [replace(item, node_key=remote_proxy.proxy_node_key(item.node),
+                             region=remote_proxy.proxy_node_region(item.node)) for item in nodes]
 
         def opening():
             picker = target["widget"] = ProxyNodePicker(root)
@@ -222,6 +234,49 @@ def main():
                   ("select_last", lambda: select(-1), ready),
                   ("reselect_last", lambda: select(-1), ready),
                   ("check_all", lambda: target["widget"]._set_matching_checked(True), ready)]
+        if len(nodes) > ProxyNodePicker.PAGE_SIZE:
+            def page_ready(page):
+                if not ready():
+                    return False
+                picker = target["widget"]
+                start = page * picker.PAGE_SIZE
+                expected = {picker._node_key(item) for item in nodes[start:start + picker.PAGE_SIZE]}
+                assert picker._page_index == page and set(picker._visible_node_rows) == expected
+                assert all(var.get() for _, var in picker._visible_checkboxes.values())
+                assert picker.selected_item() is nodes[-1]
+                return True
+
+            phases.extend([
+                ("next_page", lambda: target["widget"]._next_page_button.invoke(), lambda: page_ready(1)),
+                ("previous_page", lambda: target["widget"]._previous_page_button.invoke(), lambda: page_ready(0)),
+            ])
+        if args.latency_updates:
+            latency = {item.node_key: remote_proxy.ProxyNodeLatencyResult(
+                item.node_key, True, latency_ms=100 + item.index,
+            ) for item in nodes}
+            quality = {item.node_key: {"ok": True, "quality_score": 77, "ip_type": "住宅",
+                                       "sources": ["ipapi"], "confidence": "高"} for item in nodes}
+
+            def refresh(step):
+                for item in nodes[max(0, step - 1) * 50:step * 50]:
+                    latency[item.node_key] = replace(latency[item.node_key], latency_ms=50 - item.index % 50)
+                ranked = remote_proxy.sort_proxy_subscription_nodes(nodes, latency, quality)
+                target["widget"].set_nodes(ranked, dict(latency), quality_results=quality)
+
+            def ranked_and_ready():
+                if not ready():
+                    return False
+                picker = target["widget"]
+                assert picker.selected_item() is nodes[-1]
+                assert picker._summary_counts["ok"] == len(nodes)
+                for key in picker._visible_node_rows:
+                    label = picker._row_cache[key]["labels"][2]
+                    assert label.cget("text") == f"{latency[key].latency_ms}ms"
+                return True
+
+            phases.append(("load_latency", lambda: refresh(0), ranked_and_ready))
+            for step in range(1, min(5, (len(nodes) + 49) // 50) + 1):
+                phases.append((f"update_latency_{step}", lambda step=step: refresh(step), ranked_and_ready))
     else:
         from core import proxy_routing
         from ui.dialogs.service_routes_dialog import ServiceRoutesDialog

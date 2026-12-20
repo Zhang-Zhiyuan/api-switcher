@@ -1030,32 +1030,43 @@ class APITester:
             if not removable:
                 return ()
 
+            # Network probes can block while VS Code rewrites settings.json.
+            # Start with that latest document and discard any changed field,
+            # even when its replacement happens to use the same port.
+            vscode_parser.clear_vscode_settings_cache()
+            settings = vscode_parser.read_vscode_settings()
+            latest = cls._vscode_proxy_candidates(settings)
+            removable = [field for field in removable if latest.get(field) == candidates[field]]
+            if not removable:
+                return ()
+
             updated = dict(settings or {})
             terminal_key = "terminal.integrated.env.windows"
             terminal_env = updated.get(terminal_key)
             terminal_env = dict(terminal_env) if isinstance(terminal_env, dict) else {}
-            changed = False
+            removed = []
             for field_name in removable:
                 if field_name == "http.proxy":
                     if "http.proxy" in updated:
                         updated.pop("http.proxy", None)
-                        changed = True
+                        removed.append(field_name)
                     continue
                 prefix = terminal_key + "."
                 if field_name.startswith(prefix):
                     env_name = field_name[len(prefix):]
                     if env_name in terminal_env:
                         terminal_env.pop(env_name, None)
-                        changed = True
-            if terminal_env:
-                updated[terminal_key] = terminal_env
-            else:
-                updated.pop(terminal_key, None)
-            if changed:
+                        removed.append(field_name)
+            if any(field != "http.proxy" for field in removed):
+                if terminal_env:
+                    updated[terminal_key] = terminal_env
+                else:
+                    updated.pop(terminal_key, None)
+            if removed:
                 vscode_parser.write_vscode_settings(updated)
             with cls._proxy_check_lock:
                 cls._proxy_check_cache.clear()
-            return tuple(removable) if changed else ()
+            return tuple(removed)
 
     @classmethod
     def inspect_invalid_proxy_settings_for_cleanup(
@@ -1382,9 +1393,13 @@ class APITester:
                 persistent_value = persistent_env._local_user_env_value_strict(
                     marker_name
                 )
-                if cls._local_proxy_endpoint(persistent_value) == endpoint:
-                    persistent_env.delete_local_user_env((marker_name,))
-                    if marker_name not in removed:
+                # Deleting the Windows value also drops the process marker.
+                # A replacement in this process belongs to a different proxy.
+                if marker_name not in os.environ and cls._local_proxy_endpoint(persistent_value) == endpoint:
+                    result = persistent_env.delete_local_user_env(
+                        (marker_name,), expected_values={marker_name: persistent_value},
+                    )
+                    if marker_name in result.variable_names and marker_name not in removed:
                         removed.append(marker_name)
             except Exception as error:
                 logger.debug("Failed to clear the managed proxy marker: %s", error)
@@ -1422,31 +1437,30 @@ class APITester:
                         if invalid_by_fold.get(str(name or "").strip().casefold())
                     )
                 )
-            endpoint_expectations_provided = expected_endpoints is not None
             expected_by_name = {
                 str(name or "").strip().casefold(): (
                     str(host or "").strip().casefold(),
                     int(port),
                 )
                 for name, host, port in (expected_endpoints or ())
-                if str(name or "").strip()
+                if str(name or "").strip() and str(host or "").strip() and port
             }
-            if endpoint_expectations_provided:
-                current_values = cls._local_proxy_env_values()
-                current_by_name = {
-                    name.casefold(): value for name, value in current_values.items()
-                }
-                names_to_clear = tuple(
-                    name
-                    for name in names_to_clear
-                    if cls._local_proxy_endpoint(
-                        current_by_name.get(name.casefold())
-                    )
-                    == expected_by_name.get(name.casefold())
-                )
-            if not names_to_clear:
+            if not names_to_clear or (expected_endpoints is not None and not expected_by_name):
                 return ()
 
+            current_values = cls._local_proxy_env_values()
+            targets = {}
+            for name in names_to_clear:
+                endpoint = cls._local_proxy_endpoint(current_values.get(name))
+                if endpoint is None:
+                    continue
+                if expected_endpoints is not None and endpoint != expected_by_name.get(name.casefold()):
+                    continue
+                targets[name] = endpoint
+            if not targets:
+                return ()
+
+            removed = set()
             if os.name == "nt":
                 from core import persistent_env
 
@@ -1455,19 +1469,11 @@ class APITester:
                 # persistent value only when that registry value is itself a
                 # currently refused loopback proxy; never erase the newer user
                 # value merely because this process inherited an older one.
-                persistent_names = []
-                current_values = cls._local_proxy_env_values()
-                for name in names_to_clear:
-                    current_value = next(
-                        (
-                            value
-                            for current_name, value in current_values.items()
-                            if current_name.casefold() == name.casefold()
-                        ),
-                        "",
-                    )
-                    current_endpoint = cls._local_proxy_endpoint(current_value)
+                persistent_values = {}
+                for name, current_endpoint in targets.items():
                     persistent_value = persistent_env._local_user_env_value_strict(name)
+                    if cls._local_proxy_endpoint(persistent_value) != current_endpoint:
+                        continue
                     _persistent_endpoint, persistent_available = cls._check_loopback_proxy(
                         persistent_value,
                         force=True,
@@ -1477,17 +1483,26 @@ class APITester:
                         and _persistent_endpoint == current_endpoint
                         and not persistent_available
                     ):
-                        persistent_names.append(name)
-                if persistent_names:
-                    persistent_env.delete_local_user_env(persistent_names)
+                        persistent_values[name] = persistent_value
+                # The user may switch proxies during a probe or while opening
+                # the registry. The adapter must compare each value at deletion.
+                persistent_values = {
+                    name: value for name, value in persistent_values.items()
+                    if os.environ.get(name, current_values[name]) == current_values[name]
+                }
+                if persistent_values:
+                    result = persistent_env.delete_local_user_env(persistent_values, expected_values=persistent_values)
+                    removed.update(result.variable_names)
             # Keep the process view deterministic even when a platform adapter
             # only implements the registry part of persistent deletion.
-            for name in names_to_clear:
-                os.environ.pop(name, None)
+            for name in targets:
+                if os.environ.get(name) == current_values[name]:
+                    os.environ.pop(name, None)
+                    removed.add(name)
 
             with cls._proxy_check_lock:
                 cls._proxy_check_cache.clear()
-            return names_to_clear
+            return tuple(name for name in targets if name in removed)
 
     @classmethod
     def _auto_clear_program_owned_invalid_proxy(
@@ -1561,15 +1576,25 @@ class APITester:
                     return fresh_owned_names, "restored"
                 if "自动恢复本机设置未完成" in restore_message:
                     return (), "restore_failed"
+                if restore_message:
+                    # A listener may reclaim the port after the refusal probe.
+                    # Never fall back to deleting env vars when the lifecycle
+                    # check explicitly deferred restoration.
+                    return (), "transitioning"
+                if owns_endpoint:
+                    return (), "restore_failed"
                 if fresh_owned_names:
-                    removed = cls.clear_invalid_local_proxy_env(fresh_owned_names)
+                    # Legacy ownership covers this endpoint, not arbitrary
+                    # future values of a variable with the same name.
+                    removed = cls.clear_invalid_local_proxy_env(
+                        fresh_owned_names,
+                        expected_endpoints=tuple((name, *endpoint) for name in fresh_owned_names),
+                    )
+                    if not removed:
+                        return (), "changed"
                     marker_removed = cls._clear_program_owned_proxy_marker(endpoint)
                     return tuple(dict.fromkeys((*removed, *marker_removed))), ""
-                # Ownership was proven from the full checkpoint, so an empty
-                # reconciliation result means the state changed underneath us
-                # or could not be safely restored. Never downgrade that to an
-                # unowned automatic system-proxy mutation.
-                return (), "restore_failed"
+                return (), "unowned"
         except RuntimeError:
             if not entered_lock:
                 return (), "busy"

@@ -41,7 +41,7 @@ def preset_sources(catalog, network_type):
         return []
     return [rows[0] for _key, rows in sorted(route_catalog_groups(catalog).items())
             if len(rows) == 1 and rows[0].get("network_type") == network_type
-            and not auto_route_unavailable_reason(rows[0])]
+            and not auto_route_unavailable_reason(rows[0], ai_only=network_type == "residential")]
 
 
 def _desired_network(service, preset_id):

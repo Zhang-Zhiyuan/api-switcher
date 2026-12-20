@@ -6,6 +6,7 @@ import atexit
 import os
 import shutil
 import tempfile
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,16 @@ def _cleanup_pytest_data_dir() -> None:
 
 
 atexit.register(_cleanup_pytest_data_dir)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_windows_proxy_discovery(monkeypatch):
+    """An empty test environment must not fall through to desktop WinINET."""
+    if os.name == "nt":
+        # urllib consults the registry even under a temporary USERPROFILE.
+        # Individual proxy tests can supply synthetic values on top of these.
+        monkeypatch.setattr(urllib.request, "getproxies_registry", lambda: {}, raising=False)
+        monkeypatch.setattr(urllib.request, "proxy_bypass_registry", lambda _host: False, raising=False)
 
 
 @pytest.fixture(scope="session")

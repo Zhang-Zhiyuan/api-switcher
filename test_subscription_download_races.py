@@ -64,6 +64,31 @@ def test_queued_old_url_rejected_before_network(monkeypatch, subscription):
         remote_proxy.fetch_proxy_subscription(URL, profile_id=subscription["id"])
 
 
+@pytest.mark.parametrize("new", [True, False])
+def test_immediate_download_uses_saved_source_revision(subscription, new):
+    profile = remote_proxy.save_proxy_subscription_profile(
+        "新链接", URL + "-next", profile_id="" if new else subscription["id"],
+    )
+    assert profile["source_revision"] != subscription["source_revision"]
+    result = remote_proxy.fetch_proxy_subscription(
+        profile["url"], profile_id=profile["id"],
+        _expected_identity=remote_proxy._subscription_download_identity(profile),
+    )
+    assert result.committed_cache_revision == remote_proxy.active_proxy_subscription_profile()["cache_revision"]
+
+
+def test_same_url_commit_before_download_lock_rejects_queued_refresh(monkeypatch, subscription):
+    expected = remote_proxy._subscription_download_identity(subscription)
+    profile_id = subscription["id"]
+    result = remote_proxy.fetch_proxy_subscription(URL, profile_id=profile_id)
+    current = remote_proxy.load_proxy_subscription_state()["profiles"][profile_id]
+    assert result.committed_cache_revision == current["cache_revision"] != subscription["cache_revision"]
+    monkeypatch.setattr(remote_proxy, "_download_proxy_subscription",
+                        lambda **_kwargs: pytest.fail("stale job reached network"))
+    with pytest.raises(RuntimeError, match="排队期间"):
+        remote_proxy.fetch_proxy_subscription(URL, profile_id=profile_id, _expected_identity=expected)
+
+
 def test_queued_download_never_recreates_deleted_profile(monkeypatch, subscription):
     remote_proxy.delete_proxy_subscription_profile(subscription["id"])
     monkeypatch.setattr(remote_proxy, "_download_proxy_subscription",
