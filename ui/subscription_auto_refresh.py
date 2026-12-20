@@ -227,7 +227,7 @@ def start_saved_refresh(tab, *, scope: str, thread_factory):
                         # SSH measurements belong to the targets on screen,
                         # not the saved timer allowlist or the Win11 cache.
                         if getattr(tab, "_proxy_latency_results", None):
-                            tab._retain_proxy_subscription_latencies(nodes)
+                            tab._retain_proxy_subscription_latencies(nodes, profile=saved.get(current_id))
                         tab._set_proxy_subscription_nodes(nodes, preserve_key=selected)
                     if has_source_identity:
                         from ui.subscription_view import mark_displayed_cache

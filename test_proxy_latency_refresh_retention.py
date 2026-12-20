@@ -1,5 +1,6 @@
 """Refreshes must not turn completed measurements back into untested rows."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -52,6 +53,36 @@ def test_late_cache_restore_keeps_results_completed_while_loading(cache_restore,
     setattr(h.tab, f"{h.prefix}_latency_results", {key: result})
     h.drain_callbacks()
     assert getattr(h.tab, f"{h.prefix}_latency_results")[key] is result
+
+
+def test_timer_rename_respects_displayed_profile_and_keeps_ssh_isolated(timer, monkeypatch):
+    from ui import subscription_view
+
+    tab = timer.tab
+    old = node(1)
+    renamed = replace(old, node=dict(old.node, name="renamed"))
+    old_key, live = measurement(old)
+    key, _ = measurement(renamed)
+    local = {"ok": True, "latency_ms": 90, "measured_at": live.measured_at}
+    profile = {"id": "a", "url": "https://example.test/a", "source_revision": "one",
+               "cache_revision": "new", "node_latencies": {key: local}}
+    state = {"profiles": {"a": profile, "b": {"id": "b"}}, "active_profile_id": "b"}
+    subscription_view.mark_displayed_cache(tab, {"a": dict(profile, cache_revision="old")}, "a", None)
+    setattr(tab, timer.prefix + "latency_results", {old_key: live})
+    if timer.kind == "ssh":
+        set_source(tab)
+        tab._proxy_subscription_nodes = (old,)
+    monkeypatch.setattr(remote_proxy, "load_proxy_subscription_state", lambda: state)
+    monkeypatch.setattr(worker, "refresh_saved_subscriptions", lambda *_a, **_kw: {
+        "results": {"a": SimpleNamespace(nodes=(renamed,))},
+        "result_sources": {"a": worker.subscription_source_identity("a", profile)},
+    })
+    timer.start()
+    values = getattr(tab, timer.prefix + "latency_results")
+    assert set(values) == {key}
+    assert remote_proxy.proxy_node_latency_measured_at(values[key]) == live.measured_at
+    assert remote_proxy.proxy_node_latency_ms(values[key]) == (12 if timer.kind == "ssh" else 90)
+    assert tab._displayed_subscription_cache == ("a", "one", "new")
 
 
 @pytest.mark.parametrize("failure", [False, True])

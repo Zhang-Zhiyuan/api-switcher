@@ -62,6 +62,7 @@ def view(monkeypatch, servers=("a",)):
     )
     for name in ("_measure_proxy_subscription_latencies", "_proxy_latency_source_signature",
                  "_sync_proxy_latency_target_context", "_measure_proxy_nodes_for_servers",
+                 "_retain_proxy_subscription_latencies",
                  "_aggregate_proxy_latency_results", "_cancel_proxy_subscription_quality"):
         setattr(obj, name, MethodType(getattr(module.SSHTab, name), obj))
     obj.messages, obj.renders, obj.callbacks, obj.tasks, obj.toasts = [], [], [], [], []
@@ -110,6 +111,83 @@ def complete(obj):
     for callback in obj.callbacks:
         callback()
     obj.callbacks.clear()
+
+
+def _partial_before_rename(monkeypatch):
+    obj = view(monkeypatch, ("a", "b"))
+    obj._server_profile_map = {"a": SimpleNamespace(host="a.example.test", port=22, username="synthetic")}
+    obj._displayed_subscription_cache = ("profile-a", "v1", "cache")
+    obj._sync_shared_proxy_subscription_profile = lambda: False
+    old = obj._proxy_subscription_nodes[0]
+    obj._proxy_subscription_nodes = [old]
+    earlier = replace(result(old), measured_at=(datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat())
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server",
+                        lambda name, items, **kwargs: {earlier.node_key: earlier} if name == "a" else {})
+    obj._measure_proxy_subscription_latencies(all_nodes=True)
+    complete(obj)
+    assert obj._proxy_latency_results[earlier.node_key].partial_coverage
+    renamed = replace(old, node=dict(old.node, name="synthetic-renamed"))
+    return obj, earlier, renamed, {"id": "profile-a", "source_revision": "v1"}
+
+
+def test_rename_preserves_ssh_verdict_timestamp_and_retries_only_missing_host(monkeypatch):
+    obj, earlier, renamed, profile = _partial_before_rename(monkeypatch)
+    key = remote_proxy.proxy_subscription_node_key(renamed)
+    assert key != earlier.node_key
+    obj._retain_proxy_subscription_latencies([renamed], profile=profile)
+    obj._proxy_subscription_nodes = [renamed]
+    assert set(obj._proxy_latency_results) == {key}
+    retained = obj._proxy_latency_results[key]
+    assert retained.node_key == key and retained.partial_coverage
+    assert retained.measured_at == earlier.measured_at
+    assert dict(retained.server_results) == {"a": replace(earlier, node_key=key)}
+    calls = []
+    later = replace(result(renamed), latency_ms=36)
+
+    def retry(name, items, **kwargs):
+        calls.append((name, tuple(items)))
+        return {key: later}
+
+    monkeypatch.setattr(remote_proxy, "measure_proxy_node_latencies_on_server", retry)
+    obj._measure_proxy_subscription_latencies(missing_only=True)
+    complete(obj)
+    assert calls == [("b", (renamed,))]
+    final = obj._proxy_latency_results[key]
+    assert final.latency_ms == 24 and not final.partial_coverage
+    assert final.measured_at == earlier.measured_at
+    assert dict(final.server_results) == {"a": replace(earlier, node_key=key), "b": later}
+
+
+@pytest.mark.parametrize("change", [
+    "unknown", "no_snapshot", "subscription", "source", "servers", "endpoint", "port",
+    "fallback_before", "fallback_now",
+])
+def test_rename_cannot_transfer_ssh_results_across_unknown_or_changed_context(monkeypatch, change):
+    obj, _, renamed, profile = _partial_before_rename(monkeypatch)
+    if change == "unknown":
+        obj._displayed_subscription_cache = ("profile-a", "", "cache")
+        profile.pop("source_revision")
+    elif change == "no_snapshot":
+        del obj._displayed_subscription_cache
+    elif change == "fallback_before":
+        module.subscription_view.mark_snapshot(obj, {
+            "active_profile_id": "profile-a",
+            "profiles": {"profile-a": dict(profile, cache_source_revision="unrelated")},
+        })
+    elif change == "fallback_now":
+        profile["cache_source_revision"] = "unrelated"
+    elif change == "subscription":
+        profile["id"] = "profile-b"
+    elif change == "source":
+        profile["source_revision"] = "v2"
+    elif change == "servers":
+        obj._selected_server_names = {"a", "c"}
+    elif change == "endpoint":
+        obj._server_profile_map["a"].host = "replacement.example.test"
+    elif change == "port":
+        renamed = replace(renamed, node=dict(renamed.node, port=8443))
+    obj._retain_proxy_subscription_latencies([renamed], profile=profile)
+    assert obj._proxy_latency_results == {} and obj._proxy_latency_server_count == 0
 
 
 def test_fill_gaps_rechecks_partial_node_only_and_accounts_for_changed_hosts(monkeypatch):

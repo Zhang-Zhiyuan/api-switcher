@@ -2595,16 +2595,26 @@ class SSHTab(ctk.CTkScrollableFrame):
         if repaint and had_results and getattr(self, "_proxy_subscription_nodes", ()):
             self._set_proxy_subscription_nodes(self._proxy_subscription_nodes)
 
-    def _retain_proxy_subscription_latencies(self, nodes):
-        """Keep unchanged nodes' own SSH results through subscription refresh."""
+    def _retain_proxy_subscription_latencies(self, nodes, *, profile=None):
+        """Keep SSH measurements inside the verified subscription and target scope."""
         self._sync_proxy_latency_target_context(getattr(self, "_selected_server_names", ()), repaint=False)
+        previous = self.__dict__.get("_displayed_subscription_cache")
+        profile = profile or {}
+        source = (profile.get("id"), profile.get("source_revision"))
+        if previous and source[0] and previous[:2] != (source[0], source[1] or ""):
+            self._proxy_latency_results = {}
         if not self._proxy_latency_results:
             self._proxy_latency_server_count = 0
             return
-        keys = {remote_proxy.proxy_subscription_node_key(item) for item in nodes}
-        self._proxy_latency_results = {
-            key: value for key, value in self._proxy_latency_results.items() if key in keys
-        }
+        from core.remote_proxy import retain_ssh_latencies
+
+        allow_rename = (bool(previous) and all(source) and previous[:2] == source
+                        and not self.__dict__.get("_displayed_cache_from_other_source")
+                        and profile.get("cache_source_revision", source[1]) == source[1])
+        self._proxy_latency_results = retain_ssh_latencies(
+            getattr(self, "_proxy_subscription_nodes", ()), nodes, self._proxy_latency_results,
+            allow_rename=allow_rename,
+        )
         if not self._proxy_latency_results:
             self._proxy_latency_server_count = 0
 
@@ -3662,7 +3672,9 @@ class SSHTab(ctk.CTkScrollableFrame):
             else:
                 cached_result = payload["cached"]
                 if cached_result and cached_result.nodes:
-                    self._retain_proxy_subscription_latencies(cached_result.nodes)
+                    self._retain_proxy_subscription_latencies(
+                        cached_result.nodes, profile=(state.get("profiles") or {}).get(state.get("active_profile_id")),
+                    )
                     self._proxy_quality_results = payload["qualities"]
                     self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
                     selected_key = subscription_view.selection_for_restore(self, state, getattr(self, "_proxy_subscription_picker", None))
@@ -4150,7 +4162,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                     )
                     # Retain our own source-qualified SSH results; never import
                     # the shared Win11 measurements into a remote view.
-                    self._retain_proxy_subscription_latencies(result.nodes)
+                    self._retain_proxy_subscription_latencies(result.nodes, profile=profile_snapshot)
                     self._proxy_quality_results = dict(profile_snapshot.get("node_qualities") or {})
                     self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
                     selected_key = (
@@ -4475,7 +4487,7 @@ class SSHTab(ctk.CTkScrollableFrame):
                     cached = payload.get("cached")
                     if cached and cached.nodes:
                         cached_state = payload.get("cached_state") or {}
-                        self._retain_proxy_subscription_latencies(cached.nodes)
+                        self._retain_proxy_subscription_latencies(cached.nodes, profile=cached_state)
                         self._proxy_quality_results = payload.get("qualities") or {}
                         self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
                         selected_key = str(cached_state.get("selected_node_key") or "")
@@ -4509,7 +4521,7 @@ class SSHTab(ctk.CTkScrollableFrame):
 
                 result = payload["result"]
                 state = current_state
-                self._retain_proxy_subscription_latencies(result.nodes)
+                self._retain_proxy_subscription_latencies(result.nodes, profile=(state.get("profiles") or {}).get(profile_id))
                 self._proxy_quality_results = remote_proxy.load_proxy_subscription_qualities(state)
                 self._proxy_prefer_quality_sort = bool(self._proxy_quality_results)
                 selected_key = str(state.get("selected_node_key") or "")

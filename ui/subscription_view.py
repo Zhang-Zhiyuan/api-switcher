@@ -36,16 +36,20 @@ def _snapshot(state):
 
 def mark_displayed_cache(tab, profiles, profile_id, result):
     cancel_wait(tab)
-    tab._displayed_subscription_cache = _version(profile_id, profiles.get(profile_id) or {}, result)
+    profile = profiles.get(profile_id) or {}
+    tab._displayed_subscription_cache = _version(profile_id, profile, result)
+    tab._displayed_cache_from_other_source = (
+        "cache_source_revision" in profile and profile["cache_source_revision"] != profile.get("source_revision")
+    )
     # A timer or a manual fetch can publish while a previous disk read waits
     # in the UI queue. That read must no longer replace the newer list.
     tab._subscription_cache_read = None
 
 
 def mark_snapshot(tab, state):
-    cancel_wait(tab)
-    tab._displayed_subscription_cache = _snapshot(state)
-    tab._subscription_cache_read = None
+    profile_id = str(state.get("active_profile_id") or "")
+    profiles = state.get("profiles") or {}
+    mark_displayed_cache(tab, profiles if profiles.get(profile_id) else {profile_id: state}, profile_id, None)
 
 
 def begin_read(tab, state, generation):
