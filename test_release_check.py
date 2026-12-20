@@ -6,6 +6,20 @@ from pathlib import Path
 import release_check
 
 
+def test_pytest_temp_is_a_git_discovery_boundary(pytestconfig, tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+
+    base = Path(pytestconfig.getoption("basetemp") or tempfile.gettempdir()).resolve()
+    assert tmp_path.is_relative_to(base)
+    assert base in [Path(p).resolve() for p in os.environ["GIT_CEILING_DIRECTORIES"].split(os.pathsep) if p]
+    if shutil.which("git"):
+        probe = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=tmp_path, capture_output=True, timeout=10)
+        assert probe.returncode != 0 and not probe.stdout
+
+
 def test_release_check_uses_external_system_pytest_tempdir():
     pytest_command = dict(release_check.CHECKS)["pytest"]
     workspace = Path(release_check.__file__).resolve().parent

@@ -240,6 +240,7 @@ def feedback_dialog(monkeypatch):
     dialog._destroyed = False
     dialog._error_label = Widget()
     dialog._form_scroll = SimpleNamespace(_parent_canvas=SimpleNamespace(
+        update_idletasks=lambda: None,
         yview_moveto=moves.append,
         bbox=lambda _tag: bounds[0],
         configure=lambda **options: regions.append(options["scrollregion"]),
@@ -273,6 +274,29 @@ def test_long_api_feedback_waits_for_delayed_wrap_then_reveals_latest_region(fee
     state.dialog._schedule_feedback_reveal()
     state.advance(1)
     assert state.moves == [1.0] and not state.pending
+
+
+def test_feedback_flushes_late_wrap_before_measuring_without_rescheduling(feedback_dialog):
+    state = feedback_dialog
+
+    def finish_layout():
+        state.bounds[0] = (0, 0, 1055, 2689)
+        state.dialog._schedule_feedback_reveal()
+
+    state.bounds[0] = (0, 0, 1055, 2252)
+    state.dialog._form_scroll._parent_canvas.update_idletasks = finish_layout
+    state.dialog._show_error("synthetic long message" * 18)
+    state.advance(0.121)
+    assert state.regions == [(0, 0, 1055, 2689)]
+    assert state.moves == [1.0] and not state.pending
+
+
+def test_feedback_cleared_during_layout_does_not_scroll(feedback_dialog):
+    state = feedback_dialog
+    state.dialog._form_scroll._parent_canvas.update_idletasks = lambda: state.dialog._show_status("")
+    state.dialog._show_error("previous message")
+    state.advance(0.121)
+    assert not state.moves and not state.regions and not state.pending
 
 
 def test_feedback_resize_debounce_has_a_bounded_lifetime(feedback_dialog):

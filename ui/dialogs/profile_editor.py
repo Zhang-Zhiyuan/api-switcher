@@ -624,7 +624,7 @@ class ProfileEditorDialog(ctk.CTkToplevel):
 
     def _schedule_feedback_reveal(self, _event=None) -> None:
         request = self.__dict__.get("_feedback_reveal_request")
-        if request is None or self._destroyed:
+        if request is None or self._destroyed or request.get("revealing"):
             return
         if request["after_id"] is not None:
             try:
@@ -635,14 +635,22 @@ class ProfileEditorDialog(ctk.CTkToplevel):
         def reveal():
             if self._destroyed or self.__dict__.get("_feedback_reveal_request") is not request:
                 return
-            # One feedback update gets one reveal, not a permanent scroll lock.
-            self._feedback_reveal_request = None
+            request["after_id"] = None
+            request["revealing"] = True
             try:
                 canvas = self._form_scroll._parent_canvas
+                # A busy event loop may run this timer before Tk finishes
+                # wrapping long feedback. Flush geometry, not input events.
+                canvas.update_idletasks()
+                if self._destroyed or self._feedback_reveal_request is not request:
+                    return
                 canvas.configure(scrollregion=canvas.bbox("all"))
                 canvas.yview_moveto(1.0)
             except Exception:
                 pass
+            finally:
+                if self._feedback_reveal_request is request:
+                    self._feedback_reveal_request = None
 
         try:
             # A single idle runs before some text-wrap/pack Configure events.
