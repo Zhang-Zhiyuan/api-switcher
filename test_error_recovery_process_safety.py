@@ -374,6 +374,7 @@ def test_watchdog_kill_during_redirected_child_leaves_no_temp_output_files(
     before = _api_switcher_temp_outputs()
     python_path = str(Path(sys.executable)).replace("'", "''")
     child_pid_path = tmp_path / "watchdog-child.pid"
+    child_marker = str(child_pid_path).replace("'", "''")
     child_code = (
         "import os,time;"
         f"open({str(child_pid_path)!r},'w').write(str(os.getpid()));"
@@ -382,10 +383,19 @@ def test_watchdog_kill_during_redirected_child_leaves_no_temp_output_files(
     script = f'''function Write-Log {{ param([string]$Message, [string]$Level = "INFO") }}
 {POWERSHELL_HARD_WATCHDOG_HELPER}
 {POWERSHELL_REDIRECTED_PROCESS_HELPER}
-$script:watchdog = Start-ApiSwitcherHookWatchdog -TimeoutMilliseconds 500
 $invocation = Start-ApiSwitcherRedirectedProcess `
     -FilePath '{python_path}' `
     -Arguments @('-c', '{child_code}')
+# A cold Windows PowerShell can spend the entire watchdog period loading
+# the process helper. Exercise cleanup only once the child is actually alive.
+$startup = [System.Diagnostics.Stopwatch]::StartNew()
+while (-not [System.IO.File]::Exists('{child_marker}')) {{
+    if ($invocation.Process.HasExited -or $startup.ElapsedMilliseconds -gt 2000) {{
+        throw 'redirected child failed to start'
+    }}
+    Start-Sleep -Milliseconds 10
+}}
+$script:watchdog = Start-ApiSwitcherHookWatchdog -TimeoutMilliseconds 500
 $invocation.Process.WaitForExit(10000) | Out-Null
 Write-Output "watchdog failed"
 '''

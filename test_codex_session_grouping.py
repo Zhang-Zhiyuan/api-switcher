@@ -88,6 +88,19 @@ def test_replayed_history_cannot_overwrite_thread_identity_or_hide_user_forks(so
     assert {item.session_id: item.codex_child_count for item in visible} == {"main": 2, "fork": 0}
 
 
+def test_user_forks_remain_visible_even_with_inherited_worker_metadata(source):
+    ssh, write = source
+    spawned = {"subagent": {"thread_spawn": {"parent_thread_id": "main"}}}
+    write("sessions/main.jsonl", _rollout(id="main", thread_source="user"))
+    write("sessions/user.jsonl", _rollout(id="user", thread_source="user", source=spawned))
+    write("sessions/fork.jsonl", _rollout(id="fork", parent_thread_id="main", forked_from_id="main"))
+    write("sessions/worker.jsonl", _rollout(
+        id="worker", source=spawned, thread_source="subagent", session_id="main", forked_from_id="main",
+    ))
+    visible = migration.list_sessions("codex", ssh_name=ssh)
+    assert {item.session_id: item.codex_child_count for item in visible} == {"main": 1, "user": 0, "fork": 0}
+
+
 def test_nested_workers_scale_without_recursion_and_read_only_the_header(source):
     ssh, write = source
     write("sessions/main.jsonl", _rollout(id="main"))

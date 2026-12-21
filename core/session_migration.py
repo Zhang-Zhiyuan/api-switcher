@@ -1248,6 +1248,8 @@ def _codex_id(value: Any) -> str:
 
 def _codex_relationship(meta: dict[str, Any]) -> tuple[str, str]:
     """Only explicit worker metadata links threads. User forks remain separate."""
+    if meta.get("thread_source") == "user":
+        return "", ""
     source = meta.get("source")
     subagent = source.get("subagent") if isinstance(source, dict) else None
     spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
@@ -1255,7 +1257,9 @@ def _codex_relationship(meta: dict[str, Any]) -> tuple[str, str]:
     if not parent and isinstance(spawn, dict):
         parent = _codex_id(spawn.get("parent_thread_id"))
     worker = subagent is not None or source == "subagent" or meta.get("thread_source") == "subagent"
-    if not worker and (not parent or meta.get("thread_source") == "user"):
+    # A user fork can share parent metadata with an agent. Actual workers
+    # also set forked_from_id, so honor that field only without a worker marker.
+    if not worker and (not parent or _codex_id(meta.get("forked_from_id"))):
         return "", ""
     return parent, _codex_id(meta.get("session_id"))
 
