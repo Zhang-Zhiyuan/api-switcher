@@ -2776,6 +2776,25 @@ def test_ssh_remote_file_replace_preserves_existing_file_during_fallback():
     assert any(source == "/written.json" and target.startswith("/written.json.bak.") for source, target in sftp.rename_calls)
 
 
+def test_ssh_fallback_never_deletes_a_target_it_cannot_back_up():
+    class BackupDenied(_FakeSFTP):
+        def posix_rename(self, source, target):
+            raise OSError("Operation unsupported")
+
+        def rename(self, source, target):
+            if source == "/existing.json":
+                raise PermissionError("backup denied")
+            raise OSError("rename denied")
+
+    sftp = BackupDenied()
+    sftp.files["/existing.json"] = b"keep"
+    sftp.files["/incoming.tmp"] = b"new"
+    before = dict(sftp.files)
+    with pytest.raises(PermissionError, match="backup denied"):
+        SSHManager()._replace_remote_file(sftp, "/incoming.tmp", "/existing.json")
+    assert sftp.files == before
+
+
 def test_remote_config_reads_json_with_utf8_bom():
     sftp = _FakeSFTP()
     sftp.files["/bom.json"] = b'\xef\xbb\xbf{"ok": true}'

@@ -334,11 +334,9 @@ class SSHManager:
                 target_moved = True
             except Exception as move_error:
                 if not self._is_not_found_error(move_error):
-                    logger.debug(f"Could not move existing remote file aside before replace: {move_error}")
-                    try:
-                        sftp.remove(target)
-                    except Exception:
-                        pass
+                    # Without a recoverable backup, deleting the destination
+                    # would lose the original on a second rename failure.
+                    raise
             try:
                 sftp.rename(source, target)
             except Exception:

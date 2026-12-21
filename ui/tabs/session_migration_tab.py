@@ -83,7 +83,11 @@ def _session_badge(record) -> str:
 
 def _export_skipped_hint(result) -> str:
     count = len(getattr(result, "skipped_keys", ()) or ())
-    return f"；{count} 个会话未导出，可能是文件缺失、无法读取或超过限制" if count else ""
+    hint = f"；{count} 个会话未导出，可能是文件缺失、无法读取或超过限制" if count else ""
+    support = _nonnegative_int(getattr(result, "skipped_support_files", 0))
+    if support:
+        hint += f"；{support} 个辅助文件未导出"
+    return hint
 
 
 class SessionMigrationTab(ctk.CTkScrollableFrame):
@@ -117,9 +121,11 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._provider_filter = "all"
         self._records: list[session_migration.SessionRecord] = []
         self._selected_keys: set[str] = set()
+        self._record_checks: dict[str, ctk.CTkCheckBox] = {}
         self._refresh_generation = 0
         self._refresh_in_progress = False
         self._refresh_requested = False
+        self._refresh_after_operation = False
         self._record_render_generation = 0
         self._record_render_after_id = None
         self._deferred_render_after_id = None
@@ -181,12 +187,27 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
     def _set_session_operation_busy(self, busy: bool) -> None:
         self._session_operation_in_progress = bool(busy)
-        state = "disabled" if busy else "normal"
-        for button in list(getattr(self, "_header_action_buttons", ()))[:4]:
+
+        def set_state(widget, idle="normal"):
+            if widget is None:
+                return
             try:
-                button.configure(state=state)
+                widget.configure(state="disabled" if busy else idle)
             except Exception:
-                pass
+                logger.debug("Session control no longer available", exc_info=True)
+
+        for button in getattr(self, "_header_action_buttons", ()):
+            set_state(button)
+        for name in ("_source_location_combo", "_target_location_combo", "_filter_combo"):
+            set_state(getattr(self, name, None), "readonly")
+        for name in ("_compact_export_checkbox", "_select_visible_button", "_clear_selection_button"):
+            set_state(getattr(self, name, None))
+        set_state(
+            getattr(self, "_codex_auxiliary_checkbox", None),
+            "disabled" if getattr(self, "_provider_filter", "all") == "claude" else "normal",
+        )
+        for check in getattr(self, "_record_checks", {}).values():
+            set_state(check)
 
     def _begin_session_operation(self, *, critical_key: str = "", critical_label: str = "") -> bool:
         operation_lock = getattr(self, "_session_operation_lock", None)
@@ -265,6 +286,9 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                 critical_end(critical_key)
             except Exception:
                 logger.exception("Failed to end session migration critical operation")
+        if getattr(self, "_refresh_after_operation", False):
+            self._refresh_after_operation = False
+            self._schedule_initial_refresh()
 
     def _abandon_session_operation(self) -> None:
         """Release the operation guard when no UI callback can be scheduled."""
@@ -371,6 +395,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._source_location_combo = ctk.CTkComboBox(
             source_group,
             values=location_values,
+            state="readonly",
             width=150,
             command=self._on_source_location_change,
             **combo_style(),
@@ -386,6 +411,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._target_location_combo = ctk.CTkComboBox(
             target_group,
             values=location_values,
+            state="readonly",
             width=150,
             **combo_style(),
         )
@@ -400,6 +426,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._filter_combo = ctk.CTkComboBox(
             type_group,
             values=list(self.FILTER_OPTIONS.keys()),
+            state="readonly",
             width=120,
             command=self._on_filter_change,
             **combo_style(),
@@ -599,15 +626,24 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
     def _schedule_initial_refresh(self):
         if self._initial_refresh_after_id or getattr(self, "_destroyed", False):
             return
+
+        def run():
+            self._initial_refresh_after_id = None
+            self.refresh()
+
         try:
-            self._initial_refresh_after_id = self.after(self.INITIAL_REFRESH_DELAY_MS, self.refresh)
+            self._initial_refresh_after_id = self.after(self.INITIAL_REFRESH_DELAY_MS, run)
         except Exception:
             self._initial_refresh_after_id = None
             self.refresh()
 
     def refresh(self):
-        self._initial_refresh_after_id = None
         if getattr(self, "_destroyed", False):
+            return
+        # A manual or post-import refresh supersedes any delayed refresh.
+        self._cancel_initial_refresh()
+        if getattr(self, "_session_operation_in_progress", False):
+            self._refresh_after_operation = True
             return
         if not is_active_tab(self):
             self._deferred_refresh_pending = True
@@ -636,6 +672,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             scan_options = {"include_codex_auxiliary": True} if self._show_codex_auxiliary() else {}
             source_ssh_name = self._current_source_ssh_name()
             source_label = self._endpoint_label(source_ssh_name)
+            self._record_checks = {}
             for widget in self._cards_frame.winfo_children():
                 widget.destroy()
 
@@ -708,6 +745,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
         self._records = []
         self._selected_keys.clear()
+        self._record_checks = {}
         for widget in self._cards_frame.winfo_children():
             widget.destroy()
         if self._stats_label:
@@ -734,6 +772,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._cancel_record_render()
         self._record_render_generation += 1
         generation = self._record_render_generation
+        self._record_checks = {}
         for widget in self._cards_frame.winfo_children():
             widget.destroy()
         records = list(self._records)
@@ -779,7 +818,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             self._render_record_batch(records, generation, start, total_count=total_count)
 
     def _update_stats_label(self, records=None):
-        if not self._stats_label:
+        if not self._stats_label or getattr(self, "_session_operation_in_progress", False):
             return
         records = list(self._records if records is None else records)
         summary = _session_record_summary(records, self._selected_keys)
@@ -816,7 +855,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._deferred_render_after_id = None
 
     def _cancel_initial_refresh(self):
-        if not self._initial_refresh_after_id:
+        if not getattr(self, "_initial_refresh_after_id", None):
             return
         try:
             self.after_cancel(self._initial_refresh_after_id)
@@ -845,6 +884,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             if frame is None:
                 return
             children = list(frame.winfo_children())
+            self._record_checks = {}
             if not children:
                 return
             for child in children:
@@ -961,15 +1001,18 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         top = ctk.CTkFrame(card, fg_color="transparent")
         top.pack(fill="x", padx=14, pady=(12, 4))
         selected_var = ctk.BooleanVar(value=record.key in self._selected_keys)
-        ctk.CTkCheckBox(
+        check = ctk.CTkCheckBox(
             top,
             text="",
             width=20,
             checkbox_width=18,
             checkbox_height=18,
             variable=selected_var,
+            state="disabled" if self._session_operation_in_progress else "normal",
             command=lambda key=record.key, var=selected_var: self._toggle_selected(key, var.get()),
-        ).pack(side="left", padx=(0, 6))
+        )
+        check.pack(side="left", padx=(0, 6))
+        self._record_checks[record.key] = check
         ctk.CTkLabel(
             top,
             text=_session_badge(record),
@@ -1029,6 +1072,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         return bool(option is not None and self._provider_filter != "claude" and option.get())
 
     def _on_filter_change(self, label: str):
+        if getattr(self, "_session_operation_in_progress", False):
+            return
         self._provider_filter = self.FILTER_OPTIONS.get(label, "all")
         checkbox = getattr(self, "_codex_auxiliary_checkbox", None)
         if checkbox is not None:
@@ -1042,6 +1087,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._refresh_scope(clear_selection=False)
 
     def _refresh_scope(self, *, clear_selection: bool):
+        if getattr(self, "_session_operation_in_progress", False):
+            return
         # Prevent a queued scan or a deferred refresh from re-exposing hidden
         # rows to "select all". Keep checks only if the next scan still shows them.
         if clear_selection:
@@ -1062,8 +1109,15 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             keys.intersection_update(record.key for record in records)
         return keys
 
+    def _can_edit_selection(self) -> bool:
+        return (
+            not getattr(self, "_session_operation_in_progress", False)
+            and not getattr(self, "_refresh_in_progress", False)
+            and bool(self._records)
+        )
+
     def _toggle_selected(self, key: str, selected: bool):
-        if getattr(self, "_refresh_in_progress", False) or not self._records:
+        if not self._can_edit_selection():
             return
         if selected:
             self._selected_keys.add(key)
@@ -1072,14 +1126,22 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._update_stats_label()
 
     def _select_visible(self):
-        if getattr(self, "_refresh_in_progress", False) or not self._records:
+        if not self._can_edit_selection():
             return
         self._selected_keys.update(record.key for record in self._records)
-        self._render_records()
+        # Cards are rendered in batches. Keep the scroll position and let
+        # newly rendered checkboxes pick up their state from _selected_keys.
+        for check in getattr(self, "_record_checks", {}).values():
+            check.select()
+        self._update_stats_label()
 
     def _clear_selection(self):
+        if not self._can_edit_selection():
+            return
         self._selected_keys.clear()
-        self._render_records()
+        for check in getattr(self, "_record_checks", {}).values():
+            check.deselect()
+        self._update_stats_label()
 
     def _export_selected(self):
         selected_keys = self._selection_snapshot()
@@ -1110,7 +1172,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         if not self._begin_session_operation():
             return
         if self._stats_label:
-            self._stats_label.configure(text=f"正在导出已选 {len(selected_keys)} 个会话...")
+            self._stats_label.configure(text=f"正在从{self._endpoint_label(source_ssh_name)}导出 {len(selected_keys)} 条记录...")
 
         def worker():
             try:
@@ -1121,7 +1183,15 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                     provider_filter=provider_filter,
                     content_mode=content_mode,
                 )
-                payload = {"result": result, "error": None}
+                # The destination may be on a network share. Keep filesystem
+                # access off the Tk thread, including the final size lookup.
+                package_size = None
+                if result.session_count and result.file_count:
+                    try:
+                        package_size = result.path.stat().st_size
+                    except OSError:
+                        package_size = result.total_bytes
+                payload = {"result": result, "package_size": package_size, "error": None}
             except Exception as exc:
                 payload = {"result": None, "error": str(exc)}
 
@@ -1143,14 +1213,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                     )
                     self._update_stats_label()
                     return
-                try:
-                    package_size = result.path.stat().st_size
-                except OSError:
-                    package_size = result.total_bytes
                 mode_label = "精简" if result.content_mode == session_migration.CONTENT_MODE_COMPACT else "完整"
                 message = (
                     f"{mode_label}会话迁移包已导出: {result.session_count} 个会话, "
-                    f"{result.file_count} 个文件, 包大小 {session_migration.format_size(package_size)}"
+                    f"{result.file_count} 个文件, 包大小 {session_migration.format_size(payload['package_size'])}"
                 )
                 if result.omitted_output_count:
                     message += (
@@ -1309,16 +1375,22 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
     def _show_import_result(self, result: session_migration.SessionImportResult, *, exported=None):
         skipped = _export_skipped_hint(exported)
+        repaired = _nonnegative_int(getattr(result, "repaired_indexes", 0))
         if result.session_count and result.file_count:
             action = "会话已迁移到目标" if exported is not None else "会话迁移包已导入"
             message = f"{action}: {result.session_count} 个会话, {result.file_count} 个文件"
+        elif repaired:
+            message = "已保留目标上的对话文件"
         else:
             message = f"目标未新增会话，写入 {result.file_count} 个文件"
-        if result.skipped_existing:
-            message += f"，跳过已有文件 {result.skipped_existing} 个"
+        if repaired:
+            message += f"，已补回 {repaired} 条 Codex 会话索引"
+        skipped_existing = max(0, result.skipped_existing - repaired)
+        if skipped_existing:
+            message += f"，跳过已有文件 {skipped_existing} 个"
         if result.skipped_invalid:
             message += f"，跳过无效条目 {result.skipped_invalid} 个"
-        if skipped or result.skipped_existing or result.skipped_invalid or not result.session_count or not result.file_count:
+        if skipped or skipped_existing or result.skipped_invalid or not (repaired or result.session_count and result.file_count):
             show_toast(self.winfo_toplevel(), message + skipped, severity="warning")
         else:
             show_toast(self.winfo_toplevel(), message)
@@ -1369,7 +1441,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             return
         provider_filter = self._provider_filter
         if self._stats_label:
-            self._stats_label.configure(text="正在迁移选中会话...")
+            self._stats_label.configure(
+                text=f"正在将 {len(selected_keys)} 条记录从{self._endpoint_label(source_ssh_name)}"
+                     f"迁移到{self._endpoint_label(target_ssh_name)}..."
+            )
 
         def worker():
             temp_path = None

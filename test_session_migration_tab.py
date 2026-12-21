@@ -8,6 +8,7 @@ from ui.tabs.session_migration_tab import (
     SESSION_MIGRATION_THREE_ACTION_COLUMNS_MIN_WIDTH,
     SESSION_MIGRATION_WIDE_MIN_WIDTH,
     SessionMigrationTab,
+    _export_skipped_hint,
     _session_badge,
     _session_migration_layout,
     _session_record_summary,
@@ -52,6 +53,21 @@ class _CriticalTop:
 
     def _abandon_critical_operation(self, key):
         self.abandoned.append(key)
+
+
+def test_repaired_index_notice_does_not_claim_a_new_file(monkeypatch):
+    messages = []
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.show_toast",
+        lambda _top, message, **kwargs: messages.append((message, kwargs)),
+    )
+    tab = object.__new__(SessionMigrationTab)
+    tab.winfo_toplevel = lambda: "top"
+    tab.refresh = lambda: None
+    tab._show_import_result(SimpleNamespace(
+        session_count=0, file_count=0, skipped_existing=1, skipped_invalid=0, repaired_indexes=1,
+    ))
+    assert messages == [("已保留目标上的对话文件，已补回 1 条 Codex 会话索引", {})]
 
 
 def test_session_record_summary_counts_visible_selection_and_size():
@@ -188,8 +204,17 @@ def test_session_export_helper_preserves_explicit_empty_selection(monkeypatch):
     assert captured == [("out.asxsession", set(), "compact")]
 
 
+def test_session_export_skips_distinguish_support_files_from_missing_sessions():
+    result = SimpleNamespace(skipped_keys=[], skipped_support_files=2)
+    assert _export_skipped_hint(result) == "；2 个辅助文件未导出"
+    result.skipped_keys = ["missing"]
+    hint = _export_skipped_hint(result)
+    assert "1 个会话未导出" in hint and "2 个辅助文件未导出" in hint
+
+
 def test_session_export_worker_uses_snapshotted_provider_filter(monkeypatch):
     captured = []
+    size_lookups = []
     pending_threads = []
 
     class ControlledThread:
@@ -217,7 +242,7 @@ def test_session_export_worker_uses_snapshotted_provider_filter(monkeypatch):
         lambda output_path, source, **kwargs: captured.append(
             (output_path, source, kwargs["provider_filter"])
         ) or SimpleNamespace(
-            path=SimpleNamespace(stat=lambda: SimpleNamespace(st_size=1)),
+            path=SimpleNamespace(stat=lambda: size_lookups.append(output_path) or SimpleNamespace(st_size=1)),
             total_bytes=1,
             content_mode="full",
             session_count=1,
@@ -235,9 +260,12 @@ def test_session_export_worker_uses_snapshotted_provider_filter(monkeypatch):
 
     SessionMigrationTab._export_selected(tab)
     tab._provider_filter = "codex"
+    assert not size_lookups
     pending_threads[0].target()
 
     assert captured == [("out.asxsession", "gpu", "claude")]
+    # The UI dispatcher above does not execute the completion callback.
+    assert size_lookups == ["out.asxsession"]
 
 
 @pytest.mark.parametrize("transfer", [False, True])
@@ -363,6 +391,73 @@ def test_session_filter_change_clears_stale_selection_before_async_refresh():
     assert refreshed == [True]
 
 
+def test_session_bulk_selection_updates_rendered_checks_without_rebuilding_cards():
+    tab = object.__new__(SessionMigrationTab)
+    tab._records = [SimpleNamespace(key="shown"), SimpleNamespace(key="pending")]
+    tab._selected_keys = set()
+    tab._stats_label = _ConfigRecorder()
+    toggles = []
+    tab._record_checks = {
+        "shown": SimpleNamespace(select=lambda: toggles.append(True), deselect=lambda: toggles.append(False))
+    }
+    tab._render_records = lambda: pytest.fail("bulk selection must preserve the current batch and scroll position")
+    tab._select_visible()
+    assert tab._selected_keys == {"shown", "pending"}
+    assert "已选 2" in tab._stats_label.configurations[-1]["text"]
+    tab._clear_selection()
+    assert not tab._selected_keys
+    assert "已选 0" in tab._stats_label.configurations[-1]["text"]
+    assert toggles == [True, False]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_session_operation_locks_scope_preserves_progress_and_coalesces_refresh(provider):
+    tab = object.__new__(SessionMigrationTab)
+    tab._provider_filter = provider
+    tab._records = [SimpleNamespace(key="selected"), SimpleNamespace(key="other")]
+    tab._selected_keys = {"selected"}
+    tab._stats_label = _ConfigRecorder()
+    tab._stats_label.configure(text="正在迁移")
+    tab._header_action_buttons = [_ConfigRecorder() for _ in range(5)]
+    tab._source_location_combo = _ConfigRecorder()
+    tab._target_location_combo = _ConfigRecorder()
+    tab._filter_combo = _ConfigRecorder()
+    tab._compact_export_checkbox = _ConfigRecorder()
+    tab._codex_auxiliary_checkbox = _ConfigRecorder()
+    tab._select_visible_button = _ConfigRecorder()
+    tab._clear_selection_button = _ConfigRecorder()
+    tab._record_checks = {"selected": _ConfigRecorder()}
+    combos = [tab._source_location_combo, tab._target_location_combo, tab._filter_combo]
+    controls = [
+        *tab._header_action_buttons, tab._compact_export_checkbox, tab._select_visible_button,
+        tab._clear_selection_button, *tab._record_checks.values(),
+    ]
+    scheduled = []
+    tab._schedule_initial_refresh = lambda: scheduled.append(True)
+    assert tab._begin_session_operation()
+    assert all(widget.configurations[-1]["state"] == "disabled"
+               for widget in [*combos, *controls, tab._codex_auxiliary_checkbox])
+    tab._on_source_location_change("本机")
+    tab._on_filter_change("全部")
+    tab._on_codex_auxiliary_change()
+    tab._toggle_selected("selected", False)
+    tab._clear_selection()
+    tab._select_visible()
+    tab.refresh()
+    tab.refresh()
+    tab._update_stats_label()
+    assert tab._provider_filter == provider and tab._selected_keys == {"selected"}
+    assert len(tab._records) == 2 and not scheduled
+    assert tab._stats_label.configurations == [{"text": "正在迁移"}]
+    tab._end_session_operation()
+    assert scheduled == [True]
+    assert all(widget.configurations[-1]["state"] == "readonly" for widget in combos)
+    assert all(widget.configurations[-1]["state"] == "normal" for widget in controls)
+    assert tab._codex_auxiliary_checkbox.configurations[-1]["state"] == (
+        "disabled" if provider == "claude" else "normal"
+    )
+
+
 def test_session_migration_layout_breakpoints_keep_actions_reachable():
     assert _session_migration_layout(SESSION_MIGRATION_WIDE_MIN_WIDTH) == ("wide", 5)
     assert _session_migration_layout(SESSION_MIGRATION_WIDE_MIN_WIDTH - 1) == ("compact", 3)
@@ -393,11 +488,14 @@ def test_session_migration_refresh_defers_when_inactive(monkeypatch):
     tab._initial_refresh_after_id = "initial"
     tab._deferred_refresh_pending = False
     tab._cards_frame = object()
+    cancelled = []
+    tab.after_cancel = cancelled.append
 
     monkeypatch.setattr("ui.tabs.session_migration_tab.is_active_tab", lambda _widget: False)
 
     SessionMigrationTab.refresh(tab)
 
+    assert cancelled == ["initial"]
     assert tab._initial_refresh_after_id is None
     assert tab._deferred_refresh_pending is True
 

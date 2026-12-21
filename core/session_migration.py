@@ -52,6 +52,10 @@ class SessionSourceChangedError(ValueError):
     """A selected source changed after its export size was validated."""
 
 
+class SessionPackageWriteError(OSError):
+    """An opened ZIP member cannot safely be discarded after a write error."""
+
+
 class SessionLineTooLargeError(ValueError):
     """The session can be copied verbatim but cannot be compacted safely."""
 
@@ -118,6 +122,7 @@ class SessionExportResult:
     content_mode: str = CONTENT_MODE_FULL
     omitted_output_count: int = 0
     omitted_bytes: int = 0
+    skipped_support_files: int = 0
 
 
 @dataclass(frozen=True)
@@ -126,6 +131,7 @@ class SessionImportResult:
     file_count: int
     skipped_existing: int
     skipped_invalid: int
+    repaired_indexes: int = 0
 
 
 @dataclass(frozen=True)
@@ -279,6 +285,50 @@ def list_remote_sessions(
                 pass
 
 
+def _selected_codex_records(
+    keys: set[str], codex_home: Path | str, *, ssh_name: str = "", sftp=None,
+) -> list[SessionRecord] | None:
+    """Resolve exact Codex keys without downloading previews of every SSH rollout.
+
+    Listing has already determined which rows to show. Revalidate each selected
+    path and read its own header, including explicitly selected copies/workers.
+    Mixed selections and older key formats still use the standard listing.
+    """
+    prefix = f"ssh:{ssh_name}:codex:" if ssh_name else "codex:"
+    if not all(key.startswith(prefix + "sessions/") for key in keys):
+        return None
+    if sftp is not None and len(keys) > MAX_REMOTE_SESSION_FILES:
+        raise ValueError("选择的远端会话过多，请分批导出")
+    index = (
+        _read_remote_codex_index(sftp, str(codex_home)) if sftp is not None
+        else _read_codex_index(Path(codex_home))
+    )
+    records = []
+    for key in sorted(keys):
+        relative = key[len(prefix):]
+        try:
+            _validate_provider_session_path("codex", relative)
+            if not relative.endswith(".jsonl"):
+                continue
+            if sftp is None:
+                home = Path(codex_home)
+                path = home / relative
+                root = home / "sessions"
+                info = _validate_local_source_file(path, root)
+                with _open_validated_local_source(path, root, info) as source:
+                    thread = _read_codex_thread(source, path, relative, info, index)
+            else:
+                path = posixpath.join(str(codex_home), relative)
+                _, info = _remote_export_file_info(sftp, path, str(codex_home), "codex")
+                with sftp.open(path, "rb") as source:
+                    _validate_open_remote_source(sftp, path, source, info)
+                    thread = _read_codex_thread(source, path, relative, info, index, ssh_name)
+        except (OSError, ValueError, EOFError):
+            continue
+        records.append(thread.record)
+    return sorted(records, key=lambda item: item.updated_at or item.created_at, reverse=True)
+
+
 def export_sessions(
     output_path: str | Path,
     selected_keys: set[str] | list[str] | tuple[str, ...],
@@ -298,13 +348,16 @@ def export_sessions(
     _validate_local_export_path(output_path, claude_home, codex_home)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    records = list_sessions("all", claude_home=claude_home, codex_home=codex_home)
-    selected = [record for record in _session_view(records, True) if record.key in keys]
+    selected = _selected_codex_records(keys, codex_home)
+    if selected is None:
+        records = list_sessions("all", claude_home=claude_home, codex_home=codex_home)
+        selected = [record for record in _session_view(records, True) if record.key in keys]
     skipped_keys = sorted(keys - {record.key for record in selected})
     if not selected:
         raise ValueError("没有找到可导出的会话")
 
     manifest_entries: list[dict[str, Any]] = []
+    skipped_support_files = 0
     file_count = 0
     total_bytes = 0
     omitted_output_count = 0
@@ -322,8 +375,7 @@ def export_sessions(
                     record,
                     include_support_files=content_mode == CONTENT_MODE_FULL,
                 ):
-                    if total_bytes >= MAX_PACKAGE_TOTAL_BYTES:
-                        break
+                    is_main = file_path == record.source_path
                     try:
                         relative_path, file_info = _local_export_file_info(
                             file_path,
@@ -332,14 +384,19 @@ def export_sessions(
                         )
                         size = int(file_info.st_size)
                     except (OSError, ValueError):
+                        if is_main:
+                            break
+                        skipped_support_files += 1
                         continue
-                    is_main = file_path == record.source_path
                     compact_main = content_mode == CONTENT_MODE_COMPACT and is_main
                     output_limit = _package_file_limit(
                         record.provider, relative_path, total_bytes,
                         main=is_main and relative_path == record.relative_path,
                     )
-                    if not compact_main and not 0 <= size <= output_limit:
+                    if output_limit <= 0 or (not compact_main and not 0 <= size <= output_limit):
+                        if is_main:
+                            break
+                        skipped_support_files += 1
                         continue
                     if len(entry["files"]) >= MAX_SESSION_EXPORT_FILES:
                         raise ValueError(
@@ -347,6 +404,7 @@ def export_sessions(
                         )
 
                     archive_path = f"files/{index}/{relative_path}"
+                    written_size = None
                     try:
                         source_root = _local_provider_session_root(home, record.provider)
                         with _open_validated_local_source(file_path, source_root, file_info) as source:
@@ -361,14 +419,21 @@ def export_sessions(
                             else:
                                 with _open_package_writer(bundle, archive_path, size) as target:
                                     written_size = _copy_binary_stream(source, target, size)
+                                    if written_size != size:
+                                        raise SessionSourceChangedError("会话文件在导出期间被截断，请重试")
                                 file_omitted_count = 0
                                 file_omitted_bytes = 0
-                    except (SessionSourceChangedError, SessionLineTooLargeError):
+                    except (SessionSourceChangedError, SessionLineTooLargeError, SessionPackageWriteError):
                         # The ZIP entry may already contain partial bytes. Abort
                         # the temporary package instead of returning a bloated
                         # archive whose manifest omits that orphan entry.
                         raise
                     except (OSError, ValueError):
+                        if written_size is not None:
+                            raise
+                        if is_main:
+                            break
+                        skipped_support_files += 1
                         continue
                     file_entry = {
                         "relative_path": relative_path,
@@ -408,7 +473,7 @@ def export_sessions(
                 "sessions": manifest_entries,
             }
             bundle.writestr("manifest.json", _encode_manifest(manifest))
-        _publish_session_package(tmp_output, output_path, manifest_entries)
+        _publish_session_package(tmp_output, output_path, manifest_entries, bool(skipped_keys or skipped_support_files))
     except Exception:
         tmp_output.unlink(missing_ok=True)
         raise
@@ -419,6 +484,7 @@ def export_sessions(
         file_count=file_count,
         total_bytes=total_bytes,
         skipped_keys=sorted(set(skipped_keys)),
+        skipped_support_files=skipped_support_files,
         content_mode=content_mode,
         omitted_output_count=omitted_output_count,
         omitted_bytes=omitted_bytes,
@@ -445,13 +511,8 @@ def export_remote_sessions(
     codex_home = _remote_provider_home(client, profile, "codex")
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    records = list_remote_sessions(ssh_name, provider)
-    selected = [record for record in _session_view(records, True) if record.key in keys]
-    skipped_keys = sorted(keys - {record.key for record in selected})
-    if not selected:
-        raise ValueError("没有找到可导出的会话")
-
     manifest_entries: list[dict[str, Any]] = []
+    skipped_support_files = 0
     file_count = 0
     total_bytes = 0
     omitted_output_count = 0
@@ -460,6 +521,15 @@ def export_remote_sessions(
     sftp = None
     try:
         sftp = client.open_sftp()
+        selected = None
+        if (provider or "all").lower() in {"all", "codex"}:
+            selected = _selected_codex_records(keys, codex_home, ssh_name=ssh_name, sftp=sftp)
+        if selected is None:
+            records = list_remote_sessions(ssh_name, provider)
+            selected = [record for record in _session_view(records, True) if record.key in keys]
+        skipped_keys = sorted(keys - {record.key for record in selected})
+        if not selected:
+            raise ValueError("没有找到可导出的会话")
         with zipfile.ZipFile(tmp_output, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
             for index, record in enumerate(selected):
                 home = claude_home if record.provider == "claude" else codex_home
@@ -473,8 +543,7 @@ def export_remote_sessions(
                     record,
                     include_support_files=content_mode == CONTENT_MODE_FULL,
                 ):
-                    if total_bytes >= MAX_PACKAGE_TOTAL_BYTES:
-                        break
+                    is_main = remote_path == record.remote_path
                     try:
                         relative_path, info = _remote_export_file_info(
                             sftp,
@@ -483,15 +552,20 @@ def export_remote_sessions(
                             record.provider,
                         )
                     except Exception:
+                        if is_main:
+                            break
+                        skipped_support_files += 1
                         continue
                     size = int(getattr(info, "st_size", 0) or 0)
-                    is_main = remote_path == record.remote_path
                     compact_main = content_mode == CONTENT_MODE_COMPACT and is_main
                     output_limit = _package_file_limit(
                         record.provider, relative_path, total_bytes,
                         main=is_main and relative_path == record.relative_path,
                     )
-                    if not compact_main and not 0 <= size <= output_limit:
+                    if output_limit <= 0 or (not compact_main and not 0 <= size <= output_limit):
+                        if is_main:
+                            break
+                        skipped_support_files += 1
                         continue
                     if len(entry["files"]) >= MAX_SESSION_EXPORT_FILES:
                         raise ValueError(
@@ -499,6 +573,7 @@ def export_remote_sessions(
                         )
 
                     archive_path = f"files/{index}/{relative_path}"
+                    written_size = None
                     try:
                         with sftp.open(remote_path, "rb") as source:
                             _validate_open_remote_source(sftp, remote_path, source, info)
@@ -519,9 +594,14 @@ def export_remote_sessions(
                                 )
                                 file_omitted_count = 0
                                 file_omitted_bytes = 0
-                    except SessionLineTooLargeError:
+                    except (SessionLineTooLargeError, SessionPackageWriteError):
                         raise
                     except Exception:
+                        if written_size is not None:
+                            raise
+                        if is_main:
+                            break
+                        skipped_support_files += 1
                         continue
                     file_entry = {
                         "relative_path": relative_path,
@@ -561,7 +641,7 @@ def export_remote_sessions(
                 "sessions": manifest_entries,
             }
             bundle.writestr("manifest.json", _encode_manifest(manifest))
-        _publish_session_package(tmp_output, output_path, manifest_entries)
+        _publish_session_package(tmp_output, output_path, manifest_entries, bool(skipped_keys or skipped_support_files))
     except Exception:
         tmp_output.unlink(missing_ok=True)
         raise
@@ -578,6 +658,7 @@ def export_remote_sessions(
         file_count=file_count,
         total_bytes=total_bytes,
         skipped_keys=sorted(set(skipped_keys)),
+        skipped_support_files=skipped_support_files,
         content_mode=content_mode,
         omitted_output_count=omitted_output_count,
         omitted_bytes=omitted_bytes,
@@ -595,7 +676,7 @@ def import_sessions(
     claude_home = claude_home or default_claude_home()
     codex_home = codex_home or default_codex_home()
     target_project_text = _normalize_project_path(target_project_path)
-    imported_codex: list[dict[str, Any]] = []
+    codex_candidates = []
     imported_sessions: set[str] = set()
     file_count = 0
     skipped_existing = 0
@@ -634,7 +715,13 @@ def import_sessions(
                     skipped_invalid += 1
                     continue
 
+                codex_main = (
+                    provider == "codex" and file_entry.get("main") is True
+                    and relative_path == session.get("relative_path") and destination.suffix.lower() == ".jsonl"
+                )
                 if destination_exists and not overwrite:
+                    if codex_main:
+                        codex_candidates.append((session, info, destination, True))
                     skipped_existing += 1
                     continue
                 if imported_bytes + info.file_size > MAX_PACKAGE_TOTAL_BYTES:
@@ -673,21 +760,21 @@ def import_sessions(
                 source_bytes += info.file_size
                 file_count += 1
                 imported_main = imported_main or file_entry.get("main") is True
+                if codex_main:
+                    codex_candidates.append((session, info, destination, False))
 
             if imported_main:
                 key = f"{provider}:{session.get('relative_path', '')}"
                 imported_sessions.add(key)
-                if provider == "codex":
-                    imported_codex.append(session)
 
-    if imported_codex:
-        _update_codex_index(codex_home, imported_codex)
+        repaired_indexes = _finish_codex_index(bundle, codex_home, codex_candidates, target_project_text)
 
     return SessionImportResult(
         session_count=len(imported_sessions),
         file_count=file_count,
         skipped_existing=skipped_existing,
         skipped_invalid=skipped_invalid,
+        repaired_indexes=repaired_indexes,
     )
 
 
@@ -702,7 +789,7 @@ def import_sessions_to_ssh(
     claude_home = _remote_provider_home(client, profile, "claude")
     codex_home = _remote_provider_home(client, profile, "codex")
     target_project_text = _normalize_remote_project_path(client, target_project_path)
-    imported_codex: list[dict[str, Any]] = []
+    codex_candidates = []
     imported_sessions: set[str] = set()
     file_count = 0
     skipped_existing = 0
@@ -751,7 +838,13 @@ def import_sessions_to_ssh(
                     except ValueError:
                         skipped_invalid += 1
                         continue
+                    codex_main = (
+                        provider == "codex" and file_entry.get("main") is True
+                        and relative_path == session.get("relative_path") and destination.lower().endswith(".jsonl")
+                    )
                     if destination_exists and not overwrite:
+                        if codex_main:
+                            codex_candidates.append((session, info, destination, True))
                         skipped_existing += 1
                         continue
 
@@ -791,14 +884,13 @@ def import_sessions_to_ssh(
                     source_bytes += info.file_size
                     file_count += 1
                     imported_main = imported_main or file_entry.get("main") is True
+                    if codex_main:
+                        codex_candidates.append((session, info, destination, False))
 
                 if imported_main:
                     key = f"{provider}:{session.get('relative_path', '')}"
                     imported_sessions.add(key)
-                    if provider == "codex":
-                        imported_codex.append(session)
-        if imported_codex:
-            _update_remote_codex_index(sftp, codex_home, imported_codex)
+            repaired_indexes = _finish_codex_index(bundle, codex_home, codex_candidates, target_project_text, sftp=sftp)
     finally:
         if sftp:
             try:
@@ -811,6 +903,7 @@ def import_sessions_to_ssh(
         file_count=file_count,
         skipped_existing=skipped_existing,
         skipped_invalid=skipped_invalid,
+        repaired_indexes=repaired_indexes,
     )
 
 
@@ -879,13 +972,24 @@ def _nonnegative_manifest_int(value: Any) -> int:
         return 0
 
 
-def _publish_session_package(tmp_output: Path, output_path: Path, entries: list[dict[str, Any]]) -> None:
-    # A skipped selection may produce a diagnostic manifest, but must never
-    # replace an existing backup with an empty one.
-    if not entries and output_path.exists():
-        tmp_output.unlink(missing_ok=True)
+def _publish_session_package(
+    tmp_output: Path, output_path: Path, entries: list[dict[str, Any]], incomplete: bool,
+) -> None:
+    if entries and not incomplete:
+        replace_with_retry(tmp_output, output_path)
         return
-    replace_with_retry(tmp_output, output_path)
+    # Only create a new file for a partial result. Checking exists() before
+    # replace would still lose a backup created while this export was running.
+    try:
+        if os.name == "nt":
+            os.rename(tmp_output, output_path)
+        else:
+            os.link(tmp_output, output_path)
+    except FileExistsError as exc:
+        if entries:
+            raise ValueError("部分记录未能导出，已保留原迁移包。请刷新后分批导出或另存新文件。") from exc
+    finally:
+        tmp_output.unlink(missing_ok=True)
 
 
 def _encode_manifest(manifest: dict[str, Any]) -> bytes:
@@ -1020,10 +1124,19 @@ def _copy_session_jsonl(
     return written_size, omitted_output_count, omitted_bytes
 
 
+@contextmanager
 def _open_package_writer(bundle: zipfile.ZipFile, archive_path: str, size: int):
     # ZipFile.open(name, "w") does not know the input size. Reserve the same
     # compression headroom as zipfile does for entries of known length.
-    return bundle.open(archive_path, "w", force_zip64=size * 1.05 > zipfile.ZIP64_LIMIT)
+    try:
+        with bundle.open(archive_path, "w", force_zip64=size * 1.05 > zipfile.ZIP64_LIMIT) as target:
+            yield target
+    except SessionSourceChangedError:
+        raise
+    except Exception as exc:
+        # Once a ZIP member has been opened its bytes and directory entry
+        # cannot be removed. Never publish the partially written archive.
+        raise SessionPackageWriteError("迁移包写入中断，已取消本次导出，请检查磁盘空间和源文件。") from exc
 
 
 def _write_compact_stream_to_bundle(
@@ -1283,10 +1396,8 @@ def _read_codex_thread(
             # Replayed/forked history may contain additional metadata. Only the
             # rollout's own header identifies its thread.
             have_meta = True
-            thread_id = _codex_id(payload.get("id")) or _codex_id(payload.get("thread_id"))
+            thread_id = _codex_thread_id(payload)
             parent_id, root_id = _codex_relationship(payload)
-            if not (parent_id or root_id or thread_id):
-                thread_id = _codex_id(payload.get("session_id"))
             project_path = str(payload.get("cwd") or "")
             model = str(payload.get("model") or payload.get("model_provider") or "")
             created_at = str(payload.get("timestamp") or created_at)
@@ -1437,76 +1548,6 @@ def _parse_remote_claude_session(path: str, claude_home: str, ssh_name: str, att
         source_path=Path(relative_path),
         relative_path=relative_path,
         project_key=project_key,
-        project_path=project_path,
-        created_at=created_at,
-        updated_at=updated_at,
-        size_bytes=int(getattr(attr, "st_size", 0) or 0),
-        message_count=message_count,
-        model=model,
-        origin="ssh",
-        ssh_name=ssh_name,
-        remote_path=path,
-    )
-
-
-def _parse_remote_codex_session(
-    path: str,
-    codex_home: str,
-    ssh_name: str,
-    attr,
-    text: str,
-    index: dict[str, dict[str, Any]],
-) -> SessionRecord:
-    relative_path = _remote_relative_to_home(path, codex_home)
-    session_id = _posix_stem(path)
-    title = ""
-    summary = ""
-    project_path = ""
-    created_at = ""
-    updated_at = _remote_file_time_iso(attr)
-    model = ""
-    message_count = 0
-
-    for item in _iter_jsonl_text(text):
-        timestamp = str(item.get("timestamp") or "")
-        created_at = created_at or timestamp
-        updated_at = max(updated_at, timestamp) if timestamp else updated_at
-
-        item_type = item.get("type")
-        payload = item.get("payload")
-        if item_type == "session_meta" and isinstance(payload, dict):
-            session_id = str(payload.get("id") or session_id)
-            project_path = project_path or str(payload.get("cwd") or "")
-            model = str(payload.get("model") or payload.get("model_provider") or model)
-            created_at = str(payload.get("timestamp") or created_at)
-        elif item_type == "response_item" and isinstance(payload, dict):
-            if payload.get("type") == "message":
-                message_count += 1
-                if payload.get("role") == "user" and not summary:
-                    text_value = _extract_text(payload.get("content"))
-                    if not _is_context_message(text_value):
-                        summary = _clean_text(text_value)
-                        title = _title_from_summary(summary, f"Codex {session_id[:8]}")
-
-    indexed = index.get(session_id, {})
-    indexed_title = _clean_text(str(indexed.get("thread_name") or ""))
-    if indexed_title and not _is_context_message(indexed_title):
-        title = indexed_title
-        summary = summary or indexed_title
-    indexed_updated_at = str(indexed.get("updated_at") or "")
-    if indexed_updated_at:
-        updated_at = indexed_updated_at
-
-    title = title or f"Codex {session_id[:8]}"
-    summary = summary or title
-    return SessionRecord(
-        key=f"ssh:{ssh_name}:codex:{relative_path}",
-        provider="codex",
-        session_id=session_id,
-        title=title,
-        summary=summary,
-        source_path=Path(relative_path),
-        relative_path=relative_path,
         project_path=project_path,
         created_at=created_at,
         updated_at=updated_at,
@@ -2421,6 +2462,27 @@ def _copy_rewritten_package_file_atomic(
         raise
 
 
+class _RemoteSessionWriter:
+    """Check adapters reporting byte counts while accepting Paramiko's None."""
+
+    def __init__(self, target):
+        self.target = target
+
+    def write(self, data: bytes) -> None:
+        count = self.target.write(data)
+        if count is not None and count != len(data):
+            raise OSError("远端会话写入不完整，已取消提交")
+
+
+def _verify_remote_session_temp(sftp, temp_path: str, expected_size: int) -> None:
+    # Always check after close, including for buffered writes that reported success.
+    attr = _remote_lstat(sftp, temp_path)
+    if attr is None or _remote_attr_is_link(attr) or not _remote_attr_is_file(attr):
+        raise OSError("远端会话临时文件缺失或不是普通文件，已取消提交")
+    if getattr(attr, "st_size", None) != expected_size:
+        raise OSError("远端会话临时文件大小不符，已取消提交")
+
+
 def _copy_package_file_to_remote(
     sftp,
     bundle: zipfile.ZipFile,
@@ -2435,7 +2497,8 @@ def _copy_package_file_to_remote(
     temp_path = f"{destination}.tmp.{uuid.uuid4().hex}"
     try:
         with bundle.open(info, "r") as source, sftp.open(temp_path, "wb") as target:
-            shutil.copyfileobj(source, target)
+            shutil.copyfileobj(source, _RemoteSessionWriter(target))
+        _verify_remote_session_temp(sftp, temp_path, info.file_size)
         if file_mode is not None:
             try:
                 sftp.chmod(temp_path, file_mode)
@@ -2476,10 +2539,11 @@ def _copy_rewritten_package_file_to_remote(
         with bundle.open(info, "r") as source, sftp.open(temp_path, "wb") as target:
             written = _copy_rewritten_jsonl_stream(
                 source,
-                target,
+                _RemoteSessionWriter(target),
                 target_project_path,
                 max_output_bytes=max_output_bytes,
             )
+        _verify_remote_session_temp(sftp, temp_path, written)
         if file_mode is not None:
             try:
                 sftp.chmod(temp_path, file_mode)
@@ -2614,6 +2678,140 @@ def _parse_codex_index_text(text: str) -> dict[str, dict[str, Any]]:
     return result
 
 
+def _codex_thread_id(meta: dict[str, Any]) -> str:
+    explicit = _codex_id(meta.get("id")) or _codex_id(meta.get("thread_id"))
+    if explicit:
+        return explicit
+    # A fork can retain its parent's session_id even when it is a user thread.
+    source = meta.get("source")
+    if (
+        _codex_id(meta.get("forked_from_id")) or _codex_id(meta.get("parent_thread_id"))
+        or meta.get("thread_source") == "subagent" or source == "subagent"
+        or (isinstance(source, dict) and source.get("subagent") is not None)
+    ):
+        return ""
+    return _codex_id(meta.get("session_id"))
+
+
+@contextmanager
+def _open_codex_import_file(home, path, sftp):
+    """Never follow a redirected index or an existing rollout during recovery."""
+    if sftp is None:
+        info = _validate_local_source_file(path, home)
+        opener = _open_validated_local_source(path, home, info)
+    else:
+        info = _validate_remote_source_file(sftp, path, home)
+        opener = sftp.open(path, "rb")
+    with opener as source:
+        if (getattr(info, "st_nlink", None) or 1) > 1:
+            raise ValueError("Codex 会话或索引存在多个硬链接")
+        if sftp is not None:
+            _validate_open_remote_source(sftp, path, source, info)
+        yield source
+
+
+def _known_codex_index_ids(home, sftp, wanted) -> set[str]:
+    # Scan the complete append-only index. The SSH preview truncates large
+    # files, which would mistake later titles for missing records.
+    if sftp is None:
+        path = home / "session_index.jsonl"
+        if not _validate_local_import_destination(home, path):
+            return set()
+    else:
+        path = posixpath.join(home, "session_index.jsonl")
+        if not _prepare_remote_import_destination(sftp, home, path):
+            return set()
+    ids = set()
+    with _open_codex_import_file(home, path, sftp) as source:
+        while raw := source.readline(MAX_REWRITE_JSONL_LINE_BYTES + 1):
+            if len(raw) > MAX_REWRITE_JSONL_LINE_BYTES:
+                raise ValueError("Codex 会话索引单行过大，无法安全核对")
+            try:
+                item = json.loads(raw.decode("utf-8-sig", errors="replace"))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict) and (key := _codex_id(item.get("id"))) in wanted:
+                ids.add(key)
+                if len(ids) == len(wanted):
+                    break
+    return ids
+
+
+class _CodexFileComparison:
+    """Compare the import byte stream, including project rewrites, without a temp copy."""
+    def __init__(self, existing):
+        self.existing = existing
+
+    def write(self, data):
+        if self.existing.read(len(data)) != data:
+            raise ValueError("目标会话已变化")
+
+
+_REMOTE_CODEX_INDEX_APPEND_LOCK = threading.RLock()
+
+
+def _finish_codex_index(bundle, home, candidates, project_path, *, sftp=None) -> int:
+    if not candidates:
+        return 0
+    pending = {}
+    retries = {_codex_id(session.get("session_id")) for session, _, _, skipped in candidates if skipped}
+    known = _known_codex_index_ids(home, sftp, retries) if retries else set()
+    remaining = MAX_PACKAGE_TOTAL_BYTES
+    # Give a newly imported main file precedence over a skipped copy of it.
+    repaired = set()
+    for session, info, path, skipped in sorted(candidates, key=lambda item: item[3]):
+        key = _codex_id(session.get("session_id"))
+        if not key or key in known or key in pending:
+            continue
+        if skipped:
+            if info.file_size > remaining:
+                continue
+            remaining -= info.file_size
+        with bundle.open(info) as source:
+            meta = next((
+                item["payload"] for item in _iter_jsonl_lines(_codex_preview_lines(source))
+                if item.get("type") == "session_meta" and isinstance(item.get("payload"), dict)
+                and item["payload"]
+            ), {})
+        thread_id = _codex_thread_id(meta)
+        # Keep compatibility with newly written legacy files lacking metadata.
+        # Repairing an existing file always requires positive identification.
+        if ((skipped or thread_id) and thread_id != key) or _codex_id(meta.get("thread_id")) not in ("", key):
+            continue
+        if skipped:
+            try:
+                with _open_codex_import_file(home, path, sftp) as existing, bundle.open(info) as source:
+                    comparison = _CodexFileComparison(existing)
+                    if project_path:
+                        _copy_rewritten_jsonl_stream(
+                            source, comparison, project_path,
+                            max_output_bytes=min(MAX_PACKAGE_FILE_BYTES, MAX_PACKAGE_TOTAL_BYTES),
+                        )
+                    else:
+                        _copy_binary_stream(source, comparison, info.file_size)
+                    if existing.read(1):
+                        continue
+            except (ValueError, OSError):
+                continue  # An unrelated or inaccessible file cannot authorize repair.
+            repaired.add(key)
+        pending[key] = session
+
+    if pending:
+        # Recovery may take time. Recheck before append so an intervening
+        # import or a title edited by the user takes precedence.
+        lock = _CODEX_INDEX_APPEND_LOCK if sftp is None else _REMOTE_CODEX_INDEX_APPEND_LOCK
+        with lock:
+            existing_ids = _known_codex_index_ids(home, sftp, pending)
+            missing = [item for key, item in pending.items() if key not in existing_ids]
+            if missing:
+                if sftp is None:
+                    _update_codex_index(home, missing)
+                else:
+                    _update_remote_codex_index(sftp, home, missing)
+                return len(repaired - existing_ids)
+    return 0
+
+
 def _update_codex_index(codex_home: Path, sessions: list[dict[str, Any]]) -> None:
     index_path = codex_home / "session_index.jsonl"
     payload = _codex_index_append_payload(sessions)
@@ -2645,10 +2843,22 @@ def _update_remote_codex_index(sftp, codex_home: str, sessions: list[dict[str, A
     if not payload:
         return
     existed = _prepare_remote_import_destination(sftp, codex_home, index_path)
+    previous_size = 0
     if existed:
+        attr = _remote_lstat(sftp, index_path)
+        if attr is None or _remote_attr_is_link(attr) or not _remote_attr_is_file(attr):
+            raise OSError("远端 Codex 索引已变更，请重新导入同一迁移包")
+        previous_size = attr.st_size
         payload = b"\n" + payload
     with sftp.open(index_path, "ab") as handle:
-        handle.write(payload)
+        written = handle.write(payload)
+    # Paramiko returns None. Check the closed file too, allowing other
+    # clients to append additional lines in the meantime.
+    attr = _remote_lstat(sftp, index_path)
+    if (attr is None or _remote_attr_is_link(attr) or not _remote_attr_is_file(attr)
+            or attr.st_size < previous_size + len(payload)
+            or (written is not None and written != len(payload))):
+        raise OSError("远端 Codex 索引写入不完整，请重新导入同一迁移包")
     try:
         sftp.chmod(index_path, 0o600)
     except Exception:
