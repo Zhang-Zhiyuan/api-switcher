@@ -62,6 +62,51 @@ def test_selection_snapshot_only_previews_the_selected_conversation(source, tmp_
         assert bundle.read("files/0/sessions/2026/12/main.jsonl") == raw
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["stale-snapshot", "partial-selection"])
+def test_unselected_user_fork_cannot_redirect_its_worker_to_original(source, tmp_path, explicit):
+    add, export = source
+    root = add("codex", "sessions/root.jsonl", _rollout("root", thread_source="user"))
+    add("codex", "sessions/fork.jsonl", _rollout("fork", thread_source="user", forked_from_id="root"))
+    worker = add("codex", "sessions/task.jsonl", _rollout("task", parent_thread_id="root"))
+    groups = {} if explicit else {root: (worker,)}
+    # Only the fork is the worker's parent. Its original session_id survives.
+    add("codex", "sessions/task.jsonl", _rollout(
+        "task", parent_thread_id="fork", thread_source="subagent", session_id="root",
+    ))
+    package = tmp_path / "protected.asxsession"
+    package.write_bytes(b"previous backup")
+    with pytest.raises(migration.SessionSourceChangedError, match="归属"):
+        export(package, {root, worker} if explicit else {root}, codex_groups=groups)
+    assert package.read_bytes() == b"previous backup"
+
+
+@pytest.mark.parametrize("parent,snapshot,scans", [
+    ("root", True, 0), ("archived", True, 1), ("archived", False, 1),
+])
+def test_worker_parent_fallback_checks_catalog_only_when_needed(source, tmp_path, monkeypatch, parent, snapshot, scans):
+    add, export = source
+    root = add("codex", "sessions/root.jsonl", _rollout("root"))
+    worker = add("codex", "sessions/task.jsonl", _rollout(
+        "task", parent_thread_id=parent, thread_source="subagent", session_id="root",
+    ))
+    add("codex", "sessions/unrelated.jsonl", _rollout("unrelated"))
+    original = migration._codex_selection_catalog
+    calls = []
+
+    def catalog(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(migration, "_codex_selection_catalog", catalog)
+    package = tmp_path / "group.asxsession"
+    result = export(package, {root}, codex_groups={root: (worker,)} if snapshot else None)
+    assert len(calls) == scans
+    assert result.session_count == 1 and result.file_count == 2
+    with zipfile.ZipFile(package) as bundle:
+        [entry] = json.loads(bundle.read("manifest.json"))["sessions"]
+        assert {item["relative_path"] for item in entry["files"]} == {"sessions/root.jsonl", "sessions/task.jsonl"}
+
+
 def test_partial_selection_cannot_overwrite_a_backup(source, tmp_path):
     add, export = source
     key = add("codex", "sessions/one.jsonl", _rollout("one"))

@@ -647,6 +647,191 @@ def test_session_migration_refresh_thread_start_failure_replaces_loading_state(m
     assert errors == ["thread unavailable"]
 
 
+@pytest.mark.parametrize("target", ["", "gpu"])
+@pytest.mark.parametrize("project", [None, "/new/project"])
+@pytest.mark.parametrize("missing", [0, 2])
+def test_codex_recovery_requires_an_explicit_warning_and_confirmation(monkeypatch, target, project, missing):
+    _ControlledThread.instances.clear()
+    monkeypatch.setattr("ui.tabs.session_migration_tab.threading.Thread", _ControlledThread)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.filedialog.askdirectory", lambda **_kwargs: project)
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.ctk.CTkInputDialog",
+        lambda **_kwargs: SimpleNamespace(get_input=lambda: project),
+    )
+    dialogs, imports, inspected, messages = [], [], [], []
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.ConfirmDialog",
+        lambda _top, **kwargs: dialogs.append(kwargs),
+    )
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.show_toast",
+        lambda _top, message, **kwargs: messages.append((message, kwargs)),
+    )
+    summary = SimpleNamespace(
+        session_count=3, file_count=4, total_bytes=100, providers={"codex": 3}, project_paths=["/original"],
+        content_mode="full", incomplete_codex_count=missing,
+    )
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.session_migration.inspect_package",
+        lambda path: inspected.append(path) or summary,
+    )
+
+    def do_import(*args, **kwargs):
+        imports.append((args, kwargs))
+        return SimpleNamespace(
+            session_count=3, file_count=4, skipped_existing=0, skipped_invalid=0,
+            recovered_codex_count=1 if missing else 0,
+        )
+
+    monkeypatch.setattr("ui.tabs.session_migration_tab.session_migration.import_sessions", do_import)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.session_migration.import_sessions_to_ssh", do_import)
+    tab = object.__new__(SessionMigrationTab)
+    top = _CriticalTop()
+    tab.winfo_toplevel = lambda: top
+    tab.winfo_exists = lambda: True
+    tab._stats_label = None
+    tab._choose_package = lambda: "input.asxsession"
+    tab._package_stamp = lambda path: (path, 1)
+    tab._current_target_ssh_name = lambda: target
+    pending = []
+    tab._run_on_ui_thread = lambda callback: pending.append(callback) or True
+    tab.refresh = lambda: None
+    if project:
+        tab._import_package_to_project()
+    else:
+        tab._import_package()
+    assert not inspected and not dialogs
+    [preview] = _ControlledThread.instances
+    assert preview.name == "session-package-preview" and tab._session_operation_in_progress
+    preview.target()
+    assert not dialogs and not imports
+    pending.pop()()
+    [dialog] = dialogs
+    assert inspected == ["input.asxsession"]
+    assert not imports and not tab._session_operation_in_progress
+    if missing:
+        assert "部分历史缺失" in dialog["title"]
+        assert dialog["message"].startswith("有 2 条 Codex 会话缺少更早的分页")
+        assert "最近可用的连续历史" in dialog["message"]
+        assert "原迁移包保持不变" in dialog["message"] and "从原机重新导出" in dialog["message"]
+    else:
+        assert "部分历史缺失" not in dialog["title"] and "缺少更早的分页" not in dialog["message"]
+    if project:
+        assert project in dialog["message"]
+    dialog["on_confirm"]()
+    assert not imports
+    _ControlledThread.instances[1].target()
+    pending.pop()()
+    dialog["on_confirm"]()
+    assert len(_ControlledThread.instances) == 2
+    expected = {"overwrite": False, "target_project_path": project}
+    if missing:
+        expected["recover_incomplete"] = True
+    path_args = (target, "input.asxsession") if target else ("input.asxsession",)
+    assert imports == [(path_args, expected)]
+    assert inspected == ["input.asxsession"]
+    [(text, style)] = messages
+    if missing:
+        assert "1 条 Codex 会话仅恢复了最近可用的连续历史" in text
+        assert style == {"severity": "warning"}
+    else:
+        assert "仅恢复" not in text and not style
+
+
+def test_incomplete_consent_does_not_leak_to_unreadable_packages_or_direct_transfers(monkeypatch):
+    _ControlledThread.instances.clear()
+    monkeypatch.setattr("ui.tabs.session_migration_tab.threading.Thread", _ControlledThread)
+    def inspect(path):
+        if path == "unreadable":
+            raise ValueError("no preview")
+        return SimpleNamespace(
+            session_count=1, file_count=1, total_bytes=1, providers={}, project_paths=[],
+            content_mode="full", incomplete_codex_count=1,
+        )
+
+    monkeypatch.setattr("ui.tabs.session_migration_tab.session_migration.inspect_package", inspect)
+    confirmations, started, transfers, errors = [], [], [], []
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.show_toast",
+        lambda _top, message, **_kwargs: errors.append(message),
+    )
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.ConfirmDialog",
+        lambda _top, **kwargs: confirmations.append(kwargs["on_confirm"]),
+    )
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.session_migration.import_sessions_to_ssh",
+        lambda *_args, **kwargs: transfers.append(kwargs),
+    )
+    tab = object.__new__(SessionMigrationTab)
+    tab.winfo_toplevel = lambda: "top"
+    tab.winfo_exists = lambda: True
+    tab._stats_label = None
+    tab._package_stamp = lambda path: (path, 1)
+    tab._run_on_ui_thread = lambda callback: callback() or True
+    tab._current_target_ssh_name = lambda: "gpu"
+    tab._start_import_task = lambda path, *_args, **kwargs: started.append((path, kwargs))
+    tab._confirm_package_import("cancelled", "gpu")
+    _ControlledThread.instances[-1].target()
+    tab._confirm_package_import("partial", "gpu")
+    _ControlledThread.instances[-1].target()
+    confirmations[0]()
+    confirmations[-1]()
+    tab._confirm_package_import("unreadable", "gpu")
+    _ControlledThread.instances[-1].target()
+    assert len(confirmations) == 2 and len(errors) == 1 and "检查失败" in errors[0]
+    assert started == [("partial", {"expected_stamp": ("partial", 1), "recover_incomplete": True})]
+    tab._import_package_to_endpoint("direct", "gpu")
+    assert transfers == [{"overwrite": False, "target_project_path": None}]
+
+
+@pytest.mark.parametrize("change", ["during_preview", "after_preview", "target", "closed", "dispatch_failed"])
+def test_import_preview_rejects_reentry_and_stale_confirmations(monkeypatch, change):
+    _ControlledThread.instances.clear()
+    monkeypatch.setattr("ui.tabs.session_migration_tab.threading.Thread", _ControlledThread)
+    confirmations, errors = [], []
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.ConfirmDialog",
+        lambda _top, **kwargs: confirmations.append(kwargs["on_confirm"]),
+    )
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.show_toast",
+        lambda _top, message, **_kwargs: errors.append(message),
+    )
+    top = _CriticalTop()
+    tab = object.__new__(SessionMigrationTab)
+    tab.winfo_toplevel = lambda: top
+    tab.winfo_exists = lambda: True
+    tab._stats_label = None
+    tab._current_target_ssh_name = lambda: "gpu"
+    tab._run_on_ui_thread = lambda callback: False if change == "dispatch_failed" else callback() or True
+    versions = iter([1, 2] if change == "during_preview" else [1, 1, 2])
+    tab._package_stamp = lambda _path: next(versions)
+    tab._package_preview = lambda _path: ("部分历史缺失", True)
+    tab._import_package_to_endpoint = lambda *_args, **_kw: pytest.fail("unconfirmed package must not be imported")
+    tab._confirm_package_import("first", "gpu")
+    tab._confirm_package_import("second", "gpu")
+    assert len(_ControlledThread.instances) == 1 and "正在处理" in errors.pop()
+    if change == "closed":
+        tab._destroyed = True
+    _ControlledThread.instances[0].target()
+    assert not tab._session_operation_in_progress
+    if change in {"closed", "dispatch_failed"}:
+        assert not confirmations and not errors
+        return
+    if change == "during_preview":
+        assert not confirmations
+    else:
+        if change == "target":
+            tab._current_target_ssh_name = lambda: ""
+        confirmations[0]()
+        if change == "after_preview":
+            _ControlledThread.instances[1].target()
+            assert top.ended == ["session-package-import"]
+    assert len(errors) == 1 and "已变化" in errors[0]
+    assert not tab._session_operation_in_progress
+
+
 def test_session_import_runs_in_worker_and_finishes_on_ui_callback(monkeypatch):
     _ControlledThread.instances.clear()
     monkeypatch.setattr("ui.tabs.session_migration_tab.threading.Thread", _ControlledThread)

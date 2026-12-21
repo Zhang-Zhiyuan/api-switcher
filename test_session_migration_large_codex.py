@@ -70,6 +70,62 @@ def test_default_session_limits():
     assert migration._package_file_limit("claude", "projects/a.jsonl", 0, main=True) == 512 * 1024**2
 
 
+@pytest.mark.parametrize(("dest", "uri"), [
+    (r"D:\New User\paper", "file:///D:/New%20User/paper"),
+    ("/srv/new user/paper", "file:///srv/new%20user/paper"),
+])
+def test_codex_project_mapping_keeps_workspace_history_and_file_links_consistent(dest, uri):
+    old = r"C:\Old User\paper"
+    old_uri = "file:///c:/Old%20User/paper"
+    roots = {"cwd": old, "runtime_workspace_roots": [old.lower(), old + "-archive"]}
+    context = f"<environment_context><cwd>{old}</cwd></environment_context>"
+    history = {"role": "user", "content": [{"text": context}, {"text": old + "/draft.md"}]}
+    entries = [
+        ("session_meta", {"id": "main", **roots}),
+        ("event_msg", {"type": "thread_settings_applied", "thread_settings": roots}),
+        ("world_state", {"state": {"environments": {"filesystem": f"<path>{old}</path>"}}}),
+        ("response_item", {"type": "message", "role": "user", "content": [{"text": context}, {"text": old}]}),
+        ("event_msg", {"type": "item_completed", "item": {
+            "cwd": old_uri, "path": old_uri + "/draft.md", "aggregated_output": old, "command": old,
+        }}),
+        ("compacted", {"replacement_history": [history], "retained_context": {
+            "user_messages": [{"text": old + "/draft.md"}, {"text": old + "-archive/draft.md"}],
+        }}),
+        ("event_msg", {"type": "item_completed", "item": {"path": old_uri + "-archive/draft.md"}}),
+        ("response_item", {"type": "function_call_output", "output": old}),
+    ]
+    raw = b"".join(json.dumps({"type": kind, "payload": body}).encode() + b"\n" for kind, body in entries)
+    data = migration._rewrite_jsonl_cwd(raw, dest)
+    meta, settings, world, message, event, compact, outside, output = [
+        json.loads(line)["payload"] for line in data.splitlines()
+    ]
+    for obj in (meta, settings["thread_settings"]):
+        assert obj["cwd"] == dest and obj["runtime_workspace_roots"] == [dest, old + "-archive"]
+    assert world["state"]["environments"]["filesystem"] == f"<path>{dest}</path>"
+    assert message["content"] == [{"text": context.replace(old, dest)}, {"text": old}]
+    assert event["item"] == {"cwd": uri, "path": uri + "/draft.md", "aggregated_output": old, "command": old}
+    assert compact["replacement_history"][0]["content"] == [
+        {"text": context.replace(old, dest)}, {"text": dest + "/draft.md"},
+    ]
+    assert compact["retained_context"]["user_messages"] == [
+        {"text": dest + "/draft.md"}, {"text": old + "-archive/draft.md"},
+    ]
+    assert outside["item"]["path"] == old_uri + "-archive/draft.md"
+    assert output["output"] == old
+
+
+def test_bom_and_windows_paths_in_compacted_references_move_to_posix():
+    old = r"C:\Old User\paper"
+    data = b"\xef\xbb\xbf" + json.dumps({"type": "session_meta", "payload": {"cwd": old}}).encode()
+    retained = {"user_messages": [{"text": old + "\\src\\main.py\n" + r"preserve \test"}]}
+    data += b"\n" + json.dumps({"type": "compacted", "payload": {"retained_context": retained}}).encode()
+    meta, compact = [json.loads(line)["payload"] for line in migration._rewrite_jsonl_cwd(
+        data, "/srv/paper",
+    ).splitlines()]
+    assert meta["cwd"] == "/srv/paper"
+    assert compact["retained_context"]["user_messages"][0]["text"] == "/srv/paper/src/main.py\npreserve \\test"
+
+
 @pytest.mark.parametrize("ssh", [False, True])
 @pytest.mark.parametrize("mode", ["full", "compact"])
 @pytest.mark.parametrize("rewrite", [False, True])

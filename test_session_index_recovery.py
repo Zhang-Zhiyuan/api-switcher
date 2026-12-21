@@ -121,6 +121,18 @@ def test_fresh_import_creates_one_index_entry_without_counting_as_repaired(targe
     assert target.read(INDEX) == index
 
 
+def test_retry_of_legacy_rollout_requires_exact_stem_and_bytes(target):
+    data = RAW.replace(b'"id":"main",', b"")
+    _write_session_package(
+        target.package, provider="codex", relative_path=ROLLOUT, session_id="rollout-main", content=data,
+    )
+    target.write(ROLLOUT, data + b"\n")
+    assert target.run().repaired_indexes == 0 and target.read(INDEX) is None
+    target.write(ROLLOUT, data)
+    assert target.run().repaired_indexes == 1
+    assert json.loads(target.read(INDEX))["id"] == "rollout-main"
+
+
 def test_title_written_during_recovery_wins(target, monkeypatch):
     target.write(ROLLOUT, RAW)
     concurrent = b'{"id":"main","thread_name":"new title"}\n'

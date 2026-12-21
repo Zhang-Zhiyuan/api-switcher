@@ -4,12 +4,14 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
 import shutil
 import stat
 import tempfile
 import threading
 import uuid
 import zipfile
+from copy import copy
 from collections import OrderedDict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
@@ -19,7 +21,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from core.atomic_io import replace_with_retry, temp_path_for
-from core import profile_manager, remote_config
+from core import codex_history, profile_manager, remote_config
 from core.ssh_manager import ssh_manager
 
 
@@ -38,6 +40,7 @@ MAX_PACKAGE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_PACKAGE_FILE_BYTES = MAX_PACKAGE_TOTAL_BYTES
 MAX_REGULAR_PACKAGE_FILE_BYTES = 512 * 1024 * 1024
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+MAX_CODEX_HEADER_SCAN_BYTES = 512 * 1024 * 1024
 MAX_REWRITE_JSONL_LINE_BYTES = 16 * 1024 * 1024
 MAX_SESSION_EXPORT_FILES = MAX_REMOTE_SESSION_FILES
 LOCAL_SESSION_CACHE_MAX_ENTRIES = 32
@@ -85,6 +88,8 @@ class SessionRecord:
     codex_is_child: bool = False
     codex_is_copy: bool = False
     codex_main_id: str = ""
+    codex_segmented: bool = False
+    codex_header_digest: bytes = field(default=b"", repr=False)
     codex_auxiliary: tuple[SessionRecord, ...] = field(default=(), repr=False)
 
     @property
@@ -109,6 +114,7 @@ class _CodexThread:
     parent_id: str
     session_id: str
     mtime: float
+    base_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -131,6 +137,7 @@ class SessionImportResult:
     skipped_existing: int
     skipped_invalid: int
     repaired_indexes: int = 0
+    recovered_codex_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -143,6 +150,7 @@ class SessionPackageSummary:
     content_mode: str = CONTENT_MODE_FULL
     omitted_output_count: int = 0
     omitted_bytes: int = 0
+    incomplete_codex_count: int = 0
 
 
 def default_claude_home() -> Path:
@@ -299,8 +307,14 @@ def codex_export_groups(records, keys: set[str]) -> dict[str, tuple[str, ...]]:
     return groups
 
 
+def _codex_selection_catalog(codex_home, ssh_name, sftp):
+    if sftp is not None:
+        return _list_remote_codex_sessions(sftp, str(codex_home), ssh_name)
+    return _list_codex_sessions(Path(codex_home))
+
+
 def _selected_codex_records(
-    keys: set[str], codex_home: Path | str, *, ssh_name: str = "", sftp=None,
+    keys: set[str], codex_home: Path | str, *, ssh_name: str = "", sftp=None, catalog=None,
 ) -> list[SessionRecord]:
     """Re-read selected headers so a stale UI snapshot cannot attach an unrelated file."""
     prefix = f"ssh:{ssh_name}:codex:" if ssh_name else "codex:"
@@ -333,6 +347,23 @@ def _selected_codex_records(
         except (OSError, ValueError, EOFError):
             continue
         threads.append(thread)
+    # A fork's worker can retain the original user's session_id. A missing
+    # parent in this subset may simply be an unselected fork, not an archive.
+    ids = {t.thread_id for t in threads if t.thread_id}
+    roots = {t.thread_id for t in threads if t.thread_id and not (t.parent_id or t.session_id)}
+    fallback = {
+        (t.record.key, t.session_id) for t in threads
+        if t.parent_id and t.parent_id not in ids and t.session_id in roots
+    }
+    if fallback:
+        if catalog is None:
+            catalog = _codex_selection_catalog(codex_home, ssh_name, sftp)
+        confirmed = {
+            (child.key, root.session_id)
+            for root in catalog for child in root.codex_auxiliary if child.codex_is_child
+        }
+        if not fallback.issubset(confirmed):
+            raise SessionSourceChangedError("Codex 子任务归属无法确认，请刷新列表或分别导出相关对话")
     return _group_codex_threads(threads)
 
 
@@ -342,27 +373,28 @@ def _export_selection(keys, codex_home, codex_groups, list_records, *, provider=
     codex_keys = {key for key in keys if key.startswith(prefix)} if provider in {"all", "codex"} else set()
     other_keys = keys - codex_keys
     selected = []
+    catalog = None
     if other_keys:
         records = list_records()
         selected.extend(
             replace(item, codex_auxiliary=()) for item in _session_view(records, True) if item.key in other_keys
         )
         if codex_groups is None:
+            catalog = records
             codex_groups = codex_export_groups(records, codex_keys)
     if codex_keys:
         if codex_groups is None:
             # Direct callers may not have a list snapshot. The UI always passes
             # one, even when empty, to avoid scanning unrelated SSH conversations.
-            records = (
-                _list_remote_codex_sessions(sftp, str(codex_home), ssh_name) if sftp is not None
-                else _list_codex_sessions(Path(codex_home))
-            )
-            codex_groups = codex_export_groups(records, codex_keys)
+            catalog = _codex_selection_catalog(codex_home, ssh_name, sftp)
+            codex_groups = codex_export_groups(catalog, codex_keys)
         expected = {root: set(children) for root, children in codex_groups.items() if root in codex_keys and children}
         members = set().union(*expected.values())
         if any(not key.startswith(prefix) for key in members):
             raise ValueError("Codex 子任务来源与主对话不一致，请刷新列表")
-        roots = _selected_codex_records(codex_keys | members, codex_home, ssh_name=ssh_name, sftp=sftp)
+        roots = _selected_codex_records(
+            codex_keys | members, codex_home, ssh_name=ssh_name, sftp=sftp, catalog=catalog,
+        )
         confirmed = codex_export_groups(roots, codex_keys)
         if any(not children.issubset(confirmed.get(root, ())) for root, children in expected.items()):
             raise SessionSourceChangedError("Codex 子任务已缺失或归属发生变化，请刷新列表后重新导出")
@@ -370,6 +402,74 @@ def _export_selection(keys, codex_home, codex_groups, list_records, *, provider=
     selected.sort(key=lambda item: item.updated_at or item.created_at, reverse=True)
     found = {item.key for item in _session_view(selected, True)}
     return selected, sorted(keys - found)
+
+
+def _history_lookup(home, sftp=None):
+    """Index filenames lazily and open only the predecessors referenced by a rollout."""
+    index = None
+
+    def lookup(rollout_id):
+        nonlocal index
+        if index is None:
+            index = {}
+            for directory in ("sessions", "archived_sessions"):
+                if sftp is None:
+                    folder = Path(home) / directory
+                    if not _local_directory_is_safe(folder):
+                        continue
+                    files = ((path, path.name, None) for path in _iter_local_files(folder))
+                else:
+                    folder = posixpath.join(home, directory)
+                    files = ((path, posixpath.basename(path), attr) for path, attr in
+                             _remote_walk_files(sftp, folder, suffix=".jsonl"))
+                for path, name, attr in files:
+                    ids = codex_history.rollout_ids(name)
+                    if ids:
+                        index.setdefault(ids[1], []).append((path, name, attr))
+        matches = index.get(rollout_id, ())
+        if len(matches) > 1:
+            raise codex_history.HistoryError("同一 Codex 历史分段有多个来源，无法安全合并")
+        if not matches:
+            return None
+        path, name, attr = matches[0]
+        if sftp is None:
+            attr = _validate_local_source_file(path, Path(home))
+        return codex_history.Source(name, lambda: _open_codex_import_file(home, path, sftp), attr.st_size)
+    return lookup
+
+
+def _write_paginated(bundle, archive_path, path, home, size, lookup, handle, expected, *, sftp=None, compact, limit):
+    source = codex_history.Source(
+        Path(path).name, lambda: _open_codex_import_file(home, path, sftp), size,
+    )
+    try:
+        header = codex_history.read_header(handle, MAX_REWRITE_JSONL_LINE_BYTES)
+        if not header or codex_history.header_digest(header) != expected.codex_header_digest:
+            raise codex_history.HistoryError("Codex 分页历史头部已改变，请刷新列表")
+        history = codex_history.History.resolve(
+            source, header, lookup, line_limit=MAX_REWRITE_JSONL_LINE_BYTES, byte_limit=MAX_PACKAGE_TOTAL_BYTES,
+        )
+        if history.missing:
+            raise codex_history.HistoryError(
+                f"缺少 Codex 前段历史 {history.missing}，已取消导出。请从保留完整历史的原机导出。"
+            )
+        with tempfile.SpooledTemporaryFile(max_size=EXPORT_SPOOL_MAX_MEMORY_BYTES) as prepared:
+            size = history.write(
+                prepared, line_limit=MAX_REWRITE_JSONL_LINE_BYTES,
+                byte_limit=MAX_PACKAGE_TOTAL_BYTES if compact else limit,
+            )
+            prepared.seek(0)
+            if compact:
+                return _write_compact_stream_to_bundle(
+                    prepared, bundle, archive_path, "codex", max_output_bytes=limit,
+                )
+            with _open_package_writer(bundle, archive_path, size) as target:
+                shutil.copyfileobj(prepared, target)
+            return size, 0, 0
+    except codex_history.HistoryError:
+        raise
+    except (OSError, ValueError, EOFError) as exc:
+        raise codex_history.HistoryError("无法完整读取 Codex 分页历史，已取消导出") from exc
 
 
 def export_sessions(
@@ -408,10 +508,12 @@ def export_sessions(
     omitted_bytes = 0
 
     tmp_output = temp_path_for(output_path)
+    history_lookup = _history_lookup(codex_home)
     try:
         with zipfile.ZipFile(tmp_output, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
             for index, record in enumerate(selected):
                 home = _provider_home(record.provider, claude_home, codex_home)
+                segments = {r.relative_path: r for r in (record, *record.codex_auxiliary) if r.codex_segmented}
                 entry = record.to_manifest()
                 entry["files"] = []
 
@@ -452,7 +554,12 @@ def export_sessions(
                     try:
                         source_root = _local_provider_session_root(home, record.provider)
                         with _open_validated_local_source(file_path, source_root, file_info) as source:
-                            if compact_main:
+                            if relative_path in segments:
+                                written_size, file_omitted_count, file_omitted_bytes = _write_paginated(
+                                    bundle, archive_path, file_path, home, size, history_lookup,
+                                    source, segments[relative_path], compact=compact_main, limit=output_limit,
+                                )
+                            elif compact_main:
                                 written_size, file_omitted_count, file_omitted_bytes = _write_compact_stream_to_bundle(
                                     source,
                                     bundle,
@@ -467,7 +574,8 @@ def export_sessions(
                                         raise SessionSourceChangedError("会话文件在导出期间被截断，请重试")
                                 file_omitted_count = 0
                                 file_omitted_bytes = 0
-                    except (SessionSourceChangedError, SessionLineTooLargeError, SessionPackageWriteError):
+                    except (SessionSourceChangedError, SessionLineTooLargeError, SessionPackageWriteError,
+                            codex_history.HistoryError):
                         # The ZIP entry may already contain partial bytes. Abort
                         # the temporary package instead of returning a bloated
                         # archive whose manifest omits that orphan entry.
@@ -570,6 +678,7 @@ def export_remote_sessions(
     sftp = None
     try:
         sftp = client.open_sftp()
+        history_lookup = _history_lookup(codex_home, sftp)
         selected, skipped_keys = _export_selection(
             keys, codex_home, codex_groups, lambda: list_remote_sessions(ssh_name, provider),
             provider=(provider or "all").lower(), ssh_name=ssh_name, sftp=sftp,
@@ -579,6 +688,7 @@ def export_remote_sessions(
         with zipfile.ZipFile(tmp_output, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
             for index, record in enumerate(selected):
                 home = claude_home if record.provider == "claude" else codex_home
+                segments = {r.relative_path: r for r in (record, *record.codex_auxiliary) if r.codex_segmented}
                 entry = record.to_manifest()
                 entry["source"] = "ssh"
                 entry["ssh_name"] = ssh_name
@@ -623,7 +733,12 @@ def export_remote_sessions(
                     try:
                         with sftp.open(remote_path, "rb") as source:
                             _validate_open_remote_source(sftp, remote_path, source, info)
-                            if compact_main:
+                            if relative_path in segments:
+                                written_size, file_omitted_count, file_omitted_bytes = _write_paginated(
+                                    bundle, archive_path, remote_path, home, size, history_lookup,
+                                    source, segments[relative_path], sftp=sftp, compact=compact_main, limit=output_limit,
+                                )
+                            elif compact_main:
                                 written_size, file_omitted_count, file_omitted_bytes = _write_compact_stream_to_bundle(
                                     source,
                                     bundle,
@@ -640,7 +755,7 @@ def export_remote_sessions(
                                 )
                                 file_omitted_count = 0
                                 file_omitted_bytes = 0
-                    except (SessionLineTooLargeError, SessionPackageWriteError):
+                    except (SessionLineTooLargeError, SessionPackageWriteError, codex_history.HistoryError):
                         raise
                     except Exception:
                         if written_size is not None:
@@ -725,7 +840,7 @@ def _legacy_codex_groups(bundle, sessions) -> dict[int, list[int]]:
     """Fold separate v1 entries using rollout identity, never titles or file stems."""
     candidates = [
         (i, session) for i, session in enumerate(sessions)
-        if isinstance(session, dict) and session.get("provider") == "codex"
+        if isinstance(session, dict) and str(session.get("provider")).lower() == "codex"
         and isinstance(session.get("files"), list)
     ]
     if len(candidates) < 2:
@@ -755,7 +870,7 @@ def _legacy_codex_groups(bundle, sessions) -> dict[int, list[int]]:
             source_path=Path(relative), relative_path=relative, size_bytes=info.file_size,
         )
         # Older manifests list the most recent activity first.
-        threads.append(_CodexThread(record, thread_id, parent, root, -number))
+        threads.append(_CodexThread(record, thread_id, parent, root, -number, _codex_base_id(meta)))
     return {
         int(root.key): [int(item.key) for item in root.codex_auxiliary]
         for root in _group_codex_threads(threads) if root.codex_auxiliary
@@ -765,7 +880,9 @@ def _legacy_codex_groups(bundle, sessions) -> dict[int, list[int]]:
 def _package_conversations(bundle, manifest):
     """Keep each file's original owner for path/size checks, with only one logical main."""
     sessions = manifest["sessions"]
-    groups = _legacy_codex_groups(bundle, sessions)
+    # The standalone overlay no longer has the links needed to distinguish
+    # an older page from the current file of the same thread.
+    groups = _legacy_codex_groups(bundle.bundle if isinstance(bundle, _PreparedBundle) else bundle, sessions)
     folded = {child for members in groups.values() for child in members}
     for number, session in enumerate(sessions):
         if number in folded:
@@ -812,12 +929,125 @@ def _restore_rollout_mtime(path, timestamp, *, sftp=None):
         pass  # Some SFTP servers do not allow SETSTAT.
 
 
+def _package_histories(bundle, manifest):
+    """Use only validated members of this package, never unrelated destination files."""
+    sources = {}
+    entries = {}
+    referenced = []
+    scanned = 0
+    for session in manifest["sessions"]:
+        if not isinstance(session, dict) or str(session.get("provider")).lower() != "codex":
+            continue
+        files = session.get("files")
+        if not isinstance(files, list):
+            continue
+        for entry in files:
+            if not isinstance(entry, dict) or not str(entry.get("relative_path")).lower().endswith(".jsonl"):
+                continue
+            try:
+                info, limit = _package_file_info(bundle, session, entry, 0)
+            except ValueError:
+                continue
+            name = PurePosixPath(entry["relative_path"]).name
+            if info.filename in entries:
+                raise codex_history.HistoryError("迁移包中的同一文件被多次用作 Codex 会话")
+            entries[info.filename] = entry
+            src = codex_history.Source(name, lambda member=info: bundle.open(member), info.file_size)
+            ids = codex_history.rollout_ids(name)
+            if ids:
+                sources.setdefault(ids[1], []).append((src, entry))
+            with src.open() as handle:
+                header = codex_history.read_header(handle, MAX_REWRITE_JSONL_LINE_BYTES)
+                scanned += handle.tell()
+                # Preview reads have a separate bound. An oversized member is
+                # skipped by the import budget, not a fatal error for other files.
+                if scanned > MAX_CODEX_HEADER_SCAN_BYTES:
+                    raise ValueError("迁移包的历史记录头部超出读取限制")
+            if codex_history.depends_on_history(header):
+                referenced.append((info, src, header, limit))
+
+    def lookup(identifier):
+        matches = sources.get(identifier, ())
+        if len(matches) > 1:
+            raise codex_history.HistoryError("迁移包中有重复的 Codex 分页来源")
+        return matches[0][0] if matches else None
+
+    for info, src, header, limit in referenced:
+        history = codex_history.History.resolve(
+            src, header, lookup, line_limit=MAX_REWRITE_JSONL_LINE_BYTES, byte_limit=MAX_PACKAGE_TOTAL_BYTES,
+        )
+        # Old packages can also list the predecessor as an explicit copy.
+        # Once flattened, the original link disappears. Keep that copy older
+        # even when SFTP only supplied second-resolution timestamps.
+        if len(history.segments) > 1:
+            now = datetime.now(timezone.utc).timestamp()
+            stamp = entries[info.filename].get("source_mtime")
+            if type(stamp) not in (float, int) or not 1 < stamp <= now:
+                stamp = now
+            for segment in history.segments[:-1]:
+                logical, physical = codex_history.rollout_ids(segment.source.name)
+                if logical != _codex_thread_id(header["payload"]).lower():
+                    continue
+                _, predecessor = sources[physical][0]
+                old = predecessor.get("source_mtime")
+                if type(old) not in (float, int) or not 0 < old < int(stamp):
+                    predecessor["source_mtime"] = int(stamp) - 1
+        yield info, history, limit
+
+
+class _PreparedBundle:
+    """A read-only overlay of standalone histories, shared by copy and index repair."""
+    def __init__(self, bundle):
+        self.bundle = bundle
+        self.files = {}
+        self.recovered = set()
+
+    def getinfo(self, name):
+        if name in self.files:
+            return self.files[name][0]
+        return self.bundle.getinfo(name)
+
+    def budget_size(self, info):
+        return max(info.file_size, self.bundle.getinfo(info.filename).file_size)
+
+    def open(self, info, mode="r"):
+        if info.filename in self.files:
+            return self.files[info.filename][1].open("rb")
+        return self.bundle.open(info, mode)
+
+
+@contextmanager
+def _prepared_package(input_path, recover_incomplete):
+    with zipfile.ZipFile(input_path, "r") as original, tempfile.TemporaryDirectory(prefix="asx-history-") as tmp:
+        manifest = _read_manifest(original)
+        bundle = _PreparedBundle(original)
+        remaining = MAX_PACKAGE_TOTAL_BYTES
+        for number, (info, history, limit) in enumerate(_package_histories(original, manifest)):
+            if history.missing:
+                if not recover_incomplete:
+                    raise codex_history.HistoryError(
+                        "迁移包缺少 Codex 早期分页历史。请从原机重新导出，或在导入预览中确认只恢复最近可用的历史。"
+                    )
+                bundle.recovered.add(info.filename)
+            path = Path(tmp) / str(number)
+            normalized = copy(info)
+            with path.open("xb") as target:
+                normalized.file_size = history.write(
+                    target, line_limit=MAX_REWRITE_JSONL_LINE_BYTES, byte_limit=min(limit, remaining),
+                )
+            remaining -= normalized.file_size
+            bundle.files[info.filename] = normalized, path
+        yield bundle, manifest
+
+
 def import_sessions(
     input_path: str | Path,
     claude_home: Path | None = None,
     codex_home: Path | None = None,
     overwrite: bool = False,
     target_project_path: str | Path | None = None,
+    *,
+    recover_incomplete: bool = False,
 ) -> SessionImportResult:
     """Import a .asxsession package into local Claude/Codex session folders."""
     claude_home = claude_home or default_claude_home()
@@ -831,8 +1061,8 @@ def import_sessions(
     imported_bytes = 0
     source_bytes = 0
 
-    with zipfile.ZipFile(input_path, "r") as bundle:
-        manifest = _read_manifest(bundle)
+    recovered = set()
+    with _prepared_package(input_path, recover_incomplete) as (bundle, manifest):
         for session, file_entries in _package_conversations(bundle, manifest):
             if not isinstance(session, dict):
                 skipped_invalid += 1
@@ -911,7 +1141,9 @@ def import_sessions(
                     skipped_existing += 1
                     continue
                 imported_bytes += imported_size
-                source_bytes += info.file_size
+                if info.filename in bundle.recovered:
+                    recovered.add(session.get("relative_path", ""))
+                source_bytes += bundle.budget_size(info)
                 file_count += 1
                 imported_main = imported_main or (owner is session and file_entry.get("main") is True)
                 if codex_main:
@@ -930,6 +1162,7 @@ def import_sessions(
         skipped_existing=skipped_existing,
         skipped_invalid=skipped_invalid,
         repaired_indexes=repaired_indexes,
+        recovered_codex_count=len(recovered),
     )
 
 
@@ -938,6 +1171,8 @@ def import_sessions_to_ssh(
     input_path: str | Path,
     overwrite: bool = False,
     target_project_path: str | Path | None = None,
+    *,
+    recover_incomplete: bool = False,
 ) -> SessionImportResult:
     """Import a local .asxsession package into an SSH server's Claude/Codex folders."""
     profile, client = _connect_ssh(ssh_name)
@@ -955,8 +1190,8 @@ def import_sessions_to_ssh(
     sftp = None
     try:
         sftp = client.open_sftp()
-        with zipfile.ZipFile(input_path, "r") as bundle:
-            manifest = _read_manifest(bundle)
+        recovered = set()
+        with _prepared_package(input_path, recover_incomplete) as (bundle, manifest):
             for session, file_entries in _package_conversations(bundle, manifest):
                 if not isinstance(session, dict):
                     skipped_invalid += 1
@@ -1043,7 +1278,9 @@ def import_sessions_to_ssh(
                         skipped_existing += 1
                         continue
                     imported_bytes += imported_size
-                    source_bytes += info.file_size
+                    if info.filename in bundle.recovered:
+                        recovered.add(session.get("relative_path", ""))
+                    source_bytes += bundle.budget_size(info)
                     file_count += 1
                     imported_main = imported_main or (owner is session and file_entry.get("main") is True)
                     if codex_main:
@@ -1067,6 +1304,7 @@ def import_sessions_to_ssh(
         skipped_existing=skipped_existing,
         skipped_invalid=skipped_invalid,
         repaired_indexes=repaired_indexes,
+        recovered_codex_count=len(recovered),
     )
 
 
@@ -1074,6 +1312,8 @@ def inspect_package(input_path: str | Path) -> SessionPackageSummary:
     """Read a migration package manifest without importing it."""
     with zipfile.ZipFile(input_path, "r") as bundle:
         manifest = _read_manifest(bundle)
+        incomplete = {info.filename for info, history, _ in _package_histories(bundle, manifest) if history.missing}
+        incomplete_count = 0
         providers: dict[str, int] = {}
         project_paths: list[str] = []
         seen_projects: set[str] = set()
@@ -1082,7 +1322,7 @@ def inspect_package(input_path: str | Path) -> SessionPackageSummary:
         for session, file_entries in _package_conversations(bundle, manifest):
             if not isinstance(session, dict):
                 continue
-            provider = str(session.get("provider") or "unknown")
+            provider = str(session.get("provider") or "unknown").lower()
             providers[provider] = providers.get(provider, 0) + 1
             project_path = str(session.get("project_path") or "")
             if project_path and project_path not in seen_projects:
@@ -1090,6 +1330,8 @@ def inspect_package(input_path: str | Path) -> SessionPackageSummary:
                 seen_projects.add(project_path)
             if not isinstance(file_entries, list):
                 continue
+            if any(isinstance(e, dict) and str(e.get("archive_path")) in incomplete for _, e in file_entries):
+                incomplete_count += 1
             for owner, file_entry in file_entries:
                 if isinstance(file_entry, dict):
                     try:
@@ -1099,6 +1341,7 @@ def inspect_package(input_path: str | Path) -> SessionPackageSummary:
                     file_count += 1
                     total_bytes += info.file_size
         return SessionPackageSummary(
+            incomplete_codex_count=incomplete_count,
             session_count=sum(providers.values()),
             file_count=file_count,
             total_bytes=total_bytes,
@@ -1526,6 +1769,11 @@ def _codex_id(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _codex_base_id(meta: dict[str, Any]) -> str:
+    base = meta.get("history_base")
+    return _codex_id(base.get("thread_id")).lower() if isinstance(base, dict) else ""
+
+
 def _codex_relationship(meta: dict[str, Any]) -> tuple[str, str]:
     """Only explicit worker metadata links threads. User forks remain separate."""
     if meta.get("thread_source") == "user":
@@ -1552,6 +1800,9 @@ def _read_codex_thread(
     updated_at = _remote_file_time_iso(attr)
     message_count = 0
     have_meta = False
+    segmented = False
+    base_id = ""
+    digest = b""
     for item in _iter_jsonl_lines(_codex_preview_lines(source)):
         timestamp = str(item.get("timestamp") or "")
         created_at = created_at or timestamp
@@ -1563,6 +1814,10 @@ def _read_codex_thread(
             # Replayed/forked history may contain additional metadata. Only the
             # rollout's own header identifies its thread.
             have_meta = True
+            segmented = codex_history.depends_on_history(item)
+            if segmented:
+                base_id = _codex_base_id(payload)
+                digest = codex_history.header_digest(item)
             thread_id = _codex_thread_id(payload)
             parent_id, root_id = _codex_relationship(payload)
             project_path = str(payload.get("cwd") or "")
@@ -1603,21 +1858,30 @@ def _read_codex_thread(
         origin="ssh" if ssh_name else "local",
         ssh_name=ssh_name,
         remote_path=str(path) if ssh_name else "",
+        codex_segmented=segmented,
+        codex_header_digest=digest,
     )
-    return _CodexThread(record, thread_id, parent_id, root_id, float(getattr(attr, "st_mtime", 0) or 0))
+    return _CodexThread(record, thread_id, parent_id, root_id, float(getattr(attr, "st_mtime", 0) or 0), base_id)
 
 
 def _group_codex_threads(threads: list[_CodexThread]) -> list[SessionRecord]:
     """Resolve workers to visible roots, keeping every original file selectable."""
+    # A copied predecessor may be larger or newer than the current page.
+    # A user fork can also reference it, but must never change another thread's ranking.
+    predecessors = {(t.thread_id, t.base_id) for t in threads if t.base_id}
+
+    def rank(item):
+        ids = codex_history.rollout_ids(PurePosixPath(item.record.relative_path).name) if predecessors else None
+        older_page = bool(ids and (item.thread_id, ids[1]) in predecessors)
+        return not older_page, item.mtime, item.record.size_bytes, item.record.key
+
     by_id: dict[str, _CodexThread] = {}
     for item in threads:
         if not item.thread_id:
             continue
         # All copies share the index timestamp. Use the actual file timestamp.
         previous = by_id.get(item.thread_id)
-        if previous is None or (item.mtime, item.record.size_bytes, item.record.key) > (
-            previous.mtime, previous.record.size_bytes, previous.record.key,
-        ):
+        if previous is None or rank(item) > rank(previous):
             by_id[item.thread_id] = item
 
     resolved: dict[str, _CodexThread | None] = {}
@@ -2042,6 +2306,7 @@ def _copy_rewritten_jsonl_stream(
 ) -> int:
     """Rewrite JSONL cwd values incrementally instead of loading the whole session."""
     written = 0
+    mapping = None
     # Paramiko streams may be unbuffered. Avoid a round trip per short JSONL record.
     pending = bytearray()
     while True:
@@ -2064,11 +2329,17 @@ def _copy_rewritten_jsonl_stream(
         output_line = line
         if line.strip():
             try:
-                item = json.loads(line)
+                item = json.loads(line.removeprefix("\ufeff"))
             except json.JSONDecodeError:
                 pass
             else:
-                _rewrite_cwd_values(item, target_project_path)
+                if mapping is None and isinstance(item, dict) and item.get("type") == "session_meta":
+                    meta = item.get("payload")
+                    if isinstance(meta, dict) and isinstance(meta.get("cwd"), str):
+                        mapping = _CodexProjectMapping(meta["cwd"], target_project_path)
+                if mapping is not None:
+                    mapping.rewrite_context(item)
+                _rewrite_cwd_values(item, target_project_path, mapping)
                 output_line = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
         encoded = (output_line + "\n").encode("utf-8")
         if written + len(encoded) > max_output_bytes:
@@ -2086,16 +2357,101 @@ def _copy_rewritten_jsonl_stream(
     return written
 
 
-def _rewrite_cwd_values(value: Any, target_project_path: str) -> None:
+class _CodexProjectMapping:
+    """Map one rollout's workspace without editing command output or ordinary chat text."""
+
+    def __init__(self, source: str, target: str):
+        self.target = target
+        self.path_type = PureWindowsPath if PureWindowsPath(source).drive else PurePosixPath
+        self.source = self.path_type(source)
+        self.enabled = self.source.is_absolute() and self.source != self.source.parent
+        target_path = PureWindowsPath(target) if PureWindowsPath(target).drive else PurePosixPath(target)
+        self.to_posix = self.path_type is PureWindowsPath and not isinstance(target_path, PureWindowsPath)
+        self.target_uri = target_path.as_uri() if target_path.is_absolute() else ""
+        self.source_uri = self.source.as_uri() if self.enabled else ""
+        flags = re.IGNORECASE if self.path_type is PureWindowsPath else 0
+        self.root = re.compile(re.escape(str(self.source)) + r"(?=[\\/]|<|$)", flags)
+
+    def map_uri(self, value: str) -> str:
+        if not self.source_uri or not self.target_uri:
+            return value
+        prefix = value[:len(self.source_uri)]
+        suffix = value[len(self.source_uri):]
+        if suffix and not suffix.startswith("/"):
+            return value
+        if prefix == self.source_uri or (
+            self.path_type is PureWindowsPath and prefix.casefold() == self.source_uri.casefold()
+        ):
+            return self.target_uri.rstrip("/") + suffix if suffix else self.target_uri
+        return value
+
+    def _text(self, value: str, *, retained: bool = False) -> str:
+        # Generated environment blocks contain XML path fields. Retained user
+        # references can also begin with the original absolute file path.
+        if not self.enabled:
+            return value
+        if retained and self.root.match(value):
+            suffix = value[len(str(self.source)):]
+            if self.to_posix:
+                # Preserve any following prose, including code samples with backslashes.
+                path, newline, rest = suffix.partition("\n")
+                suffix = path.replace("\\", "/") + newline + rest
+            return self.target + suffix
+        if "<" in value:
+            return self.root.sub(
+                lambda match: self.target if match.start() and value[match.start() - 1] == ">" else match[0], value,
+            )
+        return value
+
+    def rewrite_context(self, item):
+        if not self.enabled or not isinstance(item, dict):
+            return
+        kind = item.get("type")
+        payload = item.get("payload")
+        if not isinstance(payload, dict):
+            return
+        if kind == "event_msg" and payload.get("type") == "item_completed":
+            event = payload.get("item")
+            if isinstance(event, dict) and isinstance(event.get("path"), str):
+                event["path"] = self.map_uri(event["path"])
+        if kind == "compacted":
+            retained = payload.get("retained_context")
+            if isinstance(retained, dict) and isinstance(retained.get("user_messages"), list):
+                for msg in retained["user_messages"]:
+                    if isinstance(msg, dict) and isinstance(msg.get("text"), str):
+                        msg["text"] = self._text(msg["text"], retained=True)
+            messages = payload.get("replacement_history")
+        elif kind == "response_item":
+            messages = [payload]
+        else:
+            return
+        if isinstance(messages, list):
+            for msg in messages:
+                if not isinstance(msg, dict) or msg.get("role") != "user" or not isinstance(msg.get("content"), list):
+                    continue
+                for part in msg["content"]:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        if kind == "compacted" or "<environment_context>" in part["text"]:
+                            part["text"] = self._text(part["text"], retained=kind == "compacted")
+
+
+def _rewrite_cwd_values(value: Any, target_project_path: str, mapping=None) -> None:
     if isinstance(value, dict):
         for key, item in list(value.items()):
             if key == "cwd" and isinstance(item, str):
-                value[key] = target_project_path
+                value[key] = mapping.map_uri(item) if mapping and item.startswith("file://") else target_project_path
+            elif mapping and mapping.enabled and key == "runtime_workspace_roots" and isinstance(item, list):
+                value[key] = [
+                    target_project_path if isinstance(path, str) and mapping.path_type(path) == mapping.source else path
+                    for path in item
+                ]
+            elif mapping and key == "filesystem" and isinstance(item, str):
+                value[key] = mapping._text(item)
             else:
-                _rewrite_cwd_values(item, target_project_path)
+                _rewrite_cwd_values(item, target_project_path, mapping)
     elif isinstance(value, list):
         for item in value:
-            _rewrite_cwd_values(item, target_project_path)
+            _rewrite_cwd_values(item, target_project_path, mapping)
 
 
 def _record_files(record: SessionRecord, *, include_support_files: bool = True):
@@ -2498,7 +2854,8 @@ def _package_file_info(
     if info.is_dir():
         raise ValueError(f"会话迁移包条目不是文件: {archive_path}")
     # Count original ZIP sizes independently of expanded or shortened cwd values.
-    if not 0 <= info.file_size <= file_limit or source_bytes + info.file_size > MAX_PACKAGE_TOTAL_BYTES:
+    budget_size = bundle.budget_size(info) if isinstance(bundle, _PreparedBundle) else info.file_size
+    if not 0 <= info.file_size <= file_limit or source_bytes + budget_size > MAX_PACKAGE_TOTAL_BYTES:
         raise ValueError(f"会话迁移包文件过大: {archive_path}")
     return info, file_limit
 
@@ -2793,12 +3150,17 @@ def _read_manifest(bundle: zipfile.ZipFile) -> dict[str, Any]:
         manifest = json.loads(bundle.read(info).decode("utf-8"))
     except json.JSONDecodeError as e:
         raise ValueError("会话迁移包 manifest 损坏") from e
-    if manifest.get("format") != PACKAGE_FORMAT:
+    if not isinstance(manifest, dict) or manifest.get("format") != PACKAGE_FORMAT:
         raise ValueError("不是 API切换器会话迁移包")
     if manifest.get("version") != PACKAGE_VERSION:
         raise ValueError(f"不支持的会话迁移包版本: {manifest.get('version')}")
     if not isinstance(manifest.get("sessions"), list):
         raise ValueError("会话迁移包格式不完整")
+    _ensure_unique_package_entries(bundle, {
+        str(entry.get("archive_path")) for session in manifest["sessions"]
+        if isinstance(session, dict) and isinstance(session.get("files"), list)
+        for entry in session["files"] if isinstance(entry, dict)
+    })
     return manifest
 
 
@@ -2949,9 +3311,11 @@ def _finish_codex_index(bundle, home, candidates, project_path, *, sftp=None) ->
         with bundle.open(info) as source:
             meta = _codex_header(source)
         thread_id = _codex_thread_id(meta)
-        # Keep compatibility with newly written legacy files lacking metadata.
-        # Repairing an existing file always requires positive identification.
-        if (skipped or thread_id) and thread_id != key:
+        # Legacy files without a thread ID used their file stem as the index
+        # key. A retry must also pass the byte-for-byte comparison below.
+        if thread_id and thread_id != key:
+            continue
+        if skipped and not thread_id and key != _posix_stem(str(session.get("relative_path", ""))):
             continue
         if skipped:
             try:

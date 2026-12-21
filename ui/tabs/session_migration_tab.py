@@ -292,6 +292,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._session_critical_key = critical_key
         self._session_critical_end = critical_end
         self._session_critical_abandon = critical_abandon
+        self._import_preview_token = None
         self._set_session_operation_busy(True)
         return True
 
@@ -1285,23 +1286,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
     def _import_package(self):
         input_path = self._choose_package()
-        if not input_path:
-            return
-        target_ssh_name = self._current_target_ssh_name()
-        target_label = self._endpoint_label(target_ssh_name)
-
-        def do_import():
-            self._start_import_task(input_path, target_ssh_name)
-
-        ConfirmDialog(
-            self.winfo_toplevel(),
-            title="确认导入会话",
-            message=(
-                self._package_summary_text(input_path)
-                + f"\n\n导入会把迁移包中的 Claude/Codex 会话写入{target_label}对应历史目录；已有文件默认跳过，不会覆盖。"
-            ),
-            on_confirm=do_import,
-        )
+        if input_path:
+            self._confirm_package_import(input_path, self._current_target_ssh_name())
 
     def _import_package_to_project(self):
         input_path = self._choose_package()
@@ -1320,20 +1306,89 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                 parent=self.winfo_toplevel(),
                 title="选择新机器上的项目目录",
             )
-        if not target_project:
+        if target_project:
+            self._confirm_package_import(input_path, target_ssh_name, target_project)
+
+    def _confirm_package_import(self, input_path, target_ssh_name: str, target_project: str | None = None):
+        if getattr(self, "_destroyed", False) or not self._begin_session_operation():
             return
+        token = self._import_preview_token = object()
+        if self._stats_label:
+            self._stats_label.configure(text="正在检查迁移包和历史分页…")
+
+        def worker():
+            try:
+                stamp = self._package_stamp(input_path)
+                preview, incomplete = self._package_preview(input_path)
+                if stamp != self._package_stamp(input_path):
+                    raise ValueError("迁移包已变化，请重新选择")
+                error = None
+            except Exception as exc:
+                error = str(exc) or "无法读取会话摘要"
+
+            def finish():
+                if self._import_preview_token is not token:
+                    return
+                self._end_session_operation()
+                if getattr(self, "_destroyed", False) or not self.winfo_exists():
+                    return
+                self._update_stats_label()
+                if error:
+                    show_toast(self.winfo_toplevel(), f"未导入，迁移包检查失败：{error}", is_error=True)
+                    return
+                if not is_active_tab(self) or target_ssh_name != self._current_target_ssh_name():
+                    show_toast(self.winfo_toplevel(), "页面或导入目标已变化，请重新选择迁移包", severity="warning")
+                    return
+                self._show_import_confirmation(
+                    input_path, target_ssh_name, target_project, preview, incomplete, stamp, token,
+                )
+
+            if not self._run_on_ui_thread(finish):
+                self._abandon_session_operation()
+
+        try:
+            threading.Thread(target=worker, name="session-package-preview", daemon=True).start()
+        except Exception as exc:
+            self._end_session_operation()
+            self._update_stats_label()
+            show_toast(self.winfo_toplevel(), f"无法检查迁移包：{exc}", is_error=True)
+
+    @staticmethod
+    def _package_stamp(input_path):
+        info = Path(input_path).stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _show_import_confirmation(
+        self, input_path, target_ssh_name, target_project, preview, incomplete, stamp, token,
+    ):
+        target_label = self._endpoint_label(target_ssh_name)
+        if target_project:
+            title = "确认导入并重映射项目"
+            destination = (
+                f"会话将导入{target_label}，工作目录将改为\n{target_project}\n"
+                "Claude 会话也会写入该项目对应的 projects 目录。"
+            )
+        else:
+            title = "确认导入会话"
+            destination = f"Claude 和 Codex 会话将写入{target_label}的历史目录。"
 
         def do_import():
-            self._start_import_task(input_path, target_ssh_name, target_project)
+            # A confirmation is single-use, even after an earlier worker has
+            # finished or a different package has replaced the current preview.
+            if getattr(self, "_destroyed", False) or self._import_preview_token is not token:
+                return
+            self._import_preview_token = None
+            if target_ssh_name != self._current_target_ssh_name():
+                show_toast(self.winfo_toplevel(), "导入目标已变化，请重新确认", is_error=True)
+                return
+            self._start_import_task(
+                input_path, target_ssh_name, target_project, expected_stamp=stamp, recover_incomplete=incomplete,
+            )
 
         ConfirmDialog(
             self.winfo_toplevel(),
-            title="确认导入并重映射项目",
-            message=(
-                self._package_summary_text(input_path)
-                + f"\n\n会话会导入到{target_label}；会话中的 cwd 会改写为:\n{target_project}\n\n"
-                "Claude 会话也会写入该项目对应的 projects 目录；已有文件默认跳过，不会覆盖。"
-            ),
+            title="部分历史缺失，确认导入？" if incomplete else title,
+            message=f"{preview}\n\n{destination}已有文件将跳过，不会覆盖。",
             on_confirm=do_import,
         )
 
@@ -1342,6 +1397,9 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         input_path,
         target_ssh_name: str,
         target_project_path: str | None = None,
+        *,
+        expected_stamp=None,
+        recover_incomplete: bool = False,
     ) -> None:
         if not self._begin_session_operation(
             critical_key=SESSION_IMPORT_CRITICAL_KEY,
@@ -1354,10 +1412,13 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
         def worker():
             try:
+                if expected_stamp is not None and expected_stamp != self._package_stamp(input_path):
+                    raise ValueError("迁移包已变化，请重新选择并确认")
                 result = self._import_package_to_endpoint(
                     input_path,
                     target_ssh_name,
                     target_project_path,
+                    **({"recover_incomplete": True} if recover_incomplete else {}),
                 )
                 payload = {"result": result, "error": None}
             except Exception as exc:
@@ -1393,16 +1454,20 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             ],
         )
 
-    def _package_summary_text(self, input_path: str) -> str:
-        try:
-            summary = session_migration.inspect_package(input_path)
-        except Exception:
-            return "会话迁移包摘要读取失败，但仍可尝试导入。"
-
+    def _package_preview(self, input_path: str) -> tuple[str, bool]:
+        summary = session_migration.inspect_package(input_path)
+        if not summary.session_count or not summary.file_count:
+            raise ValueError("迁移包中没有可导入的会话")
+        incomplete = _nonnegative_int(getattr(summary, "incomplete_codex_count", 0))
         provider_text = ", ".join(f"{name}: {count}" for name, count in sorted(summary.providers.items()))
         lines = [
             f"迁移包包含 {summary.session_count} 个会话、{summary.file_count} 个文件、{session_migration.format_size(summary.total_bytes)}。",
         ]
+        if incomplete:
+            lines.insert(0, (
+                f"有 {incomplete} 条 Codex 会话缺少更早的分页。确认后仅恢复这些会话最近可用的连续历史，"
+                "原迁移包保持不变。如需更早的记录，请从原机重新导出。\n"
+            ))
         if provider_text:
             lines.append(f"来源: {provider_text}")
         if summary.project_paths:
@@ -1418,11 +1483,12 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                     f"（约 {session_migration.format_size(summary.omitted_bytes)}）"
                 )
             lines.append("内容模式: " + compact_text)
-        return "\n".join(lines)
+        return "\n".join(lines), bool(incomplete)
 
     def _show_import_result(self, result: session_migration.SessionImportResult, *, exported=None):
         skipped = _export_skipped_hint(exported)
         repaired = _nonnegative_int(getattr(result, "repaired_indexes", 0))
+        recovered = _nonnegative_int(getattr(result, "recovered_codex_count", 0))
         if result.session_count and result.file_count:
             action = "会话已迁移到目标" if exported is not None else "会话迁移包已导入"
             message = f"{action}: {result.session_count} 个会话, {result.file_count} 个文件"
@@ -1439,7 +1505,9 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             message += f"，跳过已有文件 {skipped_existing} 个"
         if result.skipped_invalid:
             message += f"，跳过无效条目 {result.skipped_invalid} 个"
-        if skipped or skipped_existing or result.skipped_invalid or not (repaired or result.file_count):
+        if recovered:
+            message += f"。{recovered} 条 Codex 会话仅恢复了最近可用的连续历史。如需更早的记录，请从原机重新导出。"
+        if recovered or skipped or skipped_existing or result.skipped_invalid or not (repaired or result.file_count):
             show_toast(self.winfo_toplevel(), message + skipped, severity="warning")
         else:
             show_toast(self.winfo_toplevel(), message)
@@ -1571,18 +1639,24 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         return session_migration.export_sessions(output_path, keys, content_mode=content_mode, **options)
 
     @staticmethod
-    def _import_package_to_endpoint(input_path, target_ssh_name: str, target_project_path: str | None = None):
+    def _import_package_to_endpoint(
+        input_path, target_ssh_name: str, target_project_path: str | None = None, *,
+        recover_incomplete: bool = False,
+    ):
+        options = {"recover_incomplete": True} if recover_incomplete else {}
         if target_ssh_name:
             return session_migration.import_sessions_to_ssh(
                 target_ssh_name,
                 input_path,
                 overwrite=False,
                 target_project_path=target_project_path,
+                **options,
             )
         return session_migration.import_sessions(
             input_path,
             overwrite=False,
             target_project_path=target_project_path,
+            **options,
         )
 
     def _refresh_location_options(self):
