@@ -132,7 +132,7 @@ def test_copy_selection_uses_file_mtime_before_size_even_with_a_shared_index(tmp
 
 @pytest.mark.parametrize("compact", [False, True], ids=["default-full", "compact"])
 @pytest.mark.parametrize("choice", ["main", "child", "copy"])
-def test_codex_export_round_trip_keeps_only_explicitly_selected_file(source, tmp_path, monkeypatch, compact, choice):
+def test_codex_export_round_trip_keeps_workers_under_one_main(source, tmp_path, monkeypatch, compact, choice):
     ssh, write = source
     monkeypatch.setattr(migration, "COMPACT_TOOL_OUTPUT_LIMIT_BYTES", 32)
     files = {
@@ -167,17 +167,27 @@ def test_codex_export_round_trip_keeps_only_explicitly_selected_file(source, tmp
         exported = migration.export_remote_sessions(ssh, package, {selected.key}, **options)
     else:
         exported = migration.export_sessions(package, {selected.key}, **options)
-    assert exported.session_count == exported.file_count == 1
-    assert not exported.skipped_keys and exported.omitted_output_count == int(compact)
+    count = 2 if choice == "main" else 1
+    assert exported.session_count == 1 and exported.file_count == count
+    assert not exported.skipped_keys and exported.omitted_output_count == count * int(compact)
+    summary = migration.inspect_package(package)
+    assert summary.session_count == 1 and summary.file_count == count and summary.providers == {"codex": 1}
     with zipfile.ZipFile(package) as bundle:
         [entry] = json.loads(bundle.read("manifest.json"))["sessions"]
         assert not any(key.startswith("codex_") for key in entry)
         if choice == "main":
-            assert "sessions/child.jsonl" not in json.dumps(entry)
+            worker = entry["files"][1]
+            assert not worker["main"] and worker["relative_path"] == "sessions/child.jsonl"
+            worker_data = bundle.read(worker["archive_path"])
+            if compact:
+                assert json.loads(worker_data.splitlines()[2])["payload"]["output"] == migration.COMPACT_TOOL_OUTPUT_MARKER
+            else:
+                assert worker_data == files["child"]
             assert "sessions/copy.jsonl" not in json.dumps(entry)
-        [file] = entry["files"]
+        file = entry["files"][0]
         assert file["main"] and file["relative_path"] == relative
-        assert sorted(bundle.namelist()) == sorted(["manifest.json", file["archive_path"]])
+        assert len(entry["files"]) == count
+        assert sorted(bundle.namelist()) == sorted(["manifest.json", *(f["archive_path"] for f in entry["files"])])
         data = bundle.read(file["archive_path"])
     if compact:
         assert data.splitlines()[:2] == files[choice].splitlines()[:2]
@@ -191,11 +201,96 @@ def test_codex_export_round_trip_keeps_only_explicitly_selected_file(source, tmp
         imported = migration.import_sessions(package, codex_home=target)
         assert (target / relative).read_bytes() == data
         index = (target / "session_index.jsonl").read_bytes()
+        [restored] = migration.list_sessions("codex", codex_home=target)
     else:
         target_sftp = _SessionSFTP()
         _patch_session_ssh(monkeypatch, target_sftp)
         imported = migration.import_sessions_to_ssh("gpu", package)
         assert target_sftp.files[f"{target_sftp.home}/.codex/{relative}"] == data
         index = target_sftp.files[f"{target_sftp.home}/.codex/session_index.jsonl"]
-    assert imported.session_count == imported.file_count == 1
+        [restored] = migration.list_sessions("codex", ssh_name="gpu")
+    assert restored.session_id == selected.session_id and restored.codex_child_count == count - 1
+    assert imported.session_count == 1 and imported.file_count == count
     assert json.loads(index)["id"] == selected.session_id
+
+
+def test_shared_session_metadata_does_not_absorb_a_user_fork_or_its_worker(source):
+    ssh, write = source
+    write("sessions/root.jsonl", _rollout(id="root", thread_source="user"))
+    write("sessions/fork.jsonl", _rollout(
+        id="root", session_id="root", thread_id="fork", thread_source="user", forked_from_id="root",
+    ))
+    write("sessions/worker.jsonl", _rollout(
+        id="root", session_id="root", thread_id="worker", thread_source="subagent", parent_thread_id="fork",
+    ))
+    records = migration.list_sessions("codex", ssh_name=ssh)
+    assert {row.session_id: row.codex_child_count for row in records} == {"root": 0, "fork": 1}
+
+
+def test_explicit_worker_and_root_are_packed_once_and_stay_grouped_after_remap(source, tmp_path):
+    ssh, write = source
+    write("sessions/main.jsonl", _rollout(id="root"))
+    write("sessions/nested/task.jsonl", _rollout(id="worker", parent_thread_id="root"))
+    write("sessions/nested/deep.jsonl", _rollout(id="deep", parent_thread_id="worker"))
+    rows = migration.list_sessions("codex", ssh_name=ssh, include_codex_auxiliary=True)
+    keys = {row.key for row in rows}
+    package = tmp_path / "group.asxsession"
+    groups = migration.codex_export_groups(rows, keys)
+    if ssh:
+        result = migration.export_remote_sessions(ssh, package, keys, codex_groups=groups)
+    else:
+        result = migration.export_sessions(package, keys, codex_groups=groups)
+    assert (result.session_count, result.file_count, result.skipped_keys) == (1, 3, [])
+    with zipfile.ZipFile(package) as bundle:
+        [entry] = json.loads(bundle.read("manifest.json"))["sessions"]
+        assert len(entry["files"]) == 3 and sum(f["main"] for f in entry["files"]) == 1
+    target = tmp_path / "destination"
+    project = tmp_path / "new"
+    imported = migration.import_sessions(package, codex_home=target, target_project_path=project)
+    assert (imported.session_count, imported.file_count) == (1, 3)
+    [root] = migration.list_sessions("codex", codex_home=target)
+    assert root.codex_child_count == 2 and root.session_id == "root"
+    assert {r.project_path for r in (root, *root.codex_auxiliary)} == {str(project.resolve())}
+    (target / "sessions/nested/task.jsonl").unlink()
+    repeat = migration.import_sessions(package, codex_home=target, target_project_path=project)
+    assert (repeat.session_count, repeat.file_count, repeat.skipped_existing) == (0, 1, 2)
+    assert json.loads((target / "session_index.jsonl").read_bytes())["id"] == "root"
+    [root] = migration.list_sessions("codex", codex_home=target)
+    assert root.codex_child_count == 2
+
+
+def test_stale_worker_link_cannot_smuggle_an_unrelated_conversation(source, tmp_path):
+    ssh, write = source
+    write("sessions/main.jsonl", _rollout(id="root"))
+    write("sessions/task.jsonl", _rollout(id="worker", parent_thread_id="root"))
+    [root] = migration.list_sessions("codex", ssh_name=ssh)
+    keys = {root.key}
+    groups = migration.codex_export_groups([root], keys)
+    write("sessions/task.jsonl", _rollout(id="private", thread_source="user"))
+    package = tmp_path / "protected.asxsession"
+    package.write_bytes(b"previous backup")
+    with pytest.raises(migration.SessionSourceChangedError):
+        if ssh:
+            migration.export_remote_sessions(ssh, package, keys, codex_groups=groups)
+        else:
+            migration.export_sessions(package, keys, codex_groups=groups)
+    assert package.read_bytes() == b"previous backup"
+
+
+def test_import_order_cannot_promote_an_older_copy(tmp_path):
+    source = tmp_path / "source"
+    folder = source / "sessions"
+    folder.mkdir(parents=True)
+    for name, timestamp in [("new", 1779000100), ("old", 1779000000)]:
+        file = folder / f"{name}.jsonl"
+        file.write_bytes(_rollout(id="root", padding="x" * (500 if name == "old" else 0)))
+        os.utime(file, (timestamp, timestamp))
+    rows = migration.list_sessions("codex", codex_home=source, include_codex_auxiliary=True)
+    package = tmp_path / "copies.asxsession"
+    result = migration.export_sessions(package, {row.key for row in rows}, codex_home=source)
+    assert (result.session_count, result.file_count) == (1, 2)
+    target = tmp_path / "destination"
+    imported = migration.import_sessions(package, codex_home=target)
+    assert (imported.session_count, imported.file_count) == (1, 2)
+    [root] = migration.list_sessions("codex", codex_home=target)
+    assert root.relative_path == "sessions/new.jsonl" and root.codex_copy_count == 1

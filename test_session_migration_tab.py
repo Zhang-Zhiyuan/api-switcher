@@ -1,5 +1,6 @@
 import threading
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ from ui.tabs.session_migration_tab import (
     SESSION_MIGRATION_WIDE_MIN_WIDTH,
     SessionMigrationTab,
     _export_skipped_hint,
+    _selectable_records,
     _session_badge,
     _session_migration_layout,
     _session_record_summary,
@@ -55,6 +57,20 @@ class _CriticalTop:
         self.abandoned.append(key)
 
 
+def _codex_record(name, *, size=0, thread=None, child=False, copy=False, related=(), source=""):
+    from core.session_migration import SessionRecord
+
+    path = f"sessions/{name}.jsonl"
+    return SessionRecord(
+        key=(f"ssh:{source}:" if source else "") + f"codex:{path}",
+        provider="codex", session_id=thread or name, title=name, summary="",
+        relative_path=path, source_path=Path(path), size_bytes=size,
+        origin="ssh" if source else "local", ssh_name=source,
+        codex_is_child=child, codex_is_copy=copy, codex_auxiliary=tuple(related),
+        codex_main_id="main" if child or copy else "",
+    )
+
+
 def test_repaired_index_notice_does_not_claim_a_new_file(monkeypatch):
     messages = []
     monkeypatch.setattr(
@@ -98,10 +114,10 @@ def test_session_record_summary_tolerates_empty_and_negative_sizes():
     assert summary["total_size"] == 0
 
 
-def test_codex_badges_and_counts_distinguish_hidden_records_from_selected_files():
-    main = SimpleNamespace(provider="codex", key="main", size_bytes=12, codex_child_count=2, codex_copy_count=1)
-    child = SimpleNamespace(provider="codex", key="child", codex_is_child=True)
-    copy = SimpleNamespace(provider="codex", key="copy", codex_is_copy=True)
+def test_codex_summary_counts_children_with_the_root_and_copies_only_when_selected(monkeypatch):
+    child = _codex_record("worker", child=True, size=23)
+    copy = _codex_record("backup", thread="main", copy=True, size=45)
+    main = _codex_record("main", size=12, related=(child, copy))
     claude = SimpleNamespace(provider="claude", key="claude")
     assert [_session_badge(row) for row in (main, child, copy, claude)] == [
         "Codex", "Codex · 子任务", "Codex · 副本", "Claude",
@@ -109,15 +125,39 @@ def test_codex_badges_and_counts_distinguish_hidden_records_from_selected_files(
     tab = object.__new__(SessionMigrationTab)
     tab._provider_filter = "all"
     tab._stats_label = _ConfigRecorder()
-    tab._selected_keys = {"main", "child"}
+    tab._selected_keys = {main.key, child.key}
+    monkeypatch.setattr("ui.tabs.session_migration_tab.session_migration.MAX_PACKAGE_TOTAL_BYTES", 30)
     tab._update_stats_label([main, claude])
     text = tab._stats_label.configurations[-1]["text"]
     assert "会话 2" in text and "已选 1" in text
-    assert "已隐藏 2 个子任务、1 个副本" in text
+    assert "含 1 个子任务" in text and "已隐藏 1 个副本" in text and "已超过" in text
+    assert _session_record_summary([main], {main.key})["selected_size"] == 35
+    visible = _selectable_records([child, main, copy, claude])
+    assert visible == [main, copy, claude]
+    assert _session_record_summary(visible, {copy.key})["selected_size"] == 45
+    tab._selected_keys.add(copy.key)
+    summary = _session_record_summary(visible, tab._selected_keys)
+    assert summary["selected_size"] == summary["total_size"] == 80
     tab._codex_auxiliary_var = SimpleNamespace(get=lambda: True)
-    tab._update_stats_label([main, child, copy, claude])
+    tab._update_stats_label(visible)
     text = tab._stats_label.configurations[-1]["text"]
-    assert "记录 4" in text and "已选 2" in text and "已隐藏" not in text
+    assert "会话 2" in text and "已选 1" in text and "另列 1 个副本" in text
+
+
+def test_selected_copies_group_by_thread_unless_the_owner_is_selected():
+    copies = [
+        _codex_record("older", thread="main", copy=True),
+        _codex_record("newer", thread="main", copy=True),
+        _codex_record("worker-copy", thread="worker", child=True, copy=True),
+        _codex_record("other-copy", thread="other", child=True, copy=True),
+    ]
+    main = _codex_record("main", related=copies)
+    visible = _selectable_records([*copies, main])
+    assert len(visible) == 5
+    keys = {copy.key for copy in copies}
+    assert _session_record_summary(visible, {copy.key for copy in copies[2:]})["selected_count"] == 2
+    assert _session_record_summary(visible, keys)["selected_count"] == 1
+    assert _session_record_summary(visible, keys | {main.key})["selected_count"] == 1
 
 
 @pytest.mark.parametrize("source", ["", "gpu"])
@@ -131,9 +171,11 @@ def test_codex_auxiliary_scan_replays_latest_filter_and_prunes_hidden_selection(
         "ui.tabs.session_migration_tab.ctk.CTkLabel",
         lambda *_args, **_kwargs: SimpleNamespace(pack=lambda **_kw: None),
     )
-    main = SimpleNamespace(key="main")
-    orphan = SimpleNamespace(key="orphan", codex_is_child=True)
-    extras = [SimpleNamespace(key="child", codex_is_child=True), SimpleNamespace(key="copy", codex_is_copy=True)]
+    orphan = _codex_record("orphan", source=source, child=True)
+    child = _codex_record("worker", source=source, child=True)
+    copy = _codex_record("backup", source=source, thread="main", copy=True)
+    extras = [child, copy]
+    main = _codex_record("main", source=source, related=extras)
     calls = []
 
     def scan(provider, ssh_name, **options):
@@ -158,7 +200,7 @@ def test_codex_auxiliary_scan_replays_latest_filter_and_prunes_hidden_selection(
     tab._on_codex_auxiliary_change()
     _ControlledThread.instances[0].target()
     tab._select_visible()
-    assert tab._selection_snapshot() == {"main", "orphan", "child", "copy"}
+    assert tab._selection_snapshot() == {main.key, orphan.key, copy.key}
 
     tab.refresh()
     expanded = False
@@ -167,8 +209,8 @@ def test_codex_auxiliary_scan_replays_latest_filter_and_prunes_hidden_selection(
     tab._select_visible()
     assert tab._selection_snapshot() == set()
     _ControlledThread.instances[2].target()
-    assert tab._selected_keys == {"main", "orphan"}
-    assert tab._selection_snapshot() == {"main", "orphan"}
+    assert tab._selected_keys == {main.key, orphan.key}
+    assert tab._selection_snapshot() == {main.key, orphan.key}
     assert calls == [
         ("all", source, {"include_codex_auxiliary": True}),
         ("all", source, {"include_codex_auxiliary": True}),
@@ -269,6 +311,63 @@ def test_session_export_worker_uses_snapshotted_provider_filter(monkeypatch):
 
 
 @pytest.mark.parametrize("transfer", [False, True])
+@pytest.mark.parametrize("source", ["", "gpu"])
+def test_session_workers_receive_the_displayed_codex_group_snapshot(monkeypatch, tmp_path, source, transfer):
+    _ControlledThread.instances.clear()
+    monkeypatch.setattr("ui.tabs.session_migration_tab.threading.Thread", _ControlledThread)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.filedialog.asksaveasfilename", lambda **_kw: "out.asxsession")
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.tempfile.NamedTemporaryFile",
+        lambda **_kw: nullcontext(SimpleNamespace(name=str(tmp_path / "transfer.asxsession"))),
+    )
+    child = _codex_record("worker", source=source, child=True)
+    copy = _codex_record("copy", source=source, thread="main", copy=True)
+    main = _codex_record("main", source=source, related=(child, copy))
+    top = _CriticalTop()
+    tab = object.__new__(SessionMigrationTab)
+    tab._provider_filter = "codex"
+    tab._records = [main, copy]
+    tab._selected_keys = {main.key, copy.key}
+    tab._stats_label = _ConfigRecorder()
+    tab._compact_export_var = SimpleNamespace(get=lambda: False)
+    tab._current_source_ssh_name = lambda: source
+    tab._current_target_ssh_name = lambda: "" if source else "gpu"
+    tab.winfo_toplevel = lambda: top
+    tab._run_on_ui_thread = lambda _callback: True
+    tab._import_package_to_endpoint = lambda *_args: SimpleNamespace(session_count=1, file_count=3)
+    captured = []
+
+    def export(*args, **kwargs):
+        captured.append((args, kwargs))
+        return SimpleNamespace(
+            session_count=1, file_count=3, path=SimpleNamespace(stat=lambda: SimpleNamespace(st_size=10))
+        )
+
+    def confirm(_top, **kwargs):
+        assert "已选 1 个会话" in kwargs["message"]
+        kwargs["on_confirm"]()
+
+    monkeypatch.setattr("ui.tabs.session_migration_tab.ConfirmDialog", confirm)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.session_migration.export_sessions", export)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.session_migration.export_remote_sessions", export)
+    if transfer:
+        tab._transfer_selected_to_target()
+    else:
+        tab._export_selected()
+    assert "1 个会话" in tab._stats_label.configurations[-1]["text"]
+    tab._records.clear()
+    tab._selected_keys.clear()
+    _ControlledThread.instances[0].target()
+    [(args, options)] = captured
+    assert args[-1] == {main.key, copy.key}
+    assert options["codex_groups"] == {main.key: (child.key,)}
+    if source:
+        assert args[0] == source and options["provider"] == "codex"
+    else:
+        assert len(args) == 2
+
+
+@pytest.mark.parametrize("transfer", [False, True])
 @pytest.mark.parametrize("export_count", [0, 1])
 def test_session_export_reports_skips_and_never_imports_empty_packages(monkeypatch, tmp_path, transfer, export_count):
     _ControlledThread.instances.clear()
@@ -288,8 +387,9 @@ def test_session_export_reports_skips_and_never_imports_empty_packages(monkeypat
     tab._provider_filter = "codex"
     tab._compact_export_var = SimpleNamespace(get=lambda: False)
     tab._stats_label = None
-    tab._records = [SimpleNamespace(key="child"), SimpleNamespace(key="copy")]
-    tab._selected_keys = {"child", "copy", "stale"}
+    tab._records = [_codex_record("first"), _codex_record("second")]
+    keys = [item.key for item in tab._records]
+    tab._selected_keys = {*keys, "stale"}
     tab.winfo_toplevel = lambda: top
     tab.winfo_exists = lambda: True
     tab._current_source_ssh_name = lambda: ""
@@ -297,9 +397,9 @@ def test_session_export_reports_skips_and_never_imports_empty_packages(monkeypat
     tab.refresh = lambda: None
 
     def export(*_args, **options):
-        selections.append(options["selected_keys"])
+        selections.append((options["selected_keys"], options["codex_groups"]))
         return SimpleNamespace(
-            session_count=export_count, file_count=export_count, skipped_keys=["copy", "child"][export_count:],
+            session_count=export_count, file_count=export_count, skipped_keys=keys[export_count:],
             path=SimpleNamespace(stat=lambda: SimpleNamespace(st_size=1)), content_mode="full", omitted_output_count=0,
         )
 
@@ -312,7 +412,7 @@ def test_session_export_reports_skips_and_never_imports_empty_packages(monkeypat
     else:
         tab._export_selected()
     _ControlledThread.instances[0].target()
-    assert selections == [{"child", "copy"}]
+    assert selections == [(set(keys), {})]
     assert imported == (["gpu"] if transfer and export_count else [])
     assert len(toasts) == 1
     message, style = toasts[0]
@@ -327,7 +427,7 @@ def test_session_export_reports_skips_and_never_imports_empty_packages(monkeypat
 
 
 @pytest.mark.parametrize("direct", [False, True])
-def test_session_import_without_new_main_file_is_not_a_success(monkeypatch, direct):
+def test_session_import_reports_supplemental_files_without_claiming_a_new_session(monkeypatch, direct):
     toasts = []
     monkeypatch.setattr(
         "ui.tabs.session_migration_tab.show_toast",
@@ -339,12 +439,13 @@ def test_session_import_without_new_main_file_is_not_a_success(monkeypatch, dire
     result = SimpleNamespace(session_count=0, file_count=1, skipped_existing=2, skipped_invalid=1)
     tab._show_import_result(result, exported=SimpleNamespace(skipped_keys=[]) if direct else None)
     message, style = toasts[0]
-    assert "目标未新增会话" in message and "已有文件 2" in message and "无效条目 1" in message
+    assert "已向已有会话补充 1 个文件" in message and "已有文件 2" in message and "无效条目 1" in message
     assert style == {"severity": "warning"}
 
 
 @pytest.mark.parametrize("transfer", [False, True])
-def test_session_confirmation_rejects_selection_hidden_while_dialog_was_open(monkeypatch, transfer):
+@pytest.mark.parametrize("refresh", [False, True])
+def test_session_confirmation_rejects_changed_selection_or_group_scan(monkeypatch, transfer, refresh):
     tab = object.__new__(SessionMigrationTab)
     tab._provider_filter = "codex"
     tab._selected_keys = {"main", "child"}
@@ -361,7 +462,10 @@ def test_session_confirmation_rejects_selection_hidden_while_dialog_was_open(mon
     )
 
     def collapse(*_args, **kwargs):
-        tab._records = tab._records[:1]
+        if refresh:
+            tab._refresh_generation = 1  # Same keys, but a new scan could attach different children.
+        else:
+            tab._records = tab._records[:1]
         if transfer:
             kwargs["on_confirm"]()
         return "out.asxsession"

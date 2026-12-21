@@ -40,10 +40,10 @@ def _rollout(thread, **extra):
     return (json.dumps({"type": "session_meta", "payload": {"id": thread, **extra}}) + "\n").encode()
 
 
-def test_single_export_only_previews_the_explicit_rollout(source, tmp_path, monkeypatch):
+def test_selection_snapshot_only_previews_the_selected_conversation(source, tmp_path, monkeypatch):
     add, export = source
     for i in range(20):
-        add("codex", f"sessions/task{i}.jsonl", _rollout(str(i), parent_thread_id="root"))
+        add("codex", f"sessions/task{i}.jsonl", _rollout(str(i), parent_thread_id="unrelated"))
     raw = _rollout("root")
     key = add("codex", "sessions/2026/12/main.jsonl", raw)
     preview = migration._read_codex_thread
@@ -55,7 +55,7 @@ def test_single_export_only_previews_the_explicit_rollout(source, tmp_path, monk
 
     monkeypatch.setattr(migration, "_read_codex_thread", record_preview)
     package = tmp_path / "single.asxsession"
-    exported = export(package, {key})
+    exported = export(package, {key}, codex_groups={})
     assert scanned == ["sessions/2026/12/main.jsonl"]
     assert exported.session_count == exported.file_count == 1
     with zipfile.ZipFile(package) as bundle:

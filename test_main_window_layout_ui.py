@@ -100,7 +100,7 @@ def test_session_stats_have_their_own_wrapped_row_after_repeated_resizes(tk_root
     tab = SessionMigrationTab(window)
     tab.pack(fill="both", expand=True)
     tab._stats_label.configure(
-        text="会话 999999 | 已选 999999 | 已选主文件 999.99 GB | 全部 999.99 GB | 已隐藏 365 个子任务、1 个副本"
+        text="会话 999999 | 已选 999999 | 已选大小 999.99 GB | 全部 999.99 GB | 含 365 个子任务 | 已隐藏 1 个副本"
     )
     try:
         for geometry in ("1280x800", "520x700", "1120x800", "740x720"):
