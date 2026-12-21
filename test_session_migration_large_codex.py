@@ -1,0 +1,187 @@
+"""Exercise the large-session paths with scaled limits and in-memory SSH."""
+
+import json
+import zipfile
+from io import BytesIO
+
+import pytest
+
+from core import session_migration as migration
+from test_session_migration_security import _ImportSFTP, _patch_remote_import
+
+
+RELATIVE = "sessions/rollout-demo.jsonl"
+REMOTE = f"/home/test/.codex/{RELATIVE}"
+KEY = f"codex:{RELATIVE}"
+DATA = (
+    b'{"type":"session_meta","payload":{"id":"demo","cwd":"/old"}}\n'
+    + b'{"type":"event_msg","payload":{"text":"keep"}}\n' * 50
+    + b'{"type":"response_item","payload":{"type":"function_call_output","output":"'
+    + b"x" * 800 + b'"}}\n'
+)
+
+
+class _BoundedReader(BytesIO):
+    def read(self, size=-1):
+        assert 0 < size <= 1024 * 1024
+        return super().read(size)
+
+    def readline(self, size=-1):
+        assert 0 < size <= migration.MAX_REWRITE_JSONL_LINE_BYTES + 1
+        return super().readline(size)
+
+
+class _SessionSFTP(_ImportSFTP):
+    def open(self, path, mode):
+        if mode == "rb":
+            return _BoundedReader(self.files[path])
+        return super().open(path, mode)
+
+
+@pytest.fixture
+def isolated(monkeypatch, tmp_path):
+    home = tmp_path / "source"
+    source = home / RELATIVE
+    source.parent.mkdir(parents=True)
+    source.write_bytes(DATA)
+    record = migration.SessionRecord(
+        key=KEY, provider="codex", session_id="demo", title="Demo", summary="",
+        relative_path=RELATIVE, source_path=source, size_bytes=len(DATA), remote_path=REMOTE,
+    )
+    monkeypatch.setattr(migration, "default_codex_home", lambda: home)
+    monkeypatch.setattr(migration, "default_claude_home", lambda: tmp_path / "claude")
+    monkeypatch.setattr(migration, "list_sessions", lambda *args, **kwargs: [record])
+    monkeypatch.setattr(migration, "list_remote_sessions", lambda *args, **kwargs: [record])
+    monkeypatch.setattr(migration, "MAX_REGULAR_PACKAGE_FILE_BYTES", 512)
+    monkeypatch.setattr(migration, "EXPORT_SPOOL_MAX_MEMORY_BYTES", 64)
+    monkeypatch.setattr(migration, "COMPACT_TOOL_OUTPUT_LIMIT_BYTES", 256)
+    monkeypatch.setattr(migration.remote_config, "_expand_remote_path", lambda client, path: path)
+    sftp = _SessionSFTP()
+    sftp.dirs.update({"/home/test/.codex", "/home/test/.codex/sessions"})
+    sftp.files[REMOTE] = DATA
+    _patch_remote_import(monkeypatch, sftp)
+    return sftp
+
+
+def test_default_session_limits():
+    assert migration._package_file_limit("codex", RELATIVE, 0, main=True) == 2 * 1024**3
+    assert migration._package_file_limit("codex", RELATIVE, 1, main=True) == 2 * 1024**3 - 1
+    assert migration._package_file_limit("codex", RELATIVE, 0, main=False) == 512 * 1024**2
+    assert migration._package_file_limit("claude", "projects/a.jsonl", 0, main=True) == 512 * 1024**2
+
+
+@pytest.mark.parametrize("ssh", [False, True])
+@pytest.mark.parametrize("mode", ["full", "compact"])
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_large_session_round_trip(tmp_path, isolated, monkeypatch, ssh, mode, rewrite):
+    monkeypatch.setattr(zipfile, "ZIP64_LIMIT", 2048)
+    package = tmp_path / "session.asxsession"
+    if ssh:
+        result = migration.export_remote_sessions("fake", package, {KEY}, content_mode=mode)
+    else:
+        result = migration.export_sessions(package, {KEY}, content_mode=mode)
+    assert result.skipped_keys == [] and result.session_count == 1
+    assert result.omitted_output_count == int(mode == "compact")
+    summary = migration.inspect_package(package)
+    assert summary.file_count == 1 and summary.total_bytes == result.total_bytes > zipfile.ZIP64_LIMIT
+    with zipfile.ZipFile(package) as archive:
+        assert archive.getinfo(f"files/0/{RELATIVE}").extract_version >= 45
+
+    if ssh:
+        del isolated.files[REMOTE]
+        target = "/new" if rewrite else None
+        imported = migration.import_sessions_to_ssh("fake", package, target_project_path=target)
+        data = isolated.files[REMOTE]
+    else:
+        home = tmp_path / "destination"
+        target = str((tmp_path / "new").resolve()) if rewrite else None
+        imported = migration.import_sessions(package, codex_home=home, target_project_path=target)
+        data = (home / RELATIVE).read_bytes()
+    assert imported.session_count == imported.file_count == 1
+    assert imported.skipped_invalid == 0
+    assert json.loads(data.splitlines()[0])["payload"]["cwd"] == (target or "/old")
+    assert (b"x" * 800 in data) == (mode == "full")
+    if mode == "full" and not rewrite:
+        assert data == DATA
+
+
+@pytest.mark.parametrize("provider,relative,main,declared", [
+    ("codex", RELATIVE, False, RELATIVE),
+    ("codex", RELATIVE, 1, RELATIVE),
+    ("codex", RELATIVE, True, "sessions/another.jsonl"),
+    ("codex", "sessions/file.bin", True, "sessions/file.bin"),
+    ("codex", "sessions/../escape.jsonl", True, "sessions/../escape.jsonl"),
+    ("claude", "projects/p/demo.jsonl", True, "projects/p/demo.jsonl"),
+])
+def test_large_file_exception_requires_valid_codex_main(tmp_path, isolated, provider, relative, main, declared):
+    package = tmp_path / "invalid.asxsession"
+    entry = {"archive_path": "files/0/item.jsonl", "relative_path": relative, "main": main, "size": 1}
+    manifest = {
+        "format": migration.PACKAGE_FORMAT, "version": migration.PACKAGE_VERSION,
+        "sessions": [{"provider": provider, "relative_path": declared, "files": [entry]}],
+    }
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("manifest.json", json.dumps(manifest))
+        archive.writestr(entry["archive_path"], DATA)
+    assert migration.inspect_package(package).file_count == 0
+    assert migration.import_sessions(package, codex_home=tmp_path / "out").skipped_invalid == 1
+    assert migration.import_sessions_to_ssh("fake", package).skipped_invalid == 1
+
+
+@pytest.mark.parametrize("limit", ["MAX_PACKAGE_TOTAL_BYTES", "MAX_PACKAGE_FILE_BYTES"])
+def test_lowered_hard_limits_apply_to_both_directions(tmp_path, monkeypatch, isolated, limit):
+    package = tmp_path / "limit.asxsession"
+    monkeypatch.setattr(migration, limit, len(DATA))
+    assert migration.export_sessions(package, {KEY}).total_bytes == len(DATA)
+    original = package.read_bytes()
+    monkeypatch.setattr(migration, limit, len(DATA) - 1)
+    assert migration.inspect_package(package).file_count == 0
+    assert migration.import_sessions(package).skipped_invalid == 1
+    assert migration.import_sessions_to_ssh("fake", package).skipped_invalid == 1
+    assert migration.export_sessions(package, {KEY}).skipped_keys == [KEY]
+    assert package.read_bytes() == original
+    assert migration.export_remote_sessions("fake", package, {KEY}).skipped_keys == [KEY]
+    assert package.read_bytes() == original
+
+
+def test_shorter_project_path_does_not_replenish_package_input_budget(tmp_path, monkeypatch, isolated):
+    package = tmp_path / "combined.asxsession"
+    content = b'{"cwd":"/old' + b"a" * 600 + b'"}\n'
+    manifest = {"format": migration.PACKAGE_FORMAT, "version": migration.PACKAGE_VERSION, "sessions": []}
+    with zipfile.ZipFile(package, "w") as archive:
+        for index in range(2):
+            relative = f"sessions/{index}.jsonl"
+            path = f"files/{index}/{relative}"
+            entry = {"relative_path": relative, "archive_path": path, "main": True}
+            manifest["sessions"].append({"provider": "codex", "relative_path": relative, "files": [entry]})
+            archive.writestr(path, content)
+        archive.writestr("manifest.json", json.dumps(manifest))
+    monkeypatch.setattr(migration, "MAX_PACKAGE_TOTAL_BYTES", len(content) * 2 - 1)
+    assert migration.inspect_package(package).file_count == 1
+    for result in (
+        migration.import_sessions(package, target_project_path=tmp_path / "new"),
+        migration.import_sessions_to_ssh("fake", package, target_project_path="/new"),
+    ):
+        assert result.file_count == 1 and result.skipped_invalid == 1
+
+
+def test_project_path_growth_obeys_output_limit_and_preserves_existing_file(tmp_path, monkeypatch, isolated):
+    package = tmp_path / "growth.asxsession"
+    migration.export_sessions(package, {KEY})
+    monkeypatch.setattr(migration, "MAX_PACKAGE_FILE_BYTES", len(DATA))
+    with pytest.raises(ValueError, match="项目重映射"):
+        migration.import_sessions_to_ssh("fake", package, overwrite=True, target_project_path="/much-longer-path")
+    assert isolated.files == {REMOTE: DATA}
+
+
+@pytest.mark.parametrize("ssh", [False, True])
+def test_overlong_line_leaves_existing_package_intact(tmp_path, monkeypatch, isolated, ssh):
+    monkeypatch.setattr(migration, "MAX_REWRITE_JSONL_LINE_BYTES", 128)
+    package = tmp_path / "existing.asxsession"
+    package.write_bytes(b"keep previous package")
+    with pytest.raises(migration.SessionLineTooLargeError, match="单行.*完整包"):
+        if ssh:
+            migration.export_remote_sessions("fake", package, {KEY}, content_mode="compact")
+        else:
+            migration.export_sessions(package, {KEY}, content_mode="compact")
+    assert package.read_bytes() == b"keep previous package"

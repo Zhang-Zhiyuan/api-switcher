@@ -66,6 +66,26 @@ def _session_record_summary(records, selected_keys: set[str]) -> dict:
     }
 
 
+def _codex_related_counts(records) -> str:
+    children = sum(_nonnegative_int(getattr(item, "codex_child_count", 0)) for item in records)
+    copies = sum(_nonnegative_int(getattr(item, "codex_copy_count", 0)) for item in records)
+    return "、".join(f"{count} 个{label}" for count, label in ((children, "子任务"), (copies, "副本")) if count)
+
+
+def _session_badge(record) -> str:
+    if record.provider == "claude":
+        return "Claude"
+    kind = "子任务" if getattr(record, "codex_is_child", False) else ""
+    if getattr(record, "codex_is_copy", False):
+        kind += "副本"
+    return f"Codex · {kind}" if kind else "Codex"
+
+
+def _export_skipped_hint(result) -> str:
+    count = len(getattr(result, "skipped_keys", ()) or ())
+    return f"；{count} 个会话未导出，可能是文件缺失、无法读取或超过限制" if count else ""
+
+
 class SessionMigrationTab(ctk.CTkScrollableFrame):
     """Tab for exporting and importing Claude Code / Codex local sessions."""
 
@@ -118,6 +138,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._filter_groups = []
         self._select_visible_button = None
         self._clear_selection_button = None
+        self._codex_auxiliary_var = ctk.BooleanVar(value=False)
         self._compact_export_var = ctk.BooleanVar(value=False)
         self._compact_export_checkbox = None
         self._session_operation_lock = threading.Lock()
@@ -389,7 +410,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
         self._select_visible_button = ctk.CTkButton(
             self._filter_bar,
-            text="全选当前",
+            text="全选筛选结果",
             width=92,
             command=self._select_visible,
             **button_style("secondary", compact=True),
@@ -401,6 +422,16 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             command=self._clear_selection,
             **button_style("secondary", compact=True),
         )
+        self._codex_auxiliary_checkbox = ctk.CTkCheckBox(
+            self._filter_bar,
+            text="显示 Codex 子任务和副本",
+            variable=self._codex_auxiliary_var,
+            command=self._on_codex_auxiliary_change,
+            text_color=COLORS["text"],
+            font=font(12),
+            checkbox_width=18,
+            checkbox_height=18,
+        )
 
         self._stats_label = ctk.CTkLabel(
             self._filter_bar, text="", text_color=COLORS["muted"], font=font(12),
@@ -410,7 +441,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
         warning = ctk.CTkLabel(
             self,
-            text="只会导出已勾选的会话。完整包包含对话和工具记录，可能包含敏感信息；不会包含本 app 日志、账号登录态或 API Key。",
+            text="只导出或迁移勾选的记录。Codex 子任务和副本需单独勾选。对话和工具记录可能包含敏感信息，请妥善保管。",
             text_color=COLORS["warning"],
             font=font(12),
             anchor="w",
@@ -535,17 +566,22 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             self._clear_selection_button.grid(row=0, column=4, sticky="ew", padx=(8, 0), pady=9)
             # Keep counters separate from fixed-width controls. In particular,
             # large selections and DPI scaling must not squeeze or clip them.
-            self._stats_label.grid(row=1, column=0, columnspan=5, sticky="ew", padx=12, pady=(0, 9))
+            self._codex_auxiliary_checkbox.grid(row=1, column=0, columnspan=5, sticky="w", padx=12, pady=(0, 7))
+            self._stats_label.grid(row=2, column=0, columnspan=5, sticky="ew", padx=12, pady=(0, 9))
             return
 
         for column in range(filter_columns):
             self._filter_bar.grid_columnconfigure(column, weight=1, uniform="session-filters")
 
-        items = [*self._filter_groups, self._select_visible_button, self._clear_selection_button]
+        items = [
+            *self._filter_groups, self._select_visible_button, self._clear_selection_button,
+            self._codex_auxiliary_checkbox,
+        ]
         for index, widget in enumerate(items):
             widget.grid(
                 row=index // filter_columns,
                 column=index % filter_columns,
+                columnspan=1,
                 sticky="ew",
                 padx=(12 if index % filter_columns == 0 else 8, 12 if index % filter_columns == filter_columns - 1 else 0),
                 pady=(9 if index < filter_columns else 0, 7),
@@ -597,6 +633,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             self._cancel_record_render()
             self._cancel_deferred_render()
             provider_filter = self._provider_filter
+            scan_options = {"include_codex_auxiliary": True} if self._show_codex_auxiliary() else {}
             source_ssh_name = self._current_source_ssh_name()
             source_label = self._endpoint_label(source_ssh_name)
             for widget in self._cards_frame.winfo_children():
@@ -618,7 +655,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         def worker():
             try:
                 payload = {
-                    "records": session_migration.list_sessions(provider_filter, ssh_name=source_ssh_name),
+                    "records": session_migration.list_sessions(provider_filter, ssh_name=source_ssh_name, **scan_options),
                     "error": None,
                 }
             except Exception as exc:
@@ -659,6 +696,9 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             if payload["error"]:
                 show_toast(self.winfo_toplevel(), f"读取会话失败: {payload['error']}", is_error=True)
             self._records = payload["records"]
+            # A refresh may have grouped a former orphan under its newly
+            # discovered parent. Drop stale checks even when painting is deferred.
+            self._selected_keys.intersection_update(record.key for record in self._records)
             self._render_records()
         except Exception:
             logger.exception("Failed to finish session migration refresh")
@@ -667,6 +707,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         """Replace the loading placeholder when no refresh worker can start."""
 
         self._records = []
+        self._selected_keys.clear()
         for widget in self._cards_frame.winfo_children():
             widget.destroy()
         if self._stats_label:
@@ -696,8 +737,6 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         for widget in self._cards_frame.winfo_children():
             widget.destroy()
         records = list(self._records)
-        summary = _session_record_summary(records, self._selected_keys)
-        self._selected_keys.intersection_update(summary["visible_keys"])
         self._update_stats_label(records)
 
         if not records:
@@ -744,11 +783,17 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             return
         records = list(self._records if records is None else records)
         summary = _session_record_summary(records, self._selected_keys)
+        expanded = self._show_codex_auxiliary()
+        related = "" if expanded else _codex_related_counts(records)
+        unit = "记录" if expanded else "会话"
+        over_limit = summary["selected_size"] > session_migration.MAX_PACKAGE_TOTAL_BYTES
         self._stats_label.configure(
             text=(
-                f"会话 {len(records)}  |  已选 {summary['selected_count']}  |  "
+                f"{unit} {len(records)}  |  已选 {summary['selected_count']}  |  "
                 f"已选主文件 {session_migration.format_size(summary['selected_size'])}  |  "
                 f"全部 {session_migration.format_size(summary['total_size'])}"
+                + (f"  |  已隐藏 {related}" if related else "")
+                + ("  |  已超过完整包 2 GB 上限，请分批导出" if over_limit else "")
             )
         )
 
@@ -889,7 +934,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         footer.pack(fill="x", pady=(4, 10))
         ctk.CTkLabel(
             footer,
-            text=f"还有 {remaining} 个会话未显示",
+            text=f"还有 {remaining} 条记录未显示",
             text_color=COLORS["muted"],
             font=font(12),
             anchor="w",
@@ -927,7 +972,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         ).pack(side="left", padx=(0, 6))
         ctk.CTkLabel(
             top,
-            text="Claude" if record.provider == "claude" else "Codex",
+            text=_session_badge(record),
             fg_color=COLORS["primary"] if record.provider == "claude" else COLORS["accent"],
             corner_radius=4,
             text_color=COLORS["text"],
@@ -948,15 +993,23 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
         info_frame = ctk.CTkFrame(card, fg_color="transparent")
         info_frame.pack(fill="x", padx=14, pady=(0, 10))
+        # Worker previews read only their header. Even for a main thread the
+        # scanner samples the beginning, so a count here is never a total.
+        preview = f"  |  预览消息 {record.message_count} 条" if record.message_count else ""
         info_lines = [
             f"位置: {'SSH ' + record.ssh_name if record.origin == 'ssh' else '本机'}",
-            f"更新时间: {self._display_time(record.updated_at)}  |  消息数: {record.message_count}  |  大小: {session_migration.format_size(record.size_bytes)}",
+            f"更新时间: {self._display_time(record.updated_at)}{preview}  |  大小: {session_migration.format_size(record.size_bytes)}",
             f"会话 ID: {record.session_id}",
             f"项目: {record.project_path or record.project_key or '(未知)'}",
             f"文件: {record.relative_path}",
         ]
         if record.model:
             info_lines.insert(1, f"模型/来源: {record.model}")
+        related = _codex_related_counts([record])
+        if related:
+            info_lines.insert(0, f"关联 {related}，需单独勾选")
+        if record.codex_is_child and record.codex_main_id:
+            info_lines.insert(0, f"所属主对话 ID: {record.codex_main_id}")
         if record.summary and record.summary != record.title:
             info_lines.append(f"摘要: {record.summary}")
 
@@ -971,18 +1024,47 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         )
         info_label.pack(fill="x")
 
+    def _show_codex_auxiliary(self) -> bool:
+        option = getattr(self, "_codex_auxiliary_var", None)
+        return bool(option is not None and self._provider_filter != "claude" and option.get())
+
     def _on_filter_change(self, label: str):
         self._provider_filter = self.FILTER_OPTIONS.get(label, "all")
-        self._selected_keys.clear()
-        self._visible_limit = self.MAX_VISIBLE_RECORDS
-        self.refresh()
+        checkbox = getattr(self, "_codex_auxiliary_checkbox", None)
+        if checkbox is not None:
+            checkbox.configure(state="disabled" if self._provider_filter == "claude" else "normal")
+        self._refresh_scope(clear_selection=True)
 
     def _on_source_location_change(self, _label: str):
-        self._selected_keys.clear()
+        self._refresh_scope(clear_selection=True)
+
+    def _on_codex_auxiliary_change(self):
+        self._refresh_scope(clear_selection=False)
+
+    def _refresh_scope(self, *, clear_selection: bool):
+        # Prevent a queued scan or a deferred refresh from re-exposing hidden
+        # rows to "select all". Keep checks only if the next scan still shows them.
+        if clear_selection:
+            self._selected_keys.clear()
+        self._records = []
+        self._record_render_generation = getattr(self, "_record_render_generation", 0) + 1
+        if getattr(self, "_refresh_in_progress", False):
+            self._refresh_requested = True
         self._visible_limit = self.MAX_VISIBLE_RECORDS
         self.refresh()
 
+    def _selection_snapshot(self) -> set[str]:
+        if getattr(self, "_refresh_in_progress", False):
+            return set()
+        keys = set(self._selected_keys)
+        records = getattr(self, "_records", None)
+        if records is not None:
+            keys.intersection_update(record.key for record in records)
+        return keys
+
     def _toggle_selected(self, key: str, selected: bool):
+        if getattr(self, "_refresh_in_progress", False) or not self._records:
+            return
         if selected:
             self._selected_keys.add(key)
         else:
@@ -990,6 +1072,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._update_stats_label()
 
     def _select_visible(self):
+        if getattr(self, "_refresh_in_progress", False) or not self._records:
+            return
         self._selected_keys.update(record.key for record in self._records)
         self._render_records()
 
@@ -998,10 +1082,12 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._render_records()
 
     def _export_selected(self):
-        if not self._selected_keys:
+        selected_keys = self._selection_snapshot()
+        if not selected_keys:
             show_toast(self.winfo_toplevel(), "请先选择要导出的会话", is_error=True)
             return
-        selected_keys = set(self._selected_keys)
+        source_ssh_name = self._current_source_ssh_name()
+        provider_filter = self._provider_filter
         output_path = filedialog.asksaveasfilename(
             parent=self.winfo_toplevel(),
             title="导出会话迁移包",
@@ -1013,8 +1099,9 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         )
         if not output_path:
             return
-        source_ssh_name = self._current_source_ssh_name()
-        provider_filter = self._provider_filter
+        if selected_keys != self._selection_snapshot() or source_ssh_name != self._current_source_ssh_name():
+            show_toast(self.winfo_toplevel(), "会话列表已变化，请重新确认选择后导出", is_error=True)
+            return
         content_mode = (
             session_migration.CONTENT_MODE_COMPACT
             if self._compact_export_var.get()
@@ -1047,6 +1134,15 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                     self._update_stats_label()
                     return
                 result = payload["result"]
+                skipped = _export_skipped_hint(result)
+                if not result.session_count or not result.file_count:
+                    show_toast(
+                        self.winfo_toplevel(),
+                        "未导出任何会话，请刷新列表后重试" + skipped,
+                        severity="warning",
+                    )
+                    self._update_stats_label()
+                    return
                 try:
                     package_size = result.path.stat().st_size
                 except OSError:
@@ -1061,9 +1157,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                         f"，省略 {result.omitted_output_count} 段超大工具输出"
                         f"（约 {session_migration.format_size(result.omitted_bytes)}）"
                     )
-                if result.skipped_keys:
-                    message += f"，{len(result.skipped_keys)} 个会话未找到"
-                show_toast(self.winfo_toplevel(), message)
+                show_toast(self.winfo_toplevel(), message + skipped, severity="warning" if skipped else None)
                 self._update_stats_label()
 
             if not self._run_on_ui_thread(finish):
@@ -1213,17 +1307,26 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             lines.append("内容模式: " + compact_text)
         return "\n".join(lines)
 
-    def _show_import_result(self, result: session_migration.SessionImportResult):
-        message = f"会话迁移包已导入: {result.session_count} 个会话, {result.file_count} 个文件"
+    def _show_import_result(self, result: session_migration.SessionImportResult, *, exported=None):
+        skipped = _export_skipped_hint(exported)
+        if result.session_count and result.file_count:
+            action = "会话已迁移到目标" if exported is not None else "会话迁移包已导入"
+            message = f"{action}: {result.session_count} 个会话, {result.file_count} 个文件"
+        else:
+            message = f"目标未新增会话，写入 {result.file_count} 个文件"
         if result.skipped_existing:
             message += f"，跳过已有文件 {result.skipped_existing} 个"
         if result.skipped_invalid:
             message += f"，跳过无效条目 {result.skipped_invalid} 个"
-        show_toast(self.winfo_toplevel(), message)
+        if skipped or result.skipped_existing or result.skipped_invalid or not result.session_count or not result.file_count:
+            show_toast(self.winfo_toplevel(), message + skipped, severity="warning")
+        else:
+            show_toast(self.winfo_toplevel(), message)
         self.refresh()
 
     def _transfer_selected_to_target(self):
-        if not self._selected_keys:
+        selected_keys = self._selection_snapshot()
+        if not selected_keys:
             show_toast(self.winfo_toplevel(), "请先选择要迁移的会话", is_error=True)
             return
         source_ssh_name = self._current_source_ssh_name()
@@ -1235,25 +1338,35 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             return
 
         def do_transfer():
+            if (
+                selected_keys != self._selection_snapshot()
+                or source_ssh_name != self._current_source_ssh_name()
+                or target_ssh_name != self._current_target_ssh_name()
+            ):
+                show_toast(self.winfo_toplevel(), "会话或位置已变化，请重新确认后迁移", is_error=True)
+                return
             self._run_transfer_task(source_ssh_name, target_ssh_name)
 
         ConfirmDialog(
             self.winfo_toplevel(),
             title="迁移选中会话",
             message=(
-                f"将把已选 {len(self._selected_keys)} 个会话从{source_label}迁移到{target_label}。\n"
+                f"将把已选 {len(selected_keys)} 条记录从{source_label}迁移到{target_label}。\n"
                 "会先生成临时会话包再导入目标；已有文件默认跳过，不会覆盖。"
             ),
             on_confirm=do_transfer,
         )
 
     def _run_transfer_task(self, source_ssh_name: str, target_ssh_name: str):
+        selected_keys = self._selection_snapshot()
+        if not selected_keys:
+            show_toast(self.winfo_toplevel(), "请先选择要迁移的会话", is_error=True)
+            return
         if not self._begin_session_operation(
             critical_key=SESSION_TRANSFER_CRITICAL_KEY,
             critical_label="正在迁移选中会话",
         ):
             return
-        selected_keys = set(self._selected_keys)
         provider_filter = self._provider_filter
         if self._stats_label:
             self._stats_label.configure(text="正在迁移选中会话...")
@@ -1270,6 +1383,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                     provider_filter=provider_filter,
                     content_mode=session_migration.CONTENT_MODE_FULL,
                 )
+                if not exported.session_count or not exported.file_count:
+                    raise ValueError("未导出任何会话，未写入目标" + _export_skipped_hint(exported))
                 imported = self._import_package_to_endpoint(temp_path, target_ssh_name)
                 payload = {"ok": True, "exported": exported, "imported": imported, "error": None}
             except Exception as exc:
@@ -1289,14 +1404,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                     show_toast(self.winfo_toplevel(), f"迁移失败: {payload['error']}", is_error=True)
                     self.refresh()
                     return
-                imported = payload["imported"]
-                message = f"会话已迁移到目标: {imported.session_count} 个会话, {imported.file_count} 个文件"
-                if imported.skipped_existing:
-                    message += f"，跳过已有文件 {imported.skipped_existing} 个"
-                if imported.skipped_invalid:
-                    message += f"，跳过无效条目 {imported.skipped_invalid} 个"
-                show_toast(self.winfo_toplevel(), message)
-                self.refresh()
+                self._show_import_result(payload["imported"], exported=payload["exported"])
 
             if not self._run_on_ui_thread(finish):
                 self._abandon_session_operation()

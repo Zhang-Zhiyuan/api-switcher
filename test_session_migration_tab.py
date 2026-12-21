@@ -1,4 +1,5 @@
 import threading
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ from ui.tabs.session_migration_tab import (
     SESSION_MIGRATION_THREE_ACTION_COLUMNS_MIN_WIDTH,
     SESSION_MIGRATION_WIDE_MIN_WIDTH,
     SessionMigrationTab,
+    _session_badge,
     _session_migration_layout,
     _session_record_summary,
 )
@@ -78,6 +80,89 @@ def test_session_record_summary_tolerates_empty_and_negative_sizes():
     assert summary["selected_count"] == 2
     assert summary["selected_size"] == 0
     assert summary["total_size"] == 0
+
+
+def test_codex_badges_and_counts_distinguish_hidden_records_from_selected_files():
+    main = SimpleNamespace(provider="codex", key="main", size_bytes=12, codex_child_count=2, codex_copy_count=1)
+    child = SimpleNamespace(provider="codex", key="child", codex_is_child=True)
+    copy = SimpleNamespace(provider="codex", key="copy", codex_is_copy=True)
+    claude = SimpleNamespace(provider="claude", key="claude")
+    assert [_session_badge(row) for row in (main, child, copy, claude)] == [
+        "Codex", "Codex · 子任务", "Codex · 副本", "Claude",
+    ]
+    tab = object.__new__(SessionMigrationTab)
+    tab._provider_filter = "all"
+    tab._stats_label = _ConfigRecorder()
+    tab._selected_keys = {"main", "child"}
+    tab._update_stats_label([main, claude])
+    text = tab._stats_label.configurations[-1]["text"]
+    assert "会话 2" in text and "已选 1" in text
+    assert "已隐藏 2 个子任务、1 个副本" in text
+    tab._codex_auxiliary_var = SimpleNamespace(get=lambda: True)
+    tab._update_stats_label([main, child, copy, claude])
+    text = tab._stats_label.configurations[-1]["text"]
+    assert "记录 4" in text and "已选 2" in text and "已隐藏" not in text
+
+
+@pytest.mark.parametrize("source", ["", "gpu"])
+def test_codex_auxiliary_scan_replays_latest_filter_and_prunes_hidden_selection(monkeypatch, source):
+    _ControlledThread.instances.clear()
+    monkeypatch.setattr("ui.tabs.session_migration_tab.threading.Thread", _ControlledThread)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.is_active_tab", lambda _widget: True)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.recent_user_scroll", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.font", lambda *_args: None)
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.ctk.CTkLabel",
+        lambda *_args, **_kwargs: SimpleNamespace(pack=lambda **_kw: None),
+    )
+    main = SimpleNamespace(key="main")
+    orphan = SimpleNamespace(key="orphan", codex_is_child=True)
+    extras = [SimpleNamespace(key="child", codex_is_child=True), SimpleNamespace(key="copy", codex_is_copy=True)]
+    calls = []
+
+    def scan(provider, ssh_name, **options):
+        calls.append((provider, ssh_name, options))
+        return [main, orphan] + (extras if options.get("include_codex_auxiliary") else [])
+
+    monkeypatch.setattr("ui.tabs.session_migration_tab.session_migration.list_sessions", scan)
+    expanded = True
+    tab = object.__new__(SessionMigrationTab)
+    tab._cards_frame = SimpleNamespace(winfo_children=lambda: [])
+    tab._stats_label = None
+    tab._refresh_generation = 0
+    tab._provider_filter = "all"
+    tab._codex_auxiliary_var = SimpleNamespace(get=lambda: expanded)
+    tab._selected_keys = set()
+    tab._cancel_inactive_clear = tab._refresh_location_options = lambda: None
+    tab._cancel_record_render = tab._cancel_deferred_render = lambda: None
+    tab._current_source_ssh_name = lambda: source
+    tab._run_on_ui_thread = lambda callback: callback() or True
+    tab.winfo_exists = lambda: True
+    tab._render_records = lambda: None  # Selection must be safe before any delayed card rendering.
+    tab._on_codex_auxiliary_change()
+    _ControlledThread.instances[0].target()
+    tab._select_visible()
+    assert tab._selection_snapshot() == {"main", "orphan", "child", "copy"}
+
+    tab.refresh()
+    expanded = False
+    tab._on_codex_auxiliary_change()
+    _ControlledThread.instances[1].target()
+    tab._select_visible()
+    assert tab._selection_snapshot() == set()
+    _ControlledThread.instances[2].target()
+    assert tab._selected_keys == {"main", "orphan"}
+    assert tab._selection_snapshot() == {"main", "orphan"}
+    assert calls == [
+        ("all", source, {"include_codex_auxiliary": True}),
+        ("all", source, {"include_codex_auxiliary": True}),
+        ("all", source, {}),
+    ]
+    expanded = True
+    tab._on_filter_change("Claude Code")
+    _ControlledThread.instances[3].target()
+    assert calls[-1] == ("claude", source, {})
+    assert not tab._selected_keys
 
 
 def test_session_export_helper_preserves_explicit_empty_selection(monkeypatch):
@@ -153,6 +238,113 @@ def test_session_export_worker_uses_snapshotted_provider_filter(monkeypatch):
     pending_threads[0].target()
 
     assert captured == [("out.asxsession", "gpu", "claude")]
+
+
+@pytest.mark.parametrize("transfer", [False, True])
+@pytest.mark.parametrize("export_count", [0, 1])
+def test_session_export_reports_skips_and_never_imports_empty_packages(monkeypatch, tmp_path, transfer, export_count):
+    _ControlledThread.instances.clear()
+    toasts, imported, selections = [], [], []
+    monkeypatch.setattr("ui.tabs.session_migration_tab.threading.Thread", _ControlledThread)
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.show_toast",
+        lambda _top, message, **kwargs: toasts.append((message, kwargs)),
+    )
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.tempfile.NamedTemporaryFile",
+        lambda **_kwargs: nullcontext(SimpleNamespace(name=str(tmp_path / "transfer.asxsession"))),
+    )
+    monkeypatch.setattr("ui.tabs.session_migration_tab.filedialog.asksaveasfilename", lambda **_kw: "out.asxsession")
+    top = _CriticalTop()
+    tab = object.__new__(SessionMigrationTab)
+    tab._provider_filter = "codex"
+    tab._compact_export_var = SimpleNamespace(get=lambda: False)
+    tab._stats_label = None
+    tab._records = [SimpleNamespace(key="child"), SimpleNamespace(key="copy")]
+    tab._selected_keys = {"child", "copy", "stale"}
+    tab.winfo_toplevel = lambda: top
+    tab.winfo_exists = lambda: True
+    tab._current_source_ssh_name = lambda: ""
+    tab._run_on_ui_thread = lambda callback: callback() or True
+    tab.refresh = lambda: None
+
+    def export(*_args, **options):
+        selections.append(options["selected_keys"])
+        return SimpleNamespace(
+            session_count=export_count, file_count=export_count, skipped_keys=["copy", "child"][export_count:],
+            path=SimpleNamespace(stat=lambda: SimpleNamespace(st_size=1)), content_mode="full", omitted_output_count=0,
+        )
+
+    tab._export_current_selection_to_package = export
+    tab._import_package_to_endpoint = lambda _path, target: imported.append(target) or SimpleNamespace(
+        session_count=1, file_count=1, skipped_existing=0, skipped_invalid=0,
+    )
+    if transfer:
+        tab._run_transfer_task("", "gpu")
+    else:
+        tab._export_selected()
+    _ControlledThread.instances[0].target()
+    assert selections == [{"child", "copy"}]
+    assert imported == (["gpu"] if transfer and export_count else [])
+    assert len(toasts) == 1
+    message, style = toasts[0]
+    assert "超过限制" in message and "未找到" not in message
+    if export_count:
+        assert "1 个会话未导出" in message
+        assert style == {"severity": "warning"}
+    else:
+        assert "未导出任何会话" in message and "已导出" not in message and "已迁移" not in message
+        assert style == ({"is_error": True} if transfer else {"severity": "warning"})
+    assert not tab._session_operation_in_progress
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_session_import_without_new_main_file_is_not_a_success(monkeypatch, direct):
+    toasts = []
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.show_toast",
+        lambda _top, message, **kwargs: toasts.append((message, kwargs)),
+    )
+    tab = object.__new__(SessionMigrationTab)
+    tab.winfo_toplevel = lambda: "top"
+    tab.refresh = lambda: None
+    result = SimpleNamespace(session_count=0, file_count=1, skipped_existing=2, skipped_invalid=1)
+    tab._show_import_result(result, exported=SimpleNamespace(skipped_keys=[]) if direct else None)
+    message, style = toasts[0]
+    assert "目标未新增会话" in message and "已有文件 2" in message and "无效条目 1" in message
+    assert style == {"severity": "warning"}
+
+
+@pytest.mark.parametrize("transfer", [False, True])
+def test_session_confirmation_rejects_selection_hidden_while_dialog_was_open(monkeypatch, transfer):
+    tab = object.__new__(SessionMigrationTab)
+    tab._provider_filter = "codex"
+    tab._selected_keys = {"main", "child"}
+    tab._records = [SimpleNamespace(key="main"), SimpleNamespace(key="child")]
+    tab._current_source_ssh_name = lambda: ""
+    tab._current_target_ssh_name = lambda: "gpu"
+    tab.winfo_toplevel = lambda: "top"
+    tab._run_transfer_task = lambda *_args: pytest.fail("hidden selection must not be transferred")
+    tab._begin_session_operation = lambda: pytest.fail("hidden selection must not be exported")
+    messages = []
+    monkeypatch.setattr(
+        "ui.tabs.session_migration_tab.show_toast",
+        lambda _top, message, **_kwargs: messages.append(message),
+    )
+
+    def collapse(*_args, **kwargs):
+        tab._records = tab._records[:1]
+        if transfer:
+            kwargs["on_confirm"]()
+        return "out.asxsession"
+
+    if transfer:
+        monkeypatch.setattr("ui.tabs.session_migration_tab.ConfirmDialog", collapse)
+        tab._transfer_selected_to_target()
+    else:
+        monkeypatch.setattr("ui.tabs.session_migration_tab.filedialog.asksaveasfilename", collapse)
+        tab._export_selected()
+    assert len(messages) == 1 and "重新确认" in messages[0]
 
 
 def test_session_filter_change_clears_stale_selection_before_async_refresh():
@@ -352,7 +544,7 @@ def test_session_direct_transfer_uses_critical_operation_until_ui_finish(monkeyp
     tab.winfo_toplevel = lambda: top
     tab.winfo_exists = lambda: True
     tab._run_on_ui_thread = lambda callback: callbacks.append(callback) or True
-    tab._export_current_selection_to_package = lambda *_args, **_kwargs: SimpleNamespace()
+    tab._export_current_selection_to_package = lambda *_args, **_kwargs: SimpleNamespace(session_count=1, file_count=2)
     imported = SimpleNamespace(
         session_count=1,
         file_count=2,
@@ -395,7 +587,7 @@ def test_session_direct_transfer_abandons_critical_operation_when_ui_dispatch_re
     tab._provider_filter = "claude"
     tab.winfo_toplevel = lambda: top
     tab._run_on_ui_thread = lambda _callback: False
-    tab._export_current_selection_to_package = lambda *_args, **_kwargs: SimpleNamespace()
+    tab._export_current_selection_to_package = lambda *_args, **_kwargs: SimpleNamespace(session_count=1, file_count=1)
     tab._import_package_to_endpoint = lambda *_args: SimpleNamespace(session_count=1, file_count=1)
 
     SessionMigrationTab._run_transfer_task(tab, "", "server-a")
