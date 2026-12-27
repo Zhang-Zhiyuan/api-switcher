@@ -83,8 +83,37 @@ def test_native_row_creation_keeps_ordinary_timer_scheduling(scheduled, monkeypa
     picker._list_frame = object()
     picker._render_plan_item = lambda *_args: None
     monkeypatch.setattr(module, "is_active_tab", lambda _widget: True)
-    monkeypatch.setattr(module, "recent_user_scroll", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(module, "scroll_idle_remaining_ms", lambda *_args, **_kwargs: 0)
     times = iter([0.0, 0.02])
     monkeypatch.setattr(module.time, "perf_counter", lambda: next(times))
     picker._render_plan_batch(1, [("row", "first", None), ("row", "second", None)], 0)
     assert events == [(picker._render_batch_after_id, picker.RENDER_BATCH_DELAY_MS)]
+
+
+def test_scroll_waits_until_idle_and_rechecks_latest_wheel_event(scheduled, monkeypatch):
+    from ui import theme
+    from types import SimpleNamespace
+
+    picker, pending, events = scheduled
+    picker._render_generation = 1
+    picker._list_frame = object()
+    picker._pending_render_signature = None
+    picker._last_match_count = picker._last_visible_count = 1
+    picker._update_summary_label = lambda **kwargs: None
+    picker.winfo_toplevel = lambda: picker
+    rendered = []
+    picker._render_plan_item = lambda kind, payload, extra: rendered.append(payload)
+    monkeypatch.setattr(module, "is_active_tab", lambda _widget: True)
+    now = 10.0
+    monkeypatch.setattr(theme, "time", SimpleNamespace(perf_counter=lambda: now))
+    theme._mark_scroll_activity(picker)
+    picker._render_plan_batch(1, [("row", "first", None)], 0)
+    assert events[-1][1] == picker.SCROLL_IDLE_RENDER_MS and not rendered
+    now = 10.375
+    theme._mark_scroll_activity(picker)
+    now = 10.52
+    pending.pop(picker._render_batch_after_id)()
+    assert 375 <= events[-1][1] <= 376 and not rendered
+    now = 10.9
+    pending.pop(picker._render_batch_after_id)()
+    assert len(events) == 2 and not pending and rendered == ["first"]

@@ -12,7 +12,10 @@ import customtkinter as ctk
 from core.lazy_imports import LazyModule
 from ui.dialogs.confirm_dialog import ConfirmDialog
 from ui.tabs.tab_visibility import is_active_tab
-from ui.theme import COLORS, bind_wraplength, button_style, card_frame_kwargs, combo_style, font, recent_user_scroll
+from ui.theme import (
+    COLORS, bind_wraplength, button_style, card_frame_kwargs, combo_style, font,
+    recent_user_scroll, scroll_idle_remaining_ms,
+)
 from ui.widgets.empty_state import EmptyState
 from ui.widgets.toast import show_toast
 
@@ -826,11 +829,20 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._update_stats_label(records)
 
         if not records:
-            source_label = self._endpoint_label(self._current_source_ssh_name()).strip()
+            ssh_name = self._current_source_ssh_name()
+            source_label = self._endpoint_label(ssh_name).strip()
+            provider = getattr(self, "_provider_filter", "all")
+            hints = []
+            if provider in {"codex", "all"}:
+                hints.append("Codex 默认在 ~/.codex/sessions，自定义目录请检查 CODEX_HOME。")
+            if provider in {"claude", "all"}:
+                hints.append("Claude 默认在 ~/.claude/projects，自定义目录请检查 CLAUDE_CONFIG_DIR。")
+            if ssh_name:
+                hints.append("SSH 配置中手动指定的客户端目录优先。")
             EmptyState(
                 self._cards_frame,
                 f"没有找到{source_label}会话",
-                f"{source_label}上的 Claude Code 会话通常在 ~/.claude/projects，Codex CLI 会话通常在 ~/.codex/sessions。",
+                "\n".join(hints),
                 "刷新",
                 self.refresh,
             ).pack(fill="x", pady=(12, 4))
@@ -862,7 +874,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             )
         except Exception:
             self._record_render_after_id = None
-            self._render_record_batch(records, generation, start, total_count=total_count)
+            # A failed timer cannot defer the very same row again.
+            self._render_record_batch(records, generation, start, total_count=total_count, defer_scroll=False)
 
     def _update_stats_label(self, records=None):
         if not self._stats_label or getattr(self, "_session_operation_in_progress", False):
@@ -995,6 +1008,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         generation: int,
         start: int,
         total_count: int | None = None,
+        *,
+        defer_scroll: bool = True,
     ):
         if generation != self._record_render_generation or not self._cards_frame:
             return
@@ -1002,8 +1017,9 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             self._deferred_render_pending = True
             self._record_render_after_id = None
             return
-        if recent_user_scroll(self, idle_ms=self.SCROLL_IDLE_RENDER_MS):
-            self._schedule_record_batch(records, generation, start, total_count=total_count)
+        remaining_ms = scroll_idle_remaining_ms(self, idle_ms=self.SCROLL_IDLE_RENDER_MS) if defer_scroll else 0
+        if remaining_ms:
+            self._schedule_record_batch(records, generation, start, total_count=total_count, delay_ms=remaining_ms)
             return
         end = min(start + self.RENDER_BATCH_SIZE, len(records))
         for record in records[start:end]:
@@ -1333,12 +1349,14 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             return
         token = self._import_preview_token = object()
         if self._stats_label:
-            self._stats_label.configure(text="正在检查迁移包和历史分页…")
+            self._stats_label.configure(text="正在校验迁移包、历史分页和目标端记录…")
 
         def worker():
             try:
                 stamp = self._package_stamp(input_path)
-                preview, incomplete = self._package_preview(input_path)
+                preview, incomplete = self._package_preview(
+                    input_path, target_ssh_name=target_ssh_name, target_project=target_project,
+                )
                 if stamp != self._package_stamp(input_path):
                     raise ValueError("迁移包已变化，请重新选择")
                 error = None
@@ -1353,7 +1371,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                     return
                 self._update_stats_label()
                 if error:
-                    show_toast(self.winfo_toplevel(), f"未导入，迁移包检查失败：{error}", is_error=True)
+                    show_toast(self.winfo_toplevel(), f"未导入，导入前检查失败：{error}", is_error=True)
                     return
                 if not is_active_tab(self) or target_ssh_name != self._current_target_ssh_name():
                     show_toast(self.winfo_toplevel(), "页面或导入目标已变化，请重新选择迁移包", severity="warning")
@@ -1384,23 +1402,18 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
     @staticmethod
     def _existing_files_hint(extend_codex: bool) -> str:
         if extend_codex:
-            return "已启用补齐。主对话和子代理分别核对，只有历史一致才补入后续内容。目标端已有分支将保留。"
-        return "已有文件将跳过，不会覆盖。如要同步新增消息，请先勾选“补齐已有 Codex 对话”。"
+            return "已启用补齐。只追加历史一致的 Codex 消息，保留目标端分支。"
+        return "已有文件将跳过。需要追加消息时，请先勾选“补齐已有 Codex 对话”。"
 
     def _show_import_confirmation(
         self, input_path, target_ssh_name, target_project, preview, incomplete, stamp, token,
     ):
         target_label = self._endpoint_label(target_ssh_name)
         extend_codex = self._extend_requested()
+        title = "确认导入并更改项目路径" if target_project else "确认导入会话"
+        destination = f"导入目标　{target_label.strip()}"
         if target_project:
-            title = "确认导入并重映射项目"
-            destination = (
-                f"会话将导入{target_label}，工作目录将改为\n{target_project}\n"
-                "Claude 会话也会写入该项目对应的 projects 目录。"
-            )
-        else:
-            title = "确认导入会话"
-            destination = f"Claude 和 Codex 会话将写入{target_label}的历史目录。"
+            destination += f"\n新项目路径　{target_project}"
 
         def do_import():
             # A confirmation is single-use, even after an earlier worker has
@@ -1422,7 +1435,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         ConfirmDialog(
             self.winfo_toplevel(),
             title="部分历史缺失，确认导入？" if incomplete else title,
-            message=f"{preview}\n\n{destination}\n{self._existing_files_hint(extend_codex)}",
+            summary=f"{destination}\n{self._existing_files_hint(extend_codex)}",
+            message=preview,
+            confirm_text="仅导入可用历史" if incomplete else ("导入并补齐" if extend_codex else "导入会话"),
+            confirm_style="warning" if incomplete else "primary",
             on_confirm=do_import,
         )
 
@@ -1490,15 +1506,33 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             ],
         )
 
-    def _package_preview(self, input_path: str) -> tuple[str, bool]:
-        summary = session_migration.inspect_package(input_path)
+    def _package_preview(self, input_path: str, *, target_ssh_name=None, target_project=None) -> tuple[str, bool]:
+        summary = session_migration.inspect_package(
+            input_path, target_ssh_name=target_ssh_name, target_project_path=target_project,
+        )
+        invalid = _nonnegative_int(getattr(summary, "invalid_group_count", 0))
         if not summary.session_count or not summary.file_count:
+            if invalid:
+                raise ValueError("所有会话均有文件缺失、路径无效或超出大小限制。请从原机重新导出。")
             raise ValueError("迁移包中没有可导入的会话")
+        archived = _nonnegative_int(getattr(summary, "archived_codex_count", 0))
+        existing = _nonnegative_int(getattr(summary, "existing_codex_count", 0))
+        if archived == summary.session_count:
+            raise ValueError("目标端已归档所有可导入的 Codex 对话或其子代理。请核对并取消归档，再勾选“补齐已有 Codex 对话”重试。")
         incomplete = _nonnegative_int(getattr(summary, "incomplete_codex_count", 0))
-        provider_text = ", ".join(f"{name}: {count}" for name, count in sorted(summary.providers.items()))
+        names = {"claude": "Claude Code", "codex": "Codex"}
+        provider_text = " · ".join(
+            f"{names.get(name, name)} {count} 条" for name, count in sorted(summary.providers.items())
+        )
         lines = [
-            f"迁移包包含 {summary.session_count} 个会话、{summary.file_count} 个文件、{session_migration.format_size(summary.total_bytes)}。",
+            f"通过校验　{summary.session_count} 个会话 · {summary.file_count} 个文件 · {session_migration.format_size(summary.total_bytes)}",
         ]
+        if existing:
+            lines.append(f"目标端已有 {existing} 条 Codex 主对话。")
+        if archived:
+            lines.append(f"目标端已归档 {archived} 组，整组跳过。如需更新，请先取消归档。")
+        if invalid:
+            lines.append(f"另有 {invalid} 组文件缺失、路径无效或超出大小限制，整组跳过。")
         if stamp := getattr(summary, "last_event_at", ""):
             lines.append(f"主对话末条记录 {self._display_time(stamp)}（本机时间）")
         if incomplete:
@@ -1507,10 +1541,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                 "原迁移包保持不变。如需更早的记录，请从原机重新导出。\n"
             ))
         if provider_text:
-            lines.append(f"来源: {provider_text}")
+            lines.append(f"来源　{provider_text}")
         if summary.project_paths:
             shown = summary.project_paths[:3]
-            lines.append("原项目: " + " | ".join(shown))
+            lines.append("原项目　" + " | ".join(shown))
             if len(summary.project_paths) > len(shown):
                 lines.append(f"另有 {len(summary.project_paths) - len(shown)} 个项目路径")
         if summary.content_mode == session_migration.CONTENT_MODE_COMPACT:
@@ -1532,6 +1566,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         workers = _nonnegative_int(getattr(result, "extended_worker_count", 0))
         worker_conflicts = _nonnegative_int(getattr(result, "conflicting_worker_count", 0))
         unchanged = _nonnegative_int(getattr(result, "unchanged_codex_count", 0))
+        archived = _nonnegative_int(getattr(result, "archived_codex_count", 0))
         if result.session_count and result.file_count:
             action = "会话已迁移到目标" if exported is not None else "会话迁移包已导入"
             message = f"{action}: {result.session_count} 个会话, {result.file_count} 个文件"
@@ -1568,7 +1603,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             message += f"。{conflicts} 条 Codex 主对话未补齐，目标内容不同、较新或无法安全更新，已保留原记录。"
         if worker_conflicts:
             message += f"。{worker_conflicts} 个子代理无法安全补齐，已保留目标记录。"
-        if (conflicts or worker_conflicts or recovered or skipped or skipped_existing or result.skipped_invalid
+        if archived:
+            message += (f"。已跳过 {archived} 组 Codex 对话，目标端已归档主对话或子代理。"
+                        "请在目标端核对并取消归档，再勾选“补齐已有 Codex 对话”重试。")
+        if (archived or conflicts or worker_conflicts or recovered or skipped or skipped_existing or result.skipped_invalid
                 or not (repaired or result.file_count or unchanged)):
             show_toast(self.winfo_toplevel(), message + skipped, severity="warning")
         else:
@@ -1606,10 +1644,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         ConfirmDialog(
             self.winfo_toplevel(),
             title="迁移选中会话",
-            message=(
-                f"将把已选 {count} 个会话从{source_label}迁移到{target_label}。\n"
-                f"会先生成临时会话包再导入目标。\n{self._existing_files_hint(extend_codex)}"
-            ),
+            summary=f"从 {source_label.strip()} 迁移到 {target_label.strip()}\n{self._existing_files_hint(extend_codex)}",
+            message=f"已选 {count} 个会话。将先生成临时会话包，检查通过后再写入目标。",
+            confirm_text="迁移并补齐" if extend_codex else "迁移会话",
+            confirm_style="primary",
             on_confirm=do_transfer,
         )
 

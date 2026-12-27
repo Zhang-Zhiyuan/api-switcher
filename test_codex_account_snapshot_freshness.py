@@ -96,7 +96,8 @@ def test_sparse_requested_identity_does_not_bridge_conflicting_saved_workspaces(
     second["last_refresh"] = "2026-10-03T00:00:00Z"
     _save("codex", "first-newer", first)
     _save("codex", "second-conflicting", second)
-    assert profile_manager.newest_saved_codex_account_auth(original) == first
+    # Neither timestamp nor list order can attribute the original to A or B.
+    assert profile_manager.newest_saved_codex_account_auth(original) == original
 
 
 @pytest.mark.parametrize("scenario", ["saved", "reversed", "live", "newer-package", "sparse-first"])

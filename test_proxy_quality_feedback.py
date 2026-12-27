@@ -55,6 +55,48 @@ def test_cancelled_group_is_not_reuse_or_failure():
     (local_proxy_tab, local_proxy_tab.LocalProxyTab, "_"),
     (ssh_tab, ssh_tab.SSHTab, "_proxy_"),
 ])
+def test_quality_recommendation_excludes_aliases_and_out_of_batch_cache(monkeypatch, module, cls, prefix):
+    from test_ai_route_alias_policy import fixture_nodes
+    from test_ai_route_primary_policy import key, node, rejected_quality
+
+    rejected, alias, allowed, qualities = fixture_nodes("quality")
+    cached, incomplete = node(3, "cache"), node(4, "cancelled")
+
+    def good(item, score):
+        return rejected_quality(item, ip_type="家宽", risk_score=1, quality_score=score)
+
+    qualities.update({key(cached): good(cached, 99), key(incomplete): good(incomplete, 98)})
+    measured = {key(alias): good(alias, 96), key(allowed): good(allowed, 89)}
+    tab = object.__new__(cls)
+    recommendations = []
+    setattr(tab, prefix + "busy", False)
+    setattr(tab, prefix + "quality_results", qualities)
+    setattr(tab, prefix + "latency_results", {})
+    setattr(tab, prefix + "subscription_nodes", [alias, rejected, allowed, cached, incomplete])
+    setattr(tab, prefix + "subscription_picker", SimpleNamespace(selected_item=lambda: allowed))
+    setattr(tab, prefix + "subscription_quality_scope", lambda *_: ([alias, allowed, incomplete], "合成范围"))
+    setattr(tab, "_current" + prefix + "subscription_profile_id", lambda: "synthetic")
+    setattr(tab, "_set" + prefix + "busy", lambda *_: None)
+    setattr(tab, "_set" + prefix + "subscription_nodes", lambda *_, **kw: recommendations.append(kw["preserve_key"]))
+    setattr(tab, "_set" + prefix + "status", lambda *_: None)
+    tab.winfo_exists = lambda: True
+    tab.winfo_toplevel = lambda: None
+    tab._run_on_ui_thread = lambda callback: callback()
+    monkeypatch.setattr(module.threading, "Thread", InlineThread)
+    monkeypatch.setattr(module, "show_toast", lambda *_, **kw: None)
+    settings = network_diagnostic_settings.settings_from_values({"netcoffee"}, {})
+    monkeypatch.setattr(network_diagnostic_settings, "load_settings", lambda: settings)
+    monkeypatch.setattr(proxy, "assess_proxy_node_qualities", lambda *_a, **_kw: measured)
+    monkeypatch.setattr(proxy, "merge_proxy_subscription_qualities", lambda *_a, **_kw: None)
+
+    getattr(tab, "_measure" + prefix + "subscription_qualities")()
+    assert recommendations == [key(allowed)]
+
+
+@pytest.mark.parametrize("module,cls,prefix", [
+    (local_proxy_tab, local_proxy_tab.LocalProxyTab, "_"),
+    (ssh_tab, ssh_tab.SSHTab, "_proxy_"),
+])
 @pytest.mark.parametrize("cancelled", [True, False])
 def test_quality_progress_matches_completion(monkeypatch, module, cls, prefix, cancelled):
     nodes = _nodes()

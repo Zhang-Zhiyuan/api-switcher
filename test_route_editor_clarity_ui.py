@@ -130,7 +130,7 @@ def test_slim_footer_scrolling_tools_and_back_action_at_scale(editor, tk_root, v
             dialog._reveal_table_widget(dialog._tools_row)
         else:
             assert dialog._back_button.winfo_viewable()
-        folder = Path(__file__).resolve().parent / "dist" / "proxy-simple-workflow-v2471" / "editor"
+        folder = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
         folder.mkdir(parents=True, exist_ok=True)
         capture_window_image(dialog, onscreen=True).save(folder / f"{view}-{int(scale * 100)}.png")
         if view != "edit":

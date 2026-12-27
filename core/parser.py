@@ -2,6 +2,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from config.paths import CLAUDE_SETTINGS, CLAUDE_CONFIG, CLAUDE_CREDENTIALS
 from core.atomic_io import atomic_write_text
@@ -61,7 +62,7 @@ def clear_claude_file_cache(path: Path | None = None) -> None:
     _JSON_FILE_CACHE.clear(path)
 
 
-def _read_json_object(path: Path, encoding: str = "utf-8") -> dict:
+def _read_json_object(path: Path, encoding: str = "utf-8-sig") -> dict:
     try:
         path.stat()
     except FileNotFoundError:
@@ -121,8 +122,47 @@ def write_claude_credentials(data: dict) -> None:
     _JSON_FILE_CACHE.set(CLAUDE_CREDENTIALS, data)
 
 
+def _claude_origin(base_url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(normalize_claude_base_url(base_url, default="https://api.anthropic.com"))
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    return parsed.scheme, parsed.hostname or "", port
+
+
+def check_claude_gateway_auth(settings: dict, target_url: str | None) -> None:
+    """Do not silently forward or erase manually managed authentication."""
+    env = settings.get("env")
+    env = env if isinstance(env, dict) else {}
+    conflicts = []
+    if str(settings.get("apiKeyHelper") or "").strip():
+        conflicts.append("apiKeyHelper")
+    for header in str(env.get("ANTHROPIC_CUSTOM_HEADERS") or "").splitlines():
+        name = header.partition(":")[0].strip()
+        if re.search(
+            r"(?:^|[-_])(?:authorization|auth|cookie|key|secret|token|password|credentials?|"
+            r"apikey|apisecret|signature|accesskey|accesstoken|authtoken)(?:[-_]|$)",
+            name, re.I,
+        ):
+            conflicts.append("ANTHROPIC_CUSTOM_HEADERS")
+            break
+    if not conflicts:
+        return
+    # An account switch must also stop using gateway credentials on the
+    # official origin. Only an API-to-API switch can retain same-origin auth.
+    if target_url is not None:
+        try:
+            if _claude_origin(env.get("ANTHROPIC_BASE_URL", "")) == _claude_origin(target_url):
+                return
+        except ValueError:
+            pass
+    raise ValueError(
+        f"Claude settings.json 中存在手动认证设置 {'、'.join(conflicts)}。"
+        "为避免沿用旧凭据，已暂停切换。请先备份并移除相应认证设置后重试。"
+    )
+
+
 def clear_claude_api_overrides(settings: dict) -> dict:
     """Remove settings that make Claude Code prefer API keys over login credentials."""
+    check_claude_gateway_auth(settings, None)
     settings = dict(settings)
     env = settings.get("env")
     if isinstance(env, dict):
@@ -143,6 +183,10 @@ def clear_claude_api_overrides(settings: dict) -> dict:
     # When returning to an official login, keep valid Claude model choices but
     # fall back to the current app default if the model clearly belongs elsewhere.
     model = str(settings.get("model") or "").strip()
+    # Preserve a user-supplied fallback, but don't let a gateway-only
+    # default select an unknown model after returning to an official login.
+    if model.casefold() in {"", "default"} and isinstance(env, dict):
+        model = str(env.get("ANTHROPIC_DEFAULT_MODEL") or "").strip()
     if model and not _is_claude_code_model(model):
         settings["model"] = CLAUDE_OFFICIAL_DEFAULT_MODEL
 
@@ -247,17 +291,25 @@ def claude_model_from_settings(settings: dict) -> str:
         return ""
     env = settings.get("env")
     env = env if isinstance(env, dict) else {}
-    model = str(settings.get("model") or "").strip()
+    model = str(env.get("ANTHROPIC_MODEL") or "").strip() or str(settings.get("model") or "").strip()
+    if not model or model.casefold() == "default":
+        fallback = str(env.get("ANTHROPIC_DEFAULT_MODEL") or "").strip()
+        if fallback.casefold() not in {"", "default", "inherit", "opusplan", "haiku"}:
+            model = fallback
     alias_keys = {
+        "fable": "ANTHROPIC_DEFAULT_FABLE_MODEL",
         "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL",
-        "opus[1m]": "ANTHROPIC_DEFAULT_OPUS_MODEL",
         "opusplan": "ANTHROPIC_DEFAULT_OPUS_MODEL",
         "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
-        "sonnet[1m]": "ANTHROPIC_DEFAULT_SONNET_MODEL",
         "haiku": "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     }
-    mapped = str(env.get(alias_keys.get(model.casefold(), "")) or "").strip()
-    return mapped or str(env.get("ANTHROPIC_MODEL") or model).strip()
+    alias = model.casefold().removesuffix("[1m]")
+    if alias not in alias_keys:
+        return model
+    mapped = str(env.get(alias_keys[alias]) or "").strip()
+    if mapped and model.casefold().endswith("[1m]") and not mapped.casefold().endswith("[1m]"):
+        mapped += model[-4:]
+    return mapped or model
 
 
 def clear_claude_config_auth(config: dict) -> dict:
@@ -278,6 +330,7 @@ def _get_claude_profile_token(profile) -> str | None:
 
 def apply_claude_profile(settings: dict, profile) -> dict:
     """Apply a ClaudeProfile to settings dict. Only modifies API-related fields."""
+    check_claude_gateway_auth(settings, profile.base_url or "")
     settings = dict(settings)
 
     # Ensure env dict exists

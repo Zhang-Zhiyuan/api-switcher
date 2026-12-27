@@ -18,7 +18,7 @@ ssh_entry_window = ssh_window_fixture
 
 def _capture(window, name):
     from tools.ui_visual_audit import capture_window_image
-    destination = Path("dist/route-preset-ui/entry-region-review")
+    destination = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
     destination.mkdir(parents=True, exist_ok=True)
     capture_window_image(window).save(destination / name)
 

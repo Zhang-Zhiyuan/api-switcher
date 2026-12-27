@@ -492,8 +492,8 @@ def test_local_and_ssh_group_quality_detection_have_no_implicit_proxy_reload():
         assert "proxy_node_quality_cancelled" in source
         assert "proxy_node_quality_measured(value)" in source
         assert "merge_proxy_quality_refresh_results" in source
-        assert "selection_results" in source
-        assert "for key in completed_results" in source
+        # Scope and completed-only selection are verified on both tabs by
+        # test_quality_recommendation_excludes_aliases_and_out_of_batch_cache.
         assert "merge_proxy_subscription_qualities(\n                        persisted_results" in source
 
 
@@ -2663,7 +2663,7 @@ def test_proxy_node_picker_scheduler_failures_finish_current_generation(monkeypa
     picker.after = lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("Tk scheduler unavailable"))
     picker._update_summary_label = lambda **_kwargs: None
     monkeypatch.setattr("ui.widgets.proxy_node_picker.is_active_tab", lambda _widget: True)
-    monkeypatch.setattr("ui.widgets.proxy_node_picker.recent_user_scroll", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr("ui.widgets.proxy_node_picker.scroll_idle_remaining_ms", lambda *_args, **_kwargs: 0)
 
     root = _Root()
     begun = []
@@ -2711,7 +2711,7 @@ def test_proxy_node_picker_render_item_failure_does_not_stall_generation(monkeyp
 
     picker._render_plan_item = render_item
     monkeypatch.setattr("ui.widgets.proxy_node_picker.is_active_tab", lambda _widget: True)
-    monkeypatch.setattr("ui.widgets.proxy_node_picker.recent_user_scroll", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr("ui.widgets.proxy_node_picker.scroll_idle_remaining_ms", lambda *_args, **_kwargs: 0)
 
     picker._render_plan_batch(
         9,
@@ -2737,7 +2737,7 @@ def test_proxy_node_picker_scroll_retry_failure_falls_through_to_render(monkeypa
     rendered = []
     picker._render_plan_item = lambda _kind, payload, _extra: rendered.append(payload)
     monkeypatch.setattr("ui.widgets.proxy_node_picker.is_active_tab", lambda _widget: True)
-    monkeypatch.setattr("ui.widgets.proxy_node_picker.recent_user_scroll", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("ui.widgets.proxy_node_picker.scroll_idle_remaining_ms", lambda *_args, **_kwargs: 520)
 
     picker._render_plan_batch(10, [("row", "node", None)], 0)
 

@@ -35,6 +35,15 @@ def audit_run_directory(base: Path, run_id: str | None) -> Path:
     return base / ("run-" + audit_run_id(run_id)) if run_id else base
 
 
+def _ready_picker_layout(picker):
+    """A subscription can load well before Tk finishes drawing its node rows."""
+    if picker is None or not picker.winfo_ismapped():
+        return None
+    if picker._render_plan_pending or picker._render_after_id or picker._render_batch_after_id:
+        return None
+    return (picker._render_generation, picker.winfo_width(), picker.winfo_height())
+
+
 def audit_client_size(value: str) -> tuple[int, int]:
     match = re.fullmatch(r"(\d+)x(\d+)", value)
     if not match:
@@ -234,7 +243,7 @@ def main():
     if not specs:
         parser.error("unknown tab")
 
-    destination = audit_run_directory(WORKSPACE / "dist" / f"ui-audit-{date.today():%Y%m%d}", args.run_id) / args.label
+    destination = audit_run_directory(WORKSPACE / "build" / f"ui-audit-{date.today():%Y%m%d}", args.run_id) / args.label
     destination.mkdir(parents=True, exist_ok=True)
     errors, captures, blocked = [], [], []
     secrets = {}
@@ -360,8 +369,10 @@ def main():
             label, attr, *_ = specs[index]
             root._select_tab(label)
             started = time.monotonic()
+            previous_layout = None
 
             def wait_ready():
+                nonlocal previous_layout
                 tab = getattr(root, attr)
                 state = vars(tab) if tab is not None else {}
                 if label == "环境变量" and tab is not None:
@@ -378,6 +389,13 @@ def main():
                     pending = pending or not state.get("_remote_auto_section_built") or not state.get("_proxy_subscription_nodes")
                 if tab is not None and hasattr(tab, "_card_render_pending"):
                     pending = pending or tab._card_render_pending()
+                if label in {"Win11 代理", "SSH 服务器"}:
+                    key = "_subscription_picker" if label == "Win11 代理" else "_proxy_subscription_picker"
+                    # Allow geometry changes from the last render batch to settle
+                    # for one more event-loop cycle before capturing the HWND.
+                    layout = None if pending else _ready_picker_layout(state.get(key))
+                    pending = layout is None or layout != previous_layout
+                    previous_layout = layout
                 if time.monotonic() - started < 2.8 or (pending and time.monotonic() - started < 25):
                     root.after(80, wait_ready)
                     return

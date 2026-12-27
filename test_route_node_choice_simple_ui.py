@@ -113,7 +113,7 @@ def test_compact_picker_footer_and_modes_remain_visible_at_dpi(simple_picker, tk
         assert dialog._modes.winfo_width() <= canvas.winfo_width()
         for widget in (dialog._choose, dialog._draft_note):
             assert widget.winfo_rooty() + widget.winfo_height() <= dialog.winfo_rooty() + dialog.winfo_height()
-        destination = Path("dist/proxy-simple-workflow-v2470/nodes")
+        destination = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
         destination.mkdir(parents=True, exist_ok=True)
         capture_window_image(dialog, onscreen=True).save(destination / f"node-pool-{int(scaling * 100)}.png")
         assert not case.singles and not case.pools

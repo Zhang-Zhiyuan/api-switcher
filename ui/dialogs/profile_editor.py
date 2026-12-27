@@ -1,4 +1,5 @@
 import time
+from urllib.parse import urlsplit
 
 import customtkinter as ctk
 from ui.feedback import safe_feedback_text
@@ -27,8 +28,24 @@ CLAUDE_AUTH_SCHEME_LABELS = {
 CLAUDE_AUTH_SCHEMES_BY_LABEL = {label: scheme for scheme, label in CLAUDE_AUTH_SCHEME_LABELS.items()}
 
 
+def _same_api_origin(previous: str, current: str) -> bool:
+    """Keep version/path edits usable without silently transferring a key to another server."""
+    def origin(value):
+        parsed = urlsplit(validate_api_base_url(value))
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        return parsed.scheme, parsed.hostname, port
+
+    try:
+        return origin(previous) == origin(current)
+    except ValueError:
+        return False
+
+
 class ProfileEditorDialog(ctk.CTkToplevel):
     """Dialog for creating or editing a Claude or Codex API configuration."""
+
+    _parsed_key_url = ""
+    _key_error = ""
 
     def __init__(self, master, title="编辑 API 配置", profile=None, profile_type="claude",
                  on_save=None):
@@ -215,6 +232,7 @@ class ProfileEditorDialog(ctk.CTkToplevel):
             )
             self._sync_codex_auth_fields(self._current_codex_provider())
 
+        self._parsed_key_url = parsed.base_url
         profile_label = "Claude" if parsed.profile_type == "claude" else "Codex"
         provider_label = parsed.provider_name or parsed.provider_id or "自定义"
         auth_label = (
@@ -252,6 +270,9 @@ class ProfileEditorDialog(ctk.CTkToplevel):
     def destroy(self):
         self._destroyed = True
         self._cancel_feedback_reveal()
+        trace = self.__dict__.pop("_key_trace", None)
+        if trace:
+            self._key_var.trace_remove("write", trace)
         super().destroy()
 
     def _add_field(self, parent, label, key, value="", field_type="entry"):
@@ -272,7 +293,12 @@ class ProfileEditorDialog(ctk.CTkToplevel):
             widget.insert(0, str(value))
             widget.pack(side="left", fill="x", expand=True)
         elif field_type == "masked":
-            widget = MaskedEntry(row, width=180)
+            widget = MaskedEntry(row, width=180, placeholder=None)
+            # A manual edit replaces the parsed credential. Track edits without
+            # keeping another copy of the key or relying on keyboard events.
+            self._key_var = ctk.StringVar(master=self)
+            widget.entry.configure(textvariable=self._key_var)
+            self._key_trace = self._key_var.trace_add("write", lambda *_: setattr(self, "_parsed_key_url", ""))
             if value:
                 widget.set(str(value))
             widget.pack(side="left", fill="x", expand=True)
@@ -711,13 +737,41 @@ class ProfileEditorDialog(ctk.CTkToplevel):
         return data
 
     def _get_secret_value(self, field_key: str, ref: str | None) -> str:
+        self._key_error = ""
         value = self._get_value(field_key).strip() if field_key in self._fields else ""
+        parsed_url = self._parsed_key_url
+        if value and not parsed_url:
+            return value
+        if not value and not ref:
+            return ""
+
+        claude = field_key == "auth_token"
+        url_field = "base_url" if claude else "custom_base_url"
+        provider_field = "provider" if claude else "model_provider"
+        default_url = ProviderRegistry.get_claude_base_url if claude else ProviderRegistry.get_codex_base_url
+        current = self._get_value(url_field).strip() if url_field in self._fields else ""
+        if not current:
+            provider = self._current_claude_provider() if claude else self._current_codex_provider()
+            current = default_url(provider.name) if provider else ""
+        original = parsed_url if value else (
+            getattr(self._profile, url_field, "") or default_url(getattr(self._profile, provider_field, ""))
+        )
+        if not _same_api_origin(original, current):
+            self._key_error = "API 端点已更改或无效，未复用旧密钥。请核对地址并重新输入密钥。"
+            return ""
         if value:
             return value
-        if ref:
-            from core import security
-            return security.get_secret(ref) or ""
-        return ""
+        from core import security
+        return security.get_secret(ref) or ""
+
+    def _set_provider_endpoint(self, url_field: str, key_field: str, endpoint: str) -> None:
+        if url_field not in self._fields:
+            return
+        previous = self._get_value(url_field)
+        self._set_entry_value(url_field, endpoint)
+        if key_field in self._fields and self._get_value(key_field) and not _same_api_origin(previous, endpoint):
+            self._set_entry_value(key_field, "")
+            self._show_status("API 端点已切换，请填写新服务的密钥。原配置未修改。", "warning")
 
     def _current_codex_provider(self):
         display_name = self._fields["codex_provider"][0].get()
@@ -890,10 +944,7 @@ class ProfileEditorDialog(ctk.CTkToplevel):
         self._update_provider_note(provider, is_codex=False)
 
         # 更新 API 端点
-        if "base_url" in self._fields:
-            base_url_widget = self._fields["base_url"][0]
-            base_url_widget.delete(0, "end")
-            base_url_widget.insert(0, provider.base_url_for_claude())
+        self._set_provider_endpoint("base_url", "auth_token", provider.base_url_for_claude())
 
         if "auth_scheme" in self._fields:
             self._fields["auth_scheme"][0].set(
@@ -932,9 +983,11 @@ class ProfileEditorDialog(ctk.CTkToplevel):
             return
 
         self._update_provider_note(provider, is_codex=True)
-        if "custom_base_url" in self._fields:
-            self._fields["custom_base_url"][0].delete(0, "end")
-            self._fields["custom_base_url"][0].insert(0, provider.base_url_for_codex())
+        # The previous provider's login mode may have disabled both entries.
+        # Enable them for the reset, then apply the new provider's mode below.
+        self._set_codex_auth_field_state("api_key", True)
+        self._set_codex_auth_field_state("custom_env_key", True)
+        self._set_provider_endpoint("custom_base_url", "api_key", provider.base_url_for_codex())
         if "custom_name" in self._fields:
             custom_name_widget, _ = self._fields["custom_name"]
             custom_name_widget.delete(0, "end")
@@ -975,7 +1028,7 @@ class ProfileEditorDialog(ctk.CTkToplevel):
             model = data.get("model") or ""
 
             if not api_key:
-                self._show_error("请先输入 API Key/Auth Token，或保存过带密钥的 API 配置")
+                self._show_error(self._key_error or "请先输入 API Key/Auth Token")
                 return
             if not base_url:
                 self._show_error("请先填写 API 端点")
@@ -1021,7 +1074,7 @@ class ProfileEditorDialog(ctk.CTkToplevel):
                 getattr(getattr(self, "_profile", None), "api_key_ref", None),
             )
             if not api_key:
-                self._show_error("请先输入 API Key，或保存过带密钥的 API 配置")
+                self._show_error(self._key_error or "请先输入 API Key")
                 return
 
         self._set_test_busy(True)
@@ -1093,13 +1146,11 @@ class ProfileEditorDialog(ctk.CTkToplevel):
                 "配置预检失败：无法读取 Codex 官方登录状态",
                 error_details=str(exc)[:400],
             )
-        has_api_key = isinstance(auth, dict) and bool(str(auth.get("OPENAI_API_KEY") or "").strip())
-        tokens = auth.get("tokens") if isinstance(auth, dict) else None
-        if has_api_key or (isinstance(tokens, dict) and bool(tokens)):
+        if auth_parser.has_openai_auth_material(auth):
             return TestResult(True, "配置预检通过：已找到 Codex/OpenAI 登录凭据（未发起网络请求）")
         return TestResult(
             False,
-            "配置预检失败：未找到 Codex/OpenAI 登录凭据",
+            "配置预检失败：未找到与登录方式匹配的 API Key 或访问令牌",
             error_details="请先在 Codex CLI 完成官方账号登录，或关闭“使用 OpenAI 登录认证”。",
         )
 
@@ -1200,7 +1251,9 @@ class ProfileEditorDialog(ctk.CTkToplevel):
             return
 
         if not api_key:
-            if fallback_models:
+            if self._key_error:
+                self._show_error(self._key_error)
+            elif fallback_models:
                 self._apply_model_list(fallback_models, "未输入密钥，已使用内置模型列表并选择推荐模型", is_error=False)
             else:
                 self._show_error("刷新远程模型列表需要先输入 API Key")
@@ -1364,7 +1417,7 @@ class ProfileEditorDialog(ctk.CTkToplevel):
             "auth_token",
             getattr(getattr(self, "_profile", None), "auth_token_ref", None),
         ):
-            self._show_error("请先输入 API Key/Auth Token")
+            self._show_error(self._key_error or "请先输入 API Key/Auth Token")
             return
 
         # 处理 Claude API 配置的 provider 字段
@@ -1395,7 +1448,7 @@ class ProfileEditorDialog(ctk.CTkToplevel):
                 "api_key",
                 getattr(getattr(self, "_profile", None), "api_key_ref", None),
             ):
-                self._show_error("请先输入 API Key")
+                self._show_error(self._key_error or "请先输入 API Key")
                 return
 
             try:

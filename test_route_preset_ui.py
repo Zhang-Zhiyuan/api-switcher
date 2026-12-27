@@ -52,7 +52,7 @@ def review(child, root):
 
 def capture(child, name):
     from tools.ui_visual_audit import capture_window_image
-    output = Path("dist/route-preset-ui")
+    output = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
     output.mkdir(parents=True, exist_ok=True)
     capture_window_image(child).save(output / name)
 
@@ -389,7 +389,7 @@ def test_preset_real_scroll_and_small_high_dpi_footer_reachable(editor, tk_root,
             assert widget.winfo_rootx() >= child.winfo_rootx()
             assert widget.winfo_rootx() + widget.winfo_width() <= child.winfo_rootx() + child.winfo_width()
         assert child._accept_button.winfo_rooty() + child._accept_button.winfo_height() <= child.winfo_rooty() + child.winfo_height()
-        output = Path("dist/route-preset-ui")
+        output = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
         output.mkdir(parents=True, exist_ok=True)
         name = "small-scaled" if scale > 1 else "wide"
         capture_window_image(child).save(output / f"preset-{name}-top.png")

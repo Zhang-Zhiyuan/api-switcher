@@ -48,10 +48,17 @@ def _bind_two_button_footer(frame, primary_button, secondary_button) -> None:
 class ConfirmDialog(RestoreGrabDialog):
     """A simple confirmation dialog with Yes/No buttons."""
 
-    def __init__(self, master, title="确认", message="确定要执行此操作吗？", on_confirm=None):
+    def __init__(self, master, title="确认", message="确定要执行此操作吗？", on_confirm=None, *,
+                 summary="", confirm_text="确定", confirm_style="danger"):
         super().__init__(master)
         self.title(title)
-        self.geometry("440x210")
+        if summary:
+            # Reserve space for the target and the operation policy. Long
+            # paths can still scroll, independently of the fixed footer.
+            lines = summary.count("\n") + message.count("\n") + 2
+            self.geometry(f"580x{min(490, max(264, 164 + lines * 20))}")
+        else:
+            self.geometry("440x210")
         self.minsize(380, 180)
         self.resizable(True, True)
         self.configure(fg_color=COLORS["app_bg"])
@@ -81,15 +88,26 @@ class ConfirmDialog(RestoreGrabDialog):
             font=font(16, "bold"),
         ).pack(anchor="w", pady=(0, 8))
 
+        if summary:
+            panel = ctk.CTkFrame(body, fg_color=COLORS["surface_alt"], corner_radius=8)
+            panel.pack(fill="x", pady=(0, 12))
+            details = ctk.CTkLabel(
+                panel, text=summary, justify="left", anchor="w",
+                text_color=COLORS["text"], font=font(13), wraplength=494,
+            )
+            details.pack(fill="x", padx=12, pady=10)
+            bind_wraplength(panel, details, padding=28, min_width=208, max_width=532)
+
         message_label = ctk.CTkLabel(
             body,
             text=message,
             justify="left",
+            anchor="w" if summary else "center",
             text_color=COLORS["muted"],
             font=font(13),
         )
-        message_label.pack(fill="x", anchor="w")
-        bind_wraplength(body, message_label, padding=4, min_width=240, max_width=560)
+        message_label.pack(fill="x", anchor="w", padx=12 if summary else 0)
+        bind_wraplength(body, message_label, padding=28 if summary else 4, min_width=240, max_width=560)
 
         cancel_button = ctk.CTkButton(
             btn_frame,
@@ -100,10 +118,10 @@ class ConfirmDialog(RestoreGrabDialog):
         )
         confirm_button = ctk.CTkButton(
             btn_frame,
-            text="确定",
+            text=confirm_text,
             width=1,
             command=self._confirm,
-            **button_style("danger"),
+            **button_style(confirm_style),
         )
         _bind_two_button_footer(btn_frame, confirm_button, cancel_button)
 

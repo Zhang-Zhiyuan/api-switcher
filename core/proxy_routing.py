@@ -388,27 +388,23 @@ def load_route_catalog() -> list[dict]:
                 # are not separate fallback exits. Count only independent,
                 # normalized connections using the already loaded cache.
                 nodes, connection_keys, ai_connection_keys = [], {}, set()
-                for index, item in enumerate(cached.nodes, 1):
+                screened = remote_proxy.ai_subscription_connection_policy(cached.nodes, qualities)
+                for index, (item, connection_key, eligible) in enumerate(screened, 1):
                     if str(item.node.get("dialer-proxy") or "").strip():
                         continue
                     key = remote_proxy.proxy_subscription_node_key(item)
-                    eligible = remote_proxy.proxy_subscription_node_ai_auto_selectable(item, qualities.get(key))
                     nodes.append({
                         "key": key, "label": str(item.node.get("name") or f"节点 {index}"),
                         "region": remote_proxy.proxy_subscription_node_region(item),
                         "ai_auto_selectable": eligible,
                     })
-                    try:
-                        connection_key = remote_proxy._proxy_node_connection_key(item.node)
-                        # Keep the connection fingerprint private. Aliases only
-                        # point to an existing display key in this subscription.
-                        first_key = connection_keys.setdefault(connection_key, key)
-                        if first_key != key:
-                            nodes[-1]["alias_of"] = first_key
-                        if eligible:
-                            ai_connection_keys.add(connection_key)
-                    except (TypeError, ValueError):
-                        continue
+                    # Keep the connection fingerprint private. Aliases only
+                    # point to an existing display key in this subscription.
+                    first_key = connection_keys.setdefault(connection_key, key)
+                    if first_key != key:
+                        nodes[-1]["alias_of"] = first_key
+                    if eligible:
+                        ai_connection_keys.add(connection_key)
                 entry["nodes"] = nodes
                 entry["auto_route_candidate_count"] = len(connection_keys)
                 entry["ai_auto_route_candidate_count"] = len(ai_connection_keys)

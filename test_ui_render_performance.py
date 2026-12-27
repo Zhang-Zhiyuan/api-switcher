@@ -381,7 +381,7 @@ def picker_widget(monkeypatch):
     picker._render_plan_item = render
     pending, drain = scheduler(picker)
     monkeypatch.setattr(proxy_node_picker, "is_active_tab", lambda _widget: True)
-    monkeypatch.setattr(proxy_node_picker, "recent_user_scroll", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(proxy_node_picker, "scroll_idle_remaining_ms", lambda *_args, **_kwargs: 0)
     return picker, rendered, pending, drain
 
 

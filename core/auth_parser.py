@@ -13,6 +13,24 @@ logger = logging.getLogger(__name__)
 _JSON_FILE_CACHE = FileValueCache()
 
 
+def has_openai_auth_material(auth: object) -> bool:
+    """Static provider precheck only. An ID or workspace ID cannot authorize requests."""
+    if not isinstance(auth, dict):
+        return False
+    mode = str(auth.get("auth_mode") or "").strip().lower()
+    key = auth.get("OPENAI_API_KEY")
+    if mode in {"apikey", "api_key"} or (not mode and key):
+        return isinstance(key, str) and bool(key.strip())
+    if mode not in {"", "chatgpt", "chatgptauthtokens", "chatgpt_auth_tokens"}:
+        return False
+    try:
+        tokens = normalize_codex_token_fields(auth).get("tokens")
+    except ValueError:
+        return False
+    access = tokens.get("access_token") if isinstance(tokens, dict) else None
+    return isinstance(access, str) and bool(access.strip())
+
+
 def normalize_codex_token_fields(auth: dict) -> dict:
     """Canonicalize legacy field aliases without modifying the source snapshot."""
     result = dict(auth)

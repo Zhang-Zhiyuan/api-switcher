@@ -228,6 +228,8 @@ def test_switch_aborts_before_writes_when_persistent_env_snapshot_is_unreadable(
     monkeypatch,
 ):
     paths = _files(tmp_path, monkeypatch)
+    # Let the settings preflight succeed so this isolates the registry failure.
+    paths["settings"].write_text("{}", encoding="utf-8-sig")
     before = _snapshot(paths)
     target = SimpleNamespace(name="official")
     monkeypatch.setattr(profile_manager, "list_claude_account_profiles", lambda: [target])

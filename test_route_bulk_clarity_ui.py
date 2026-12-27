@@ -218,7 +218,7 @@ def test_batch_clarity_synthetic_screenshots(batch, tk_root, scale):
         assert view._target_columns == (2 if scale == 1.0 else 1)
         assert view._apply_button.winfo_rooty() + view._apply_button.winfo_height() <= view.winfo_rooty() + view.winfo_height()
         assert view._body._parent_canvas.winfo_height() >= 180
-        folder = Path(__file__).resolve().parent / "dist" / "proxy-simple-workflow-v2471" / "bulk"
+        folder = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
         folder.mkdir(parents=True, exist_ok=True)
         label = view._target_labels["custom:demo"]
         long_text = label.cget("text")

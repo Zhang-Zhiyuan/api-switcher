@@ -532,7 +532,15 @@ class CodexTab(ProfileTabRendering, ctk.CTkScrollableFrame):
             configure_if_changed(self._runtime_label, text=text, text_color=color)
 
         if self._account_runtime_label:
-            if active_account:
+            store = account_runtime.get("credentials_store")
+            if store in {"auto", "keyring"}:
+                account_text = f"官方账号使用 {store}，无法静态确认登录。请运行 codex login status 核对"
+                account_color = COLORS["muted"]
+            elif account_runtime.get("login_hint") and not account_runtime.get("api_override_active"):
+                label = active_account or "本机"
+                account_text = f"官方账号 · {label} | {account_runtime['login_hint']}"
+                account_color = COLORS["warning"]
+            elif active_account:
                 account_text = f"官方账号本地已写入: {active_account} | {account_runtime.get('identity')} | 服务端登录未验证"
                 account_color = COLORS["success"]
             elif account_runtime.get("has_official_auth"):

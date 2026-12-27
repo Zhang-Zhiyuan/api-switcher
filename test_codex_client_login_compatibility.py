@@ -109,7 +109,7 @@ def test_transfer_blocks_known_native_client_parse_failures(tmp_path, field, val
     {"sub": "synthetic", "email": None, "https://api.openai.com/auth": None},
     {"sub": "synthetic", "custom": {"arbitrary": [1, 2]}},
     {"email": "synthetic@example.test", "https://api.openai.com/auth": {
-        "chatgpt_account_id": "synthetic", "chatgpt_plan_type": "future-plan",
+        "chatgpt_account_id": "synthetic-account", "chatgpt_plan_type": "future-plan",
     }},
 ])
 def test_optional_and_unknown_id_claims_remain_compatible(tmp_path, claims):
@@ -119,3 +119,17 @@ def test_optional_and_unknown_id_claims_remain_compatible(tmp_path, claims):
     assert normalized["tokens"]["id_token"] == credentials["tokens"]["id_token"]
     result = _login_status(tmp_path, normalized)
     assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_offline_login_status_does_not_establish_workspace_consistency(tmp_path):
+    credentials = _auth()
+    credentials["tokens"]["id_token"] = _jwt({
+        "email": "synthetic@example.test",
+        "https://api.openai.com/auth": {"chatgpt_account_id": "synthetic", "chatgpt_plan_type": "future-plan"},
+    })
+    # A client can parse this file locally even though the workspace
+    # differs from tokens.account_id. Never migrate such a snapshot.
+    result = _login_status(tmp_path, credentials)
+    assert result.returncode == 0, result.stderr + result.stdout
+    with pytest.raises(ValueError, match="工作区"):
+        account_transfer._clean_credentials("codex", credentials)

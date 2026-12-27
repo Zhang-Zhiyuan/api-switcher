@@ -108,6 +108,11 @@ def _mark_scroll_activity(widget) -> None:
 
 
 def recent_user_scroll(widget, idle_ms: int = 140) -> bool:
+    return scroll_idle_remaining_ms(widget, idle_ms) > 0
+
+
+def scroll_idle_remaining_ms(widget, idle_ms: int = 140) -> int:
+    """Delay a deferred paint until the current wheel gesture can be idle."""
     try:
         target = widget.winfo_toplevel()
     except Exception:
@@ -115,10 +120,11 @@ def recent_user_scroll(widget, idle_ms: int = 140) -> bool:
     try:
         last_scroll = float(getattr(target, _SCROLL_ACTIVITY_ATTR, 0.0) or 0.0)
     except (TypeError, ValueError):
-        return False
-    if last_scroll <= 0.0:
-        return False
-    return (time.perf_counter() - last_scroll) * 1000 < max(1, int(idle_ms))
+        return 0
+    if not math.isfinite(last_scroll) or last_scroll <= 0.0:
+        return 0
+    elapsed = max(0.0, time.perf_counter() - last_scroll) * 1000
+    return max(0, math.ceil(max(1, int(idle_ms)) - elapsed))
 
 
 def _wheel_delta(event) -> float:

@@ -2148,7 +2148,7 @@ def _select_stable_automatic_local_candidate(
     excluded = {str(key or "") for key in (exclude_keys or ()) if str(key or "")}
     candidates = tuple(
         item
-        for item in remote_proxy.automatic_proxy_subscription_nodes(nodes, quality_results)
+        for item in remote_proxy.automatic_ai_subscription_nodes(nodes, quality_results)
         if remote_proxy.proxy_subscription_node_key(item) not in excluded
     )
     if not candidates:
@@ -2669,12 +2669,13 @@ def refresh_running_local_ai_proxy_from_subscription(
             **({"_expected_source": expected_source} if expected_source is not None else {}),
         )
 
-    automatic_candidates = remote_proxy.automatic_proxy_subscription_nodes(
+    automatic_candidates = remote_proxy.automatic_ai_subscription_nodes(
         candidates,
         quality_results,
     )
     if not automatic_candidates:
-        return update_result("订阅已刷新，但仅有香港节点可候选；香港仅允许手动选择，已保留当前运行节点", "retained", warning=True)
+        return update_result(remote_proxy.ai_refresh_no_candidate_message(candidates, quality_results),
+                             "retained", warning=True)
     try:
         chosen, selected_result, _results, _latencies = _select_stable_automatic_local_candidate(
             automatic_candidates,
@@ -4084,7 +4085,7 @@ def select_stable_local_proxy_node(
     tcp_candidates = []
     data_plane_candidates = []
     for source_index, item in enumerate(
-        remote_proxy.automatic_proxy_subscription_nodes(nodes, quality_results)
+        remote_proxy.automatic_ai_subscription_nodes(nodes, quality_results)
     ):
         key = remote_proxy.proxy_subscription_node_key(item)
         latency = (latency_results or {}).get(key)
@@ -5141,15 +5142,7 @@ def _selected_subscription_route_pool(
         # the same policy to automatic primary and standby nodes; otherwise a
         # selected/first Hong Kong node bypasses the standby safety filter.
         qualities = remote_proxy.load_proxy_subscription_qualities(profile)
-        automatic_candidates = []
-        for item in cached.nodes:
-            try:
-                key = remote_proxy.proxy_subscription_node_key(item)
-            except (AttributeError, TypeError, ValueError):
-                continue
-            if remote_proxy.proxy_subscription_node_ai_auto_selectable(item, qualities.get(key)):
-                automatic_candidates.append(item)
-        candidate_nodes = tuple(automatic_candidates)
+        candidate_nodes = remote_proxy.automatic_ai_subscription_nodes(cached.nodes, qualities)
         if not candidate_nodes:
             raise RuntimeError(
                 "该订阅没有符合 AI 自动选择策略的可用节点（香港、已明确拒绝的质量或无法独立运行节点被排除）；"
@@ -5183,7 +5176,7 @@ def _selected_subscription_route_pool(
         # An explicit node is pinned; never silently switch it to another exit.
         return primary_node, ()
     if ai_sensitive:
-        fallback_nodes = _local_proxy_fallback_nodes(
+        fallback_nodes = remote_proxy._ranked_ai_fallback_nodes(
             primary_node,
             candidate_nodes,
             qualities,
@@ -5457,37 +5450,9 @@ def _local_proxy_fallback_nodes(
 ) -> tuple[dict, ...]:
     """Build a bounded, policy-safe pool; mihomo performs live health checks."""
 
-    try:
-        primary_connection_key = remote_proxy._proxy_node_connection_key(primary_node)
-    except (TypeError, ValueError):
-        return ()
-    qualities = quality_results or {}
-    candidates = remote_proxy.ranked_proxy_subscription_nodes_for_ai_probe(
-        remote_proxy.automatic_proxy_subscription_nodes(candidate_nodes, qualities),
-        qualities,
+    return remote_proxy._ranked_ai_fallback_nodes(
+        primary_node, remote_proxy.automatic_ai_subscription_nodes(candidate_nodes, quality_results), quality_results,
     )
-    selected = []
-    seen = {primary_connection_key}
-    limit = max(0, remote_proxy.AI_PROXY_FALLBACK_MAX_NODES - 1)
-    for item in candidates:
-        if len(selected) >= limit:
-            break
-        item_key = remote_proxy.proxy_subscription_node_key(item)
-        quality = qualities.get(item_key)
-        if not remote_proxy.proxy_subscription_node_ai_auto_selectable(item, quality):
-            continue
-        try:
-            normalized = remote_proxy._normalize_proxy_node(item.node)
-            connection_key = remote_proxy._proxy_node_connection_key(normalized)
-        except (TypeError, ValueError):
-            continue
-        if str(normalized.get("dialer-proxy") or "").strip():
-            continue
-        if connection_key in seen:
-            continue
-        selected.append(normalized)
-        seen.add(connection_key)
-    return tuple(selected)
 
 
 def _existing_local_proxy_fallback_nodes(primary_node: dict) -> tuple[dict, ...]:

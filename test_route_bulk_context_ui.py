@@ -162,7 +162,7 @@ def test_filtered_editor_and_batch_screenshots_preserve_drafts(editor, tk_root, 
     try:
         ctk.set_widget_scaling(scale)
         dialog._set_category("AI 服务")
-        folder = Path(__file__).resolve().parent / "dist" / "proxy-simple-workflow-v2470"
+        folder = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
         folder.mkdir(parents=True, exist_ok=True)
         until = time.monotonic() + 0.4
         while time.monotonic() < until:

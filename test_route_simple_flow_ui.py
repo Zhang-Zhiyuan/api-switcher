@@ -106,7 +106,7 @@ def test_compact_editor_layout_and_visible_actions_at_multiple_scales(editor, tk
         assert viewport.winfo_viewable() and viewport.winfo_height() >= 140
         packed = dialog._table.pack_slaves()
         assert packed[:2] == [dialog._header, dialog._filters]
-        folder = Path(__file__).resolve().parent / "dist" / "proxy-simple-workflow-v2469" / "editor"
+        folder = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
         folder.mkdir(parents=True, exist_ok=True)
         capture_window_image(dialog).save(folder / f"top-{int(scale * 100)}.png")
         # The first route must be reachable and fully visible, not merely

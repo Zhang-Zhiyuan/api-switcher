@@ -13,6 +13,7 @@ import tempfile
 import threading
 import uuid
 import zipfile
+import zlib
 from copy import copy
 from collections import OrderedDict, deque
 from contextlib import contextmanager, nullcontext
@@ -49,7 +50,7 @@ LOCAL_SESSION_CACHE_MAX_ENTRIES = 32
 _LOCAL_SESSION_CACHE_LOCK = threading.RLock()
 _LOCAL_SESSION_CACHE: OrderedDict[
     tuple[str, str, str],
-    tuple[tuple, tuple[SessionRecord, ...], dict[tuple, _CodexThread | SessionRecord]],
+    tuple[tuple | None, tuple[SessionRecord, ...], dict[tuple, _CodexThread | SessionRecord]],
 ] = OrderedDict()
 
 
@@ -148,6 +149,7 @@ class SessionImportResult:
     extended_worker_count: int = 0
     conflicting_worker_count: int = 0
     unchanged_codex_count: int = 0
+    archived_codex_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -162,14 +164,17 @@ class SessionPackageSummary:
     omitted_bytes: int = 0
     incomplete_codex_count: int = 0
     last_event_at: str = ""
+    invalid_group_count: int = 0
+    archived_codex_count: int = 0
+    existing_codex_count: int = 0
 
 
 def default_claude_home() -> Path:
-    return Path.home() / ".claude"
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
 
 
 def default_codex_home() -> Path:
-    return Path.home() / ".codex"
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
 
 
 def clear_local_session_cache() -> None:
@@ -268,7 +273,14 @@ def list_sessions(
     if provider in {"all", "claude"}:
         records.extend(_list_claude_sessions(claude_home, claude_sources, previous, previews))
     if provider in {"all", "codex"}:
-        records.extend(_list_codex_sessions(codex_home, sources=codex_sources, previous=previous, previews=previews))
+        index = _read_codex_index(codex_home)
+        if index is None:
+            # Keep the expensive previews, but retry a locked title index on
+            # the next refresh even if its size and modification time match.
+            signature = None
+        records.extend(_list_codex_sessions(
+            codex_home, sources=codex_sources, previous=previous, previews=previews, index=index or {},
+        ))
 
     records = sorted(records, key=lambda item: item.updated_at or item.created_at, reverse=True)
     with _LOCAL_SESSION_CACHE_LOCK:
@@ -285,8 +297,7 @@ def list_remote_sessions(
     """Return Claude Code and/or Codex sessions from an SSH server."""
     provider = (provider or "all").lower()
     profile, client = _connect_ssh(ssh_name)
-    claude_home = _remote_provider_home(client, profile, "claude")
-    codex_home = _remote_provider_home(client, profile, "codex")
+    claude_home, codex_home = _remote_session_homes(client, profile, {provider})
 
     sftp = None
     try:
@@ -378,7 +389,7 @@ def _selected_codex_records(
         raise ValueError("选择的远端会话过多，请分批导出")
     index = (
         _read_remote_codex_index(sftp, str(codex_home)) if sftp is not None
-        else _read_codex_index(Path(codex_home))
+        else _read_codex_index(Path(codex_home)) or {}
     )
     threads = []
     for key in sorted(keys):
@@ -425,7 +436,8 @@ def _selected_codex_records(
     return _group_codex_threads(threads)
 
 
-def _export_selection(keys, codex_home, codex_groups, list_records, *, provider="all", ssh_name="", sftp=None):
+def _export_selection(keys, codex_home, codex_groups, list_records, *, provider="all", ssh_name="", sftp=None,
+                      claude_home=None):
     """Resolve a logical selection once, keeping only explicitly selected duplicate files."""
     prefix = (f"ssh:{ssh_name}:" if ssh_name else "") + "codex:sessions/"
     codex_keys = {key for key in keys if key.startswith(prefix)} if provider in {"all", "codex"} else set()
@@ -434,7 +446,10 @@ def _export_selection(keys, codex_home, codex_groups, list_records, *, provider=
     catalog = None
     rollouts = _CodexRollouts(codex_home, sftp)
     explicit_copies = getattr(codex_groups, "copies", set())
-    if other_keys:
+    if (other_keys and sftp is not None and claude_home
+            and all(key.startswith(f"ssh:{ssh_name}:claude:projects/") for key in other_keys)):
+        selected.extend(_selected_remote_claude_records(sftp, claude_home, ssh_name, other_keys))
+    elif other_keys:
         records = list_records()
         selected.extend(
             replace(item, codex_auxiliary=()) for item in _session_view(records, True) if item.key in other_keys
@@ -503,21 +518,54 @@ def _export_selection(keys, codex_home, codex_groups, list_records, *, provider=
     return selected, sorted(keys - found), rollouts
 
 
+def _local_rollout_names(root: Path):
+    """Index names only. A failed listing must not look like an empty home."""
+    root = _absolute_lexical_path(root)
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        if not _local_directory_is_safe(directory):
+            raise SessionSourceChangedError("无法安全核对本机 Codex 目录，请检查权限或目录链接")
+        try:
+            directory.resolve(strict=True).relative_to(root.resolve(strict=True))
+            with os.scandir(directory) as contents:
+                for item in contents:
+                    if not _safe_local_child_name(item.name):
+                        continue
+                    if item.is_dir(follow_symlinks=False):
+                        child = directory / item.name
+                        if not _path_is_link_or_reparse(child, item.stat(follow_symlinks=False)):
+                            pending.append(child)
+                        continue
+                    ids = codex_history.rollout_ids(item.name)
+                    if not ids or not item.is_file(follow_symlinks=False):
+                        continue
+                    # Windows provides these flags with the directory listing.
+                    # The file itself is validated again before any read/write.
+                    attrs = getattr(item.stat(follow_symlinks=False), "st_file_attributes", 0)
+                    if not attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        yield directory / item.name, ids
+        except (OSError, ValueError) as exc:
+            raise SessionSourceChangedError("未能读取完整本机目录，无法核对最新会话") from exc
+
+
 class _CodexRollouts:
-    """Keep one filename index per export. Only open related pages."""
+    """Keep filename indexes per transfer. Only open related pages."""
 
     def __init__(self, home, sftp):
         self.home, self.sftp = home, sftp
         self.active = self.index = None
         self.import_index = None
+        self.archived_ids = None
         self.watched = set()
 
     def _paths(self, directory):
         if self.sftp is None:
-            for path in _iter_local_files(Path(self.home) / directory):
-                ids = codex_history.rollout_ids(path.name)
-                if ids:
-                    yield path, ids
+            yield from _local_rollout_names(Path(self.home) / directory)
         else:
             folder = posixpath.join(self.home, directory)
             # Name-only scans must not silently stop at the preview limit:
@@ -532,9 +580,36 @@ class _CodexRollouts:
                 if ids:
                     yield path, ids
 
-    def import_destination(self, destination, exists, thread):
+    def has_archived_thread(self, bundle, entries):
+        # Codex looks up a thread by ID across both directories. Writing an
+        # active copy beside an archive can leave the old turns visible.
+        # Check the entire family before writing even its first member.
+        if self.archived_ids is None:
+            self.archived_ids = {logical for _, (logical, _) in self._paths("archived_sessions")}
+        if not self.archived_ids:
+            return False
+        for _, entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            # A user fork may share its parent's session_id but has its own
+            # thread ID. A renamed package file still has its header ID.
+            link = bundle.links.get(str(entry.get("archive_path") or ""))
+            if link and link[0].lower() in self.archived_ids:
+                return True
+            ids = codex_history.rollout_ids(PurePosixPath(str(entry.get("relative_path") or "")).name)
+            if ids and ids[0] in self.archived_ids:
+                return True
+        return False
+
+    def import_destination(self, destination, exists, thread, link=None):
         """Never write an old page or install a second copy beside a compressed rollout."""
         ids = codex_history.rollout_ids(Path(destination).name)
+        if not ids and link and link[0]:
+            # Legacy packages can have a nonstandard filename. Look up the
+            # exact ID in the header, never its inherited session or parent.
+            parsed = codex_history.rollout_ids(f"rollout-{link[0]}.jsonl")
+            if parsed and parsed[0] == link[0].lower():
+                ids = parsed
         if not ids:
             return destination, exists
         if self.import_index is None:
@@ -972,8 +1047,13 @@ def export_remote_sessions(
     output_path = Path(output_path)
     _validate_local_export_path(output_path, default_claude_home(), default_codex_home())
     profile, client = _connect_ssh(ssh_name)
-    claude_home = _remote_provider_home(client, profile, "claude")
-    codex_home = _remote_provider_home(client, profile, "codex")
+    provider = (provider or "all").lower()
+    if provider == "all":
+        for kind in ("claude", "codex"):
+            if all(key.startswith(f"ssh:{ssh_name}:{kind}:") for key in keys):
+                provider = kind
+                break
+    claude_home, codex_home = _remote_session_homes(client, profile, {provider})
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     manifest_entries: list[dict[str, Any]] = []
@@ -989,7 +1069,7 @@ def export_remote_sessions(
         sftp = client.open_sftp()
         selected, skipped_keys, history_lookup = _export_selection(
             keys, codex_home, codex_groups, lambda: list_remote_sessions(ssh_name, provider),
-            provider=(provider or "all").lower(), ssh_name=ssh_name, sftp=sftp,
+            provider=provider, ssh_name=ssh_name, sftp=sftp, claude_home=claude_home,
         )
         if not selected:
             raise ValueError("没有找到可导出的会话")
@@ -1173,28 +1253,37 @@ def _legacy_codex_groups(bundle, sessions) -> dict[int, list[int]]:
     candidates = [
         (i, session) for i, session in enumerate(sessions)
         if isinstance(session, dict) and str(session.get("provider")).lower() == "codex"
-        and isinstance(session.get("files"), list)
     ]
     if len(candidates) < 2:
         return {}
     threads = []
+    absent = {}
     preview_bytes = 0
     for number, session in candidates:
         relative = session.get("relative_path")
+        declared = _codex_id(session.get("session_id"))
+        files = session.get("files")
+        if not declared:
+            continue
         if not isinstance(relative, str) or not relative.endswith(".jsonl"):
             continue
-        mains = [f for f in session["files"] if isinstance(f, dict) and f.get("main") is True]
+        if not isinstance(files, list):
+            absent[declared] = number
+            continue
+        mains = [f for f in files if isinstance(f, dict) and f.get("main") is True]
         if len(mains) != 1 or mains[0].get("relative_path") != relative:
+            absent[declared] = number
             continue
         try:
             info, _ = _package_file_info(bundle, session, mains[0], preview_bytes)
         except ValueError:
+            absent[declared] = number
             continue
         with bundle.open(info) as source:
             meta = _codex_header(source)
             preview_bytes += source.tell()
         thread_id = _codex_thread_id(meta)
-        if not thread_id or thread_id != _codex_id(session.get("session_id")):
+        if not thread_id or thread_id != declared:
             continue
         parent, root = _codex_relationship(meta)
         record = SessionRecord(
@@ -1203,6 +1292,16 @@ def _legacy_codex_groups(bundle, sessions) -> dict[int, list[int]]:
         )
         # Older manifests list the most recent activity first.
         threads.append(_CodexThread(record, thread_id, parent, root, -number, _codex_base_id(meta)))
+    # A v1 manifest can list workers as separate main entries. If the package
+    # declared their parent but lost its file, keep that family together so
+    # the plan skips it. A genuinely standalone export has no such declaration.
+    for thread_id in absent.keys() - {t.thread_id for t in threads}:
+        number = absent[thread_id]
+        missing = SessionRecord(
+            key=str(number), provider="codex", session_id=thread_id, title="", summary="",
+            source_path=Path(), relative_path="",
+        )
+        threads.append(_CodexThread(missing, thread_id, "", "", -number))
     return {
         int(root.key): [int(item.key) for item in root.codex_auxiliary]
         for root in _group_codex_threads(threads) if root.codex_auxiliary
@@ -1352,9 +1451,92 @@ class _PreparedBundle:
         return self.bundle.open(info, mode)
 
 
+@dataclass
+class _PackagePlan:
+    conversations: list = field(default_factory=list)
+    file_count: int = 0
+    total_bytes: int = 0
+    invalid_entries: int = 0
+    invalid_groups: int = 0
+
+
 @contextmanager
-def _prepared_package(input_path, recover_incomplete):
-    with zipfile.ZipFile(input_path, "r") as original, tempfile.TemporaryDirectory(prefix="asx-history-") as tmp:
+def _open_session_package(input_path):
+    try:
+        with zipfile.ZipFile(input_path, "r") as original:
+            yield original
+    except (zipfile.BadZipFile, zlib.error) as exc:
+        raise ValueError("迁移包损坏，无法通过完整性检查。请重新传输或导出。") from exc
+
+
+def _verify_session_member(original, info, provider, entry):
+    # Reading through EOF lets zipfile check the CRC even for a member whose
+    # header was readable. Never decompress unlisted or out-of-budget files.
+    if "size" in entry and entry["size"] != info.file_size:
+        raise ValueError("迁移包文件长度与清单不一致，请重新导出。")
+    if not info.file_size and (entry.get("main") is True or provider == "codex"):
+        raise ValueError("迁移包中有空会话文件，请从原机重新导出。")
+    tail = _TailWriter(None, info.file_size)
+    with original.open(info) as source:
+        while block := source.read(256 * 1024):
+            tail.write(block)
+    if tail.remaining:
+        raise ValueError("迁移包文件长度不完整，请重新传输或导出。")
+    if str(entry["relative_path"]).lower().endswith(".jsonl"):
+        try:
+            tail.check(original, info.filename, info.file_size, codex_member=provider == "codex")
+        except SessionSourceChangedError as exc:
+            raise ValueError("迁移包中的会话末条记录不完整。请在原机等待回复结束后重新导出。") from exc
+
+
+def _package_plan(bundle, manifest, *, remap=False, remote=False):
+    """Check the whole input before writes. Keep unrelated valid groups usable."""
+    plan = _PackagePlan()
+    mapped = set()
+    for session, entries in _package_conversations(bundle, manifest):
+        entries = entries or []
+        mains = [
+            pair for pair in entries if pair[0] is session and isinstance(pair[1], dict)
+            and pair[1].get("main") is True
+        ]
+        checked = []
+        size = 0
+        try:
+            if len(mains) != 1 or mains[0][1].get("relative_path") != session.get("relative_path"):
+                raise ValueError("主会话条目缺失或不唯一")
+            for owner, entry in entries:
+                if not isinstance(entry, dict):
+                    raise ValueError("文件条目无效")
+                info, _ = _package_file_info(bundle, owner, entry, plan.total_bytes + size)
+                size += bundle.budget_size(info)
+                checked.append((entry, bundle.bundle.getinfo(info.filename)))
+        except ValueError:
+            plan.invalid_groups += 1
+            plan.invalid_entries += max(1, len(entries))
+            continue
+        provider = str(session["provider"]).lower()
+        for entry, original_info in checked:
+            # Remapping collapses all Claude projects to the same directory.
+            name = _remap_relative_path(provider, entry["relative_path"], "/target" if remap else "")
+            key = name if remote else os.path.normcase(name)
+            if key in mapped:
+                if remap and provider == "claude":
+                    raise ValueError("多个 Claude 文件会写入同一目标路径。请分项目导入或取消项目映射。")
+                raise ValueError("迁移包中的多个文件会写入同一目标路径，请分开导出。")
+            mapped.add(key)
+            _verify_session_member(bundle.bundle, original_info, provider, entry)
+        # Old packages sometimes list a worker before its main conversation.
+        root = mains[0]
+        ordered = [root, *(pair for pair in entries if pair is not root)]
+        plan.conversations.append((session, ordered))
+        plan.file_count += len(ordered)
+        plan.total_bytes += size
+    return plan
+
+
+@contextmanager
+def _prepared_package(input_path, recover_incomplete, *, remap=False, remote=False):
+    with _open_session_package(input_path) as original, tempfile.TemporaryDirectory(prefix="asx-history-") as tmp:
         manifest = _read_manifest(original)
         bundle = _PreparedBundle(original)
         remaining = MAX_PACKAGE_TOTAL_BYTES
@@ -1373,7 +1555,7 @@ def _prepared_package(input_path, recover_incomplete):
                 )
             remaining -= normalized.file_size
             bundle.files[info.filename] = normalized, path
-        yield bundle, manifest
+        yield bundle, _package_plan(bundle, manifest, remap=remap, remote=remote)
 
 
 def _extension_stamp(home, path, sftp):
@@ -1620,6 +1802,7 @@ def import_sessions(
         raise ValueError("补齐 Codex 对话不能与强制覆盖同时使用")
     extended = conflicts = 0
     extended_workers = worker_conflicts = unchanged = 0
+    archived = 0
     claude_home = claude_home or default_claude_home()
     codex_home = codex_home or default_codex_home()
     target_project_text = _normalize_project_path(target_project_path)
@@ -1627,33 +1810,23 @@ def import_sessions(
     imported_sessions: set[str] = set()
     file_count = 0
     skipped_existing = 0
-    skipped_invalid = 0
     imported_bytes = 0
     source_bytes = 0
 
     recovered = set()
     target_rollouts = _CodexRollouts(codex_home, None)
-    with _prepared_package(input_path, recover_incomplete) as (bundle, manifest):
-        for session, file_entries in _package_conversations(bundle, manifest):
-            if not isinstance(session, dict):
-                skipped_invalid += 1
-                continue
+    with _prepared_package(input_path, recover_incomplete, remap=bool(target_project_text)) as (bundle, plan):
+        skipped_invalid = plan.invalid_entries
+        for session, file_entries in plan.conversations:
             provider = str(session.get("provider") or "").lower()
-            if provider not in {"claude", "codex"}:
-                skipped_invalid += 1
-                continue
-
             home = _provider_home(provider, claude_home, codex_home)
             imported_main = False
-            if not isinstance(file_entries, list):
-                skipped_invalid += 1
+            if provider == "codex" and target_rollouts.has_archived_thread(bundle, file_entries):
+                archived += 1
                 continue
             root_ready = provider != "codex" or len(file_entries) == 1
             workers = _extension_workers(bundle, session, file_entries) if extend_codex and provider == "codex" else {}
             for owner, file_entry in file_entries:
-                if not isinstance(file_entry, dict):
-                    skipped_invalid += 1
-                    continue
                 relative_path = str(file_entry.get("relative_path") or "")
                 try:
                     info, file_limit = _package_file_info(bundle, owner, file_entry, source_bytes)
@@ -1674,9 +1847,9 @@ def import_sessions(
                 thread = session if extend_codex and codex_main else None
                 if info.filename in workers:
                     thread = {"session_id": workers[info.filename], "relative_path": relative_path}
-                if provider == "codex" and not overwrite:
+                if provider == "codex":
                     destination, destination_exists = target_rollouts.import_destination(
-                        destination, destination_exists, thread,
+                        destination, destination_exists, thread, bundle.links.get(info.filename),
                     )
                     if destination is None:
                         skipped_existing += 1
@@ -1780,6 +1953,7 @@ def import_sessions(
         extended_worker_count=extended_workers,
         conflicting_worker_count=worker_conflicts,
         unchanged_codex_count=unchanged,
+        archived_codex_count=archived,
     )
 
 
@@ -1797,44 +1971,37 @@ def import_sessions_to_ssh(
         raise ValueError("补齐 Codex 对话不能与强制覆盖同时使用")
     extended = conflicts = 0
     extended_workers = worker_conflicts = unchanged = 0
+    archived = 0
     profile, client = _connect_ssh(ssh_name)
-    claude_home = _remote_provider_home(client, profile, "claude")
-    codex_home = _remote_provider_home(client, profile, "codex")
     target_project_text = _normalize_remote_project_path(client, target_project_path)
     codex_candidates = []
     imported_sessions: set[str] = set()
     file_count = 0
     skipped_existing = 0
-    skipped_invalid = 0
     imported_bytes = 0
     source_bytes = 0
 
     sftp = None
     try:
-        sftp = client.open_sftp()
         recovered = set()
-        target_rollouts = _CodexRollouts(codex_home, sftp)
-        with _prepared_package(input_path, recover_incomplete) as (bundle, manifest):
-            for session, file_entries in _package_conversations(bundle, manifest):
-                if not isinstance(session, dict):
-                    skipped_invalid += 1
-                    continue
+        with _prepared_package(
+            input_path, recover_incomplete, remap=bool(target_project_text), remote=True,
+        ) as (bundle, plan):
+            skipped_invalid = plan.invalid_entries
+            providers = {str(s["provider"]).lower() for s, _ in plan.conversations}
+            claude_home, codex_home = _remote_session_homes(client, profile, providers)
+            sftp = client.open_sftp()
+            target_rollouts = _CodexRollouts(codex_home, sftp)
+            for session, file_entries in plan.conversations:
                 provider = str(session.get("provider") or "").lower()
-                if provider not in {"claude", "codex"}:
-                    skipped_invalid += 1
-                    continue
-
                 home = claude_home if provider == "claude" else codex_home
                 imported_main = False
-                if not isinstance(file_entries, list):
-                    skipped_invalid += 1
+                if provider == "codex" and target_rollouts.has_archived_thread(bundle, file_entries):
+                    archived += 1
                     continue
                 root_ready = provider != "codex" or len(file_entries) == 1
                 workers = _extension_workers(bundle, session, file_entries) if extend_codex and provider == "codex" else {}
                 for owner, file_entry in file_entries:
-                    if not isinstance(file_entry, dict):
-                        skipped_invalid += 1
-                        continue
                     relative_path = str(file_entry.get("relative_path") or "")
                     try:
                         info, file_limit = _package_file_info(bundle, owner, file_entry, source_bytes)
@@ -1862,9 +2029,9 @@ def import_sessions_to_ssh(
                     thread = session if extend_codex and codex_main else None
                     if info.filename in workers:
                         thread = {"session_id": workers[info.filename], "relative_path": relative_path}
-                    if provider == "codex" and not overwrite:
+                    if provider == "codex":
                         destination, destination_exists = target_rollouts.import_destination(
-                            destination, destination_exists, thread,
+                            destination, destination_exists, thread, bundle.links.get(info.filename),
                         )
                         if destination is None:
                             skipped_existing += 1
@@ -1974,47 +2141,84 @@ def import_sessions_to_ssh(
         extended_worker_count=extended_workers,
         conflicting_worker_count=worker_conflicts,
         unchanged_codex_count=unchanged,
+        archived_codex_count=archived,
     )
 
 
-def inspect_package(input_path: str | Path) -> SessionPackageSummary:
-    """Read a migration package manifest without importing it."""
-    with zipfile.ZipFile(input_path, "r") as bundle:
-        manifest = _read_manifest(bundle)
-        incomplete = {info.filename for info, history, _ in _package_histories(bundle, manifest) if history.missing}
+def _preview_codex_target(bundle, conversations, ssh_name):
+    """Classify groups by name only, without opening target conversations or creating directories."""
+    if ssh_name is None:
+        return 0, 0
+    groups = [entries for s, entries in conversations if str(s["provider"]).lower() == "codex"]
+    if not groups:
+        return 0, 0
+    sftp = None
+    archived = existing = 0
+    try:
+        if ssh_name:
+            profile, client = _connect_ssh(ssh_name)
+            home = _remote_provider_home(client, profile, "codex")
+            sftp = client.open_sftp()
+        else:
+            home = default_codex_home()
+        rollouts = _CodexRollouts(home, sftp)
+        for entries in groups:
+            if rollouts.has_archived_thread(bundle, entries):
+                archived += 1
+                continue
+            _, main = entries[0]
+            relative = main["relative_path"]
+            path = _safe_remote_destination(home, relative) if ssh_name else _safe_destination(home, relative)
+            # The native filename index covers normal rollouts. Legacy names
+            # can additionally occupy their exact nonstandard path.
+            exists = False
+            if not codex_history.rollout_ids(PurePosixPath(relative).name):
+                exists = _remote_lstat(sftp, path) is not None if ssh_name else os.path.lexists(path)
+            _, found = rollouts.import_destination(path, exists, None, bundle.links.get(main["archive_path"]))
+            existing += int(found)
+        return existing, archived
+    finally:
+        if sftp is not None:
+            sftp.close()
+
+
+def inspect_package(
+    input_path: str | Path, *, target_ssh_name: str | None = None, target_project_path: str | Path | None = None,
+) -> SessionPackageSummary:
+    """Check a package. None skips the target check, an empty name selects the local client."""
+    with _open_session_package(input_path) as original:
+        manifest = _read_manifest(original)
+        bundle = _PreparedBundle(original)
+        incomplete = {
+            info.filename for info, history, _ in _package_histories(original, manifest, bundle.links)
+            if history.missing
+        }
+        plan = _package_plan(
+            bundle, manifest, remap=bool(str(target_project_path or "").strip()), remote=bool(target_ssh_name),
+        )
+        existing, archived = _preview_codex_target(bundle, plan.conversations, target_ssh_name)
         incomplete_count = 0
         providers: dict[str, int] = {}
         project_paths: list[str] = []
         seen_projects: set[str] = set()
-        file_count = 0
-        total_bytes = 0
-        for session, file_entries in _package_conversations(bundle, manifest):
-            if not isinstance(session, dict):
-                continue
+        for session, file_entries in plan.conversations:
             provider = str(session.get("provider") or "unknown").lower()
             providers[provider] = providers.get(provider, 0) + 1
             project_path = str(session.get("project_path") or "")
             if project_path and project_path not in seen_projects:
                 project_paths.append(project_path)
                 seen_projects.add(project_path)
-            if not isinstance(file_entries, list):
-                continue
-            if any(isinstance(e, dict) and str(e.get("archive_path")) in incomplete for _, e in file_entries):
+            if any(e["archive_path"] in incomplete for _, e in file_entries):
                 incomplete_count += 1
-            for owner, file_entry in file_entries:
-                if isinstance(file_entry, dict):
-                    try:
-                        info, _ = _package_file_info(bundle, owner, file_entry, total_bytes)
-                    except ValueError:
-                        continue
-                    file_count += 1
-                    total_bytes += info.file_size
         return SessionPackageSummary(
+            invalid_group_count=plan.invalid_groups,
+            existing_codex_count=existing,
+            archived_codex_count=archived,
             incomplete_codex_count=incomplete_count,
-            last_event_at=_single_event_time(manifest["sessions"]),
+            last_event_at=_single_event_time([s for s, _ in plan.conversations]),
             session_count=sum(providers.values()),
-            file_count=file_count,
-            total_bytes=total_bytes,
+            file_count=plan.file_count,
+            total_bytes=plan.total_bytes,
             providers=providers,
             project_paths=project_paths,
             content_mode=_normalize_content_mode(manifest.get("content_mode", CONTENT_MODE_FULL)),
@@ -2230,8 +2434,9 @@ class _ExportBundle(zipfile.ZipFile):
 
 
 class _TailWriter:
-    """Observe bytes going into the ZIP without a second read of the live session."""
+    """Observe an export stream or validate a package member without buffering the full file."""
     limit = 256 * 1024
+    _object_markers = re.compile(rb'\\.?|["{}]')
 
     def __init__(self, target, size):
         self.target = target
@@ -2239,9 +2444,26 @@ class _TailWriter:
         self.tail = bytearray()
         self.unterminated = 0
         self.object_line = False
+        self.depth = 0
+        self.quoted = self.escape = False
+
+    def _track_long_object(self, data, start):
+        # A nested payload can end with '}' even if the enclosing event was
+        # truncated. Count only braces outside strings, including escapes
+        # split across chunks, without buffering or re-reading huge outputs.
+        start += int(self.escape)
+        self.escape = False
+        for marker in self._object_markers.finditer(data, start):
+            token = marker[0]
+            if token == b'"':
+                self.quoted = not self.quoted
+            elif token == b"\\":
+                self.escape = True
+            elif not self.quoted and token in (b"{", b"}"):
+                self.depth += 1 if token == b"{" else -1
 
     def write(self, data):
-        count = self.target.write(data)
+        count = self.target.write(data) if self.target is not None else len(data)
         self.remaining -= len(data)
         if self.remaining < self.limit:
             self.tail.extend(data[self.remaining - self.limit:])
@@ -2250,7 +2472,13 @@ class _TailWriter:
         start = data.rfind(b"\n", 0, -1) + 1
         if start or not self.unterminated:
             self.object_line = data[start:start + 128].lstrip().startswith(b"{")
-        if data.endswith(b"\n"):
+            self.depth = 0
+            self.quoted = self.escape = False
+        terminated = data.endswith(b"\n")
+        if (self.object_line and not (terminated and self.remaining)
+                and (self.depth or self.remaining + len(data) - start > self.limit)):
+            self._track_long_object(data, start)
+        if terminated:
             self.unterminated = 0
         elif start:
             self.unterminated = len(data) - start
@@ -2258,8 +2486,10 @@ class _TailWriter:
             self.unterminated += len(data)
         return count
 
-    def check(self, bundle, archive_path, size):
-        entry = bundle.main_entry
+    def check(self, bundle, archive_path, size, *, codex_member=None):
+        entry = getattr(bundle, "main_entry", None)
+        if codex_member is None:
+            codex_member = bundle.codex_member
         _, separator, line = self.tail.rstrip().rpartition(b"\n")
         incomplete = "会话最后一条记录尚未写完，请等待回复结束后重新导出"
         if self.unterminated > self.limit:
@@ -2274,13 +2504,13 @@ class _TailWriter:
                 line = saved.read(self.unterminated)
         elif not self.unterminated and not separator and size > self.limit:
             # Keep large newline-terminated results on the single-pass path.
-            if bundle.codex_member and self.object_line and not line.endswith(b"}"):
+            if codex_member and self.object_line and (self.depth or self.quoted or not line.endswith(b"}")):
                 raise SessionSourceChangedError(incomplete)
             return
         try:
             row = json.loads(line)
         except (ValueError, RecursionError):
-            if (self.unterminated or bundle.codex_member) and line.lstrip().startswith(b"{"):
+            if (self.unterminated or codex_member) and line.lstrip().startswith(b"{"):
                 raise SessionSourceChangedError(incomplete)
             return
         if entry is not None and isinstance(row, dict):
@@ -2394,13 +2624,15 @@ def _list_claude_sessions(claude_home: Path, sources, previous, previews) -> lis
     return records
 
 
-def _list_codex_sessions(codex_home: Path, *, sources=None, previous=None, previews=None) -> list[SessionRecord]:
+def _list_codex_sessions(codex_home: Path, *, sources=None, previous=None, previews=None, index=None) -> list[SessionRecord]:
     sessions_dir = codex_home / "sessions"
     if not _local_directory_is_safe(sessions_dir):
         return []
 
-    index = _read_codex_index(codex_home)
+    if index is None:
+        index = _read_codex_index(codex_home) or {}
     threads: list[_CodexThread] = []
+    unavailable: set[str] = set()
     items = sources.items() if sources is not None else _local_codex_sources(codex_home)
     for stamp, (path, info) in items:
         try:
@@ -2416,17 +2648,38 @@ def _list_codex_sessions(codex_home: Path, *, sources=None, previous=None, previ
             if previews is not None and _export_source_stamp(info) == stamp[2]:
                 previews[stamp] = thread
             threads.append(_apply_codex_index(thread, index))
+            if thread.thread_id:
+                continue
         except Exception:
+            pass
+        ids = codex_history.rollout_ids(path.name)
+        if ids:
+            unavailable.add(ids[0])
+    return _group_codex_threads(threads, listed_ids=unavailable)
+
+
+def _selected_remote_claude_records(sftp, home, ssh_name, keys):
+    """Read only selected project files over the existing transfer channel."""
+    if len(keys) > MAX_REMOTE_SESSION_FILES:
+        raise ValueError("选择的远端会话过多，请分批导出")
+    for key in sorted(keys):
+        relative = key.removeprefix(f"ssh:{ssh_name}:claude:")
+        try:
+            parts = _validated_portable_relative_path(relative).parts
+            if len(parts) != 3 or parts[0] != "projects" or not parts[2].endswith(".jsonl"):
+                continue
+            path = posixpath.join(home, *parts)
+            _, attr = _remote_export_file_info(sftp, path, home, "claude")
+            yield _parse_remote_claude_session(path, home, ssh_name, attr, _remote_read_text(sftp, path))
+        except (OSError, EOFError, ValueError):
             continue
-    return _group_codex_threads(threads)
 
 
-def _list_remote_claude_sessions(sftp, claude_home: str, ssh_name: str) -> list[SessionRecord]:
+def _remote_claude_candidates(sftp, claude_home: str):
     projects_dir = posixpath.join(claude_home, "projects")
-    records: list[SessionRecord] = []
     projects_attr = _remote_lstat(sftp, projects_dir)
     if projects_attr is None or not _remote_attr_is_dir(projects_attr) or _remote_attr_is_link(projects_attr):
-        return records
+        return
     for project_attr in _remote_listdir_attr(sftp, projects_dir):
         if not _safe_remote_child_name(getattr(project_attr, "filename", "")):
             continue
@@ -2444,26 +2697,31 @@ def _list_remote_claude_sessions(sftp, claude_home: str, ssh_name: str) -> list[
                 or not file_attr.filename.endswith(".jsonl")
             ):
                 continue
-            path = posixpath.join(project_dir, file_attr.filename)
-            actual_file_attr = _remote_lstat(sftp, path, fallback_attr=file_attr)
-            if (
-                actual_file_attr is None
-                or _remote_attr_is_link(actual_file_attr)
-                or not _remote_attr_is_file(actual_file_attr)
-            ):
+            if _remote_attr_is_file(file_attr) and not _remote_attr_is_link(file_attr):
+                yield posixpath.join(project_dir, file_attr.filename), file_attr
+
+
+def _recent_remote_files(candidates):
+    # SFTP directory order is arbitrary. Rank on directory metadata before
+    # opening previews, including when the newest file is in the last folder.
+    return heapq.nlargest(
+        MAX_REMOTE_SESSION_FILES, candidates,
+        key=lambda pair: (getattr(pair[1], "st_mtime", None) or 0, pair[0]),
+    )
+
+
+def _list_remote_claude_sessions(sftp, claude_home: str, ssh_name: str) -> list[SessionRecord]:
+    records: list[SessionRecord] = []
+    for path, listed in _recent_remote_files(_remote_claude_candidates(sftp, claude_home)):
+        try:
+            attr = _remote_lstat(sftp, path, fallback_attr=listed)
+            if not _remote_attr_is_file(attr) or _remote_attr_is_link(attr):
                 continue
-            try:
-                records.append(_parse_remote_claude_session(
-                    path,
-                    claude_home,
-                    ssh_name,
-                    actual_file_attr,
-                    _remote_read_text(sftp, path),
-                ))
-            except Exception:
-                continue
-            if len(records) >= MAX_REMOTE_SESSION_FILES:
-                return records
+            records.append(_parse_remote_claude_session(
+                path, claude_home, ssh_name, attr, _remote_read_text(sftp, path),
+            ))
+        except Exception:
+            continue
     return records
 
 
@@ -2471,16 +2729,21 @@ def _list_remote_codex_sessions(sftp, codex_home: str, ssh_name: str) -> list[Se
     sessions_dir = posixpath.join(codex_home, "sessions")
     index = _read_remote_codex_index(sftp, codex_home)
     threads: list[_CodexThread] = []
-    # Directory order is arbitrary. Keep only a bounded set of recent
-    # candidates in memory and avoid opening older files over SSH.
-    candidates = _remote_walk_files(
-        sftp, sessions_dir, suffix=codex_history.ROLLOUT_SUFFIXES, names_only=True,
-        limit=MAX_REMOTE_SESSION_FILES * 20 + 1,
-    )
-    recent = heapq.nlargest(
-        MAX_REMOTE_SESSION_FILES, candidates,
-        key=lambda pair: (getattr(pair[1], "st_mtime", None) or 0, pair[0]),
-    )
+    # A fresh worker may belong to a much older rollout. Retain only native
+    # filenames for lookups, never paths supplied by a worker's metadata.
+    paths: dict[str, list[str]] = {}
+
+    def candidates():
+        for path, listed in _remote_walk_files(
+            sftp, sessions_dir, suffix=codex_history.ROLLOUT_SUFFIXES, names_only=True,
+            limit=MAX_REMOTE_SESSION_FILES * 20 + 1,
+        ):
+            ids = codex_history.rollout_ids(posixpath.basename(path))
+            if ids:
+                paths.setdefault(ids[0], []).append(path)
+            yield path, listed
+
+    recent = _recent_remote_files(candidates())
     for path, listed in recent:
         try:
             attr = _remote_lstat(sftp, path, fallback_attr=listed)
@@ -2492,7 +2755,41 @@ def _list_remote_codex_sessions(sftp, codex_home: str, ssh_name: str) -> list[Se
                 ))
         except Exception:
             continue
-    return _group_codex_threads(threads)
+    if len(recent) == MAX_REMOTE_SESSION_FILES:
+        _load_remote_codex_parents(
+            sftp, codex_home, ssh_name, index, threads, paths, {path for path, _ in recent},
+        )
+    return _group_codex_threads(threads, listed_ids=paths.keys())
+
+
+def _load_remote_codex_parents(sftp, home, ssh_name, index, threads, paths, seen):
+    """Bound extra reads to one preview window, following only actual ancestors."""
+    known = {thread.thread_id for thread in threads}
+    pending = deque(threads)
+    budget = MAX_REMOTE_SESSION_FILES
+    while pending and budget:
+        worker = pending.popleft()
+        parent = worker.parent_id
+        if not parent or (parent not in known and parent.lower() not in paths):
+            parent = worker.session_id
+        if not parent or parent in known:
+            continue
+        known.add(parent)
+        for path in paths.get(parent.lower(), ()):
+            if not budget:
+                return
+            if path in seen:
+                continue
+            budget -= 1
+            try:
+                relative, attr = _remote_export_file_info(sftp, path, home, "codex")
+                with sftp.open(path, "rb") as source:
+                    thread = _read_codex_thread(source, path, relative, attr, index, ssh_name)
+            except (OSError, EOFError, ValueError, codex_history.HistoryError):
+                continue
+            if thread.thread_id == parent:
+                threads.append(thread)
+                pending.append(thread)
 
 
 def _parse_claude_session(path: Path, claude_home: Path) -> SessionRecord:
@@ -2685,7 +2982,7 @@ def _parse_codex_thread(
     return _apply_codex_index(thread, index)
 
 
-def _group_codex_threads(threads: list[_CodexThread]) -> list[SessionRecord]:
+def _group_codex_threads(threads: list[_CodexThread], *, listed_ids=()) -> list[SessionRecord]:
     """Resolve workers to visible roots, keeping every original file selectable."""
     # A copied predecessor may be larger or newer than the current page.
     # A user fork can also reference it, but must never change another thread's ranking.
@@ -2723,7 +3020,9 @@ def _group_codex_threads(threads: list[_CodexThread]) -> list[SessionRecord]:
             if parent is None:
                 # A worker may outlive its immediate parent after archival.
                 # Do not cross a known user fork to follow an inherited session ID.
-                root = by_id.get(item.session_id)
+                # An unreadable parent is not an archived parent. It could be
+                # a user fork that inherited the original session ID.
+                root = None if item.parent_id.lower() in listed_ids else by_id.get(item.session_id)
                 if root and (root.parent_id or root.session_id):
                     root = None
                 break
@@ -3051,7 +3350,7 @@ def _validate_local_export_path(output_path: Path, claude_home: Path, codex_home
     or make the archive include its own temporary output.
     """
     resolved_output = Path(output_path).expanduser().resolve(strict=False)
-    for home in (claude_home, codex_home):
+    for home in (claude_home, codex_home, Path.home() / ".claude", Path.home() / ".codex"):
         resolved_home = Path(home).expanduser().resolve(strict=False)
         if resolved_output == resolved_home or resolved_home in resolved_output.parents:
             raise ValueError("会话迁移包不能保存在 Claude/Codex 会话目录内")
@@ -3066,8 +3365,16 @@ def _connect_ssh(ssh_name: str):
 
 
 def _remote_provider_home(client, profile, provider: str) -> str:
-    raw_path = remote_config._remote_dir(profile, provider)
+    raw_path = remote_config._remote_dir(profile, provider, client)
     return remote_config._expand_remote_path(client, raw_path)
+
+
+def _remote_session_homes(client, profile, providers) -> tuple[str, str]:
+    """Resolve only clients in this operation, using the same overrides as account sync."""
+    def resolve(kind):
+        return _remote_provider_home(client, profile, kind) if "all" in providers or kind in providers else ""
+
+    return resolve("claude"), resolve("codex")
 
 
 def _normalize_project_path(value: str | Path | None) -> str:
@@ -4033,17 +4340,20 @@ def _ensure_unique_package_entries(bundle: zipfile.ZipFile, names: set[str]) -> 
         raise ValueError("会话迁移包包含重复关键条目: " + ", ".join(duplicates))
 
 
-def _read_codex_index(codex_home: Path) -> dict[str, dict[str, Any]]:
+def _read_codex_index(codex_home: Path) -> dict[str, dict[str, Any]] | None:
+    """An absent index is normal. A transient read failure must not be cached."""
     index_path = codex_home / "session_index.jsonl"
     try:
         index_info = index_path.lstat()
-    except OSError:
+    except FileNotFoundError:
         return {}
+    except OSError:
+        return None
     if not stat.S_ISREG(index_info.st_mode) or _path_is_link_or_reparse(index_path, index_info):
         return {}
     result: dict[str, dict[str, Any]] = {}
     try:
-        with index_path.open("r", encoding="utf-8", errors="replace") as handle:
+        with index_path.open("r", encoding="utf-8-sig", errors="replace") as handle:
             for line in handle:
                 try:
                     item = json.loads(line)
@@ -4052,7 +4362,7 @@ def _read_codex_index(codex_home: Path) -> dict[str, dict[str, Any]]:
                 if isinstance(item, dict) and item.get("id"):
                     result[str(item["id"])] = item
     except OSError:
-        return {}
+        return None
     return result
 
 

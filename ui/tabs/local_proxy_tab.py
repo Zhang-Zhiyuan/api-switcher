@@ -3899,6 +3899,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             return
 
         scope_nodes = tuple(self._subscription_nodes if all_nodes else self._subscription_batch_nodes())
+        subscription_nodes = tuple(self._subscription_nodes)
         scope_label = (
             f"当前订阅全部 {len(scope_nodes)} 个节点（忽略筛选与勾选）"
             if all_nodes else self._subscription_batch_scope_label()
@@ -4090,8 +4091,14 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     if cleanup_error:
                         raise cleanup_error
                     self._run_on_ui_thread(show_connectivity_results)
+                    # Measure all requested nodes, but never auto-select a
+                    # blocked alias just because its sibling was not tested.
+                    eligible_keys = {
+                        remote_proxy.proxy_subscription_node_key(item)
+                        for item in remote_proxy.automatic_ai_subscription_nodes(subscription_nodes, quality_results)
+                    }
                     stable_node, stability_results = local_proxy.select_stable_local_proxy_node(
-                        scope_nodes,
+                        tuple(item for item in scope_nodes if remote_proxy.proxy_subscription_node_key(item) in eligible_keys),
                         results,
                         quality_results,
                         rounds=3,
@@ -4101,6 +4108,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                         "latencies": results,
                         "captured_latencies": captured_latency_results,
                         "stable_node": stable_node,
+                        "eligible_keys": eligible_keys,
                         "stability_results": stability_results,
                         "save_error": save_error,
                         "coverage_label": coverage_label,
@@ -4180,10 +4188,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     stable_key
                     and getattr(stable_result, "stable", False)
                     and deep_verified
-                    and remote_proxy.proxy_subscription_node_auto_selectable(
-                        stable_node,
-                        quality_results.get(stable_key),
-                    )
+                    and stable_key in payload["eligible_keys"]
                 )
 
                 if not same_context:
@@ -4373,6 +4378,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             "范围已在启动时锁定，后续筛选或勾选变化不会影响本次任务..."
         )
         candidate_nodes = tuple(candidates)
+        subscription_nodes = tuple(self._subscription_nodes)
         existing_quality_results = dict(self._quality_results)
         existing_latency_results = dict(self._latency_results)
         profile_id = self._current_subscription_profile_id()
@@ -4413,15 +4419,11 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     existing_quality_results,
                     completed_results,
                 )
-                selection_results = {
-                    key: merged_results[key]
-                    for key in completed_results
-                    if key in merged_results
-                }
                 best = remote_proxy.best_proxy_subscription_node_for_ai_proxy(
-                    candidate_nodes,
-                    selection_results,
+                    subscription_nodes,
+                    merged_results,
                     existing_latency_results,
+                    completed_results.keys() & {remote_proxy.proxy_subscription_node_key(n) for n in candidate_nodes},
                 )
                 save_error = ""
                 try:

@@ -170,7 +170,7 @@ def test_result_states_screenshots(preset, tk_root, mode):
     while time.monotonic() < until:
         tk_root.update()
         time.sleep(0.01)
-    folder = Path(__file__).resolve().parent / "dist" / "preset-result-first"
+    folder = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
     folder.mkdir(parents=True, exist_ok=True)
     capture_window_image(view).save(folder / f"{mode}.png")
     assert view._accept_button.winfo_viewable() and not accepted
@@ -279,7 +279,7 @@ def test_compact_preset_screenshots_keep_navigation_visible(preset, tk_root, sca
     try:
         ctk.set_widget_scaling(scale)
         view.geometry("1040x760")
-        folder = Path(__file__).resolve().parent / "dist" / "preset-result-first"
+        folder = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
         folder.mkdir(parents=True, exist_ok=True)
         for page in ("setup", "preview"):
             view._show_view(page)

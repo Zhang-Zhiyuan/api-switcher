@@ -2,14 +2,77 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import re
+import socket
+import ssl
 import string
 import time
 from urllib import parse as urlparse
 from urllib import request as urlrequest
+from urllib.error import HTTPError, URLError
 
 from core.redaction import redact_sensitive_text
+
+
+_HTTP_HINTS = {
+    401: "请核对订阅凭据，必要时从服务商重新复制订阅链接",
+    403: "请求被拒绝，请检查订阅权限或服务商的访问限制",
+    404: "未找到订阅，请核对完整地址",
+    406: "服务器不接受当前请求格式，请确认链接支持 Clash 或 Mihomo",
+    407: "代理认证未通过，请核对上游代理的账号和密码",
+    408: "请求超时，请稍后重试",
+    410: "订阅资源已移除，请向服务商重新获取链接",
+    429: "请求受到限流，请稍后重试，避免连续刷新",
+    451: "服务端限制访问，请向服务商核实",
+    502: "网关无法获得有效响应，请检查代理线路或稍后重试",
+    503: "服务暂时不可用，请稍后重试",
+    504: "网关等待上游超时，请检查代理线路或稍后重试",
+}
+
+
+def subscription_failure_hint(error: Exception | None) -> str:
+    """Classify the current attempt only. HTTP reason phrases can contain private data."""
+    if isinstance(error, HTTPError):
+        code = error.code
+        if 400 <= code < 500:
+            hint = _HTTP_HINTS.get(code, "请核对订阅地址和服务商要求")
+            return f"订阅请求返回 HTTP {code}，{hint}"
+        hint = _HTTP_HINTS.get(code, "请稍后重试或联系订阅服务商")
+        return f"HTTP Error {code}，{hint}"
+
+    # urllib puts network exceptions in reason. An implicit __context__
+    # can refer to a previous route and must not determine this diagnosis.
+    reason = error.reason if isinstance(error, URLError) else error
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return "TLS 证书校验失败，请核对系统时间、订阅域名与证书"
+    if isinstance(reason, ssl.SSLError):
+        return "TLS 连接失败，请核对订阅和代理使用的协议"
+    number = getattr(reason, "winerror", None) or getattr(reason, "errno", None)
+    if isinstance(reason, (OSError, str)):
+        # A failed HTTPS CONNECT is an OSError rather than an HTTPError.
+        tunnel = re.match(r"Tunnel connection failed:\s*([0-9]{3})\b", str(reason), re.I)
+        if tunnel:
+            code = int(tunnel[1])
+            hint = _HTTP_HINTS[407] if code == 407 else "请检查上游代理的访问权限和线路"
+            return f"代理隧道返回 HTTP {code}，{hint}"
+        if number is None:
+            marker = re.match(r"\[(?:WinError|Errno) ([0-9]{1,5})\]", str(reason), re.I)
+            if marker:
+                number = int(marker[1])
+    if isinstance(reason, socket.gaierror) or number in (11001, 11002, 11004):
+        return "DNS 解析失败，请检查订阅域名、代理地址和 DNS 设置"
+    if isinstance(reason, ConnectionRefusedError) or number in (errno.ECONNREFUSED, 10061):
+        return "连接被拒绝，请核对服务端口及代理是否在运行"
+    if isinstance(reason, ConnectionResetError) or number in (errno.ECONNRESET, 10054):
+        return "连接被重置，请检查代理线路或稍后重试"
+    if (isinstance(reason, TimeoutError) or number in (errno.ETIMEDOUT, 10060)
+            or (isinstance(reason, str) and reason.strip().casefold() == "timed out")):
+        return "请求超时，请检查代理线路或稍后重试"
+    if isinstance(error, URLError):
+        return "请求未完成，请检查订阅地址和代理设置"
+    return ""
 
 
 class SubscriptionRedirectHandler(urlrequest.HTTPRedirectHandler):

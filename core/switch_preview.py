@@ -179,7 +179,7 @@ def build_codex_api_preview(name: str) -> SwitchPreview:
         auth_parser.CODEX_AUTH,
         paths.CODEX_ENV,
     ]))
-    if _codex_has_official_tokens(auth):
+    if profile_manager._codex_official_auth_available(auth):
         checks.append(PreviewCheck(
             "Codex CLI",
             "官方账号保留",
@@ -322,6 +322,11 @@ def collect_static_health_checks(scope: str | None = None) -> list[PreviewCheck]
         for account in profile_manager.list_codex_account_profiles():
             checks.extend(_prefix_items(_validate_codex_account_target(account), f"账号: {account.name}"))
         account_runtime = profile_manager.get_codex_account_runtime_summary()
+        if account_runtime.get("login_hint"):
+            checks.append(PreviewCheck(
+                "Codex CLI", "本机登录", "warning", account_runtime["login_hint"],
+                "请运行 codex login status 核对当前凭据，必要时重新登录并更新快照。",
+            ))
         if account_runtime.get("has_official_auth") and account_runtime.get("api_override_active"):
             checks.append(PreviewCheck(
                 "Codex CLI",
@@ -427,14 +432,14 @@ def _validate_codex_api_target(profile: CodexProfile) -> list[PreviewCheck]:
                         "修复 auth.json，或在 Codex CLI 重新登录。",
                     ))
                 else:
-                    if _codex_has_openai_auth(auth):
-                        checks.append(PreviewCheck(category, "OpenAI 认证", "ok", "已找到本机 OpenAI API Key 或 ChatGPT 登录凭据。"))
+                    if auth_parser.has_openai_auth_material(auth):
+                        checks.append(PreviewCheck(category, "OpenAI 认证", "ok", "已找到本机 API Key 或访问令牌，未验证在线授权。"))
                     else:
                         checks.append(PreviewCheck(
                             category,
                             "OpenAI 认证",
                             "error",
-                            "凭据存储为 file，但当前 auth.json 没有 ChatGPT/OpenAI token。",
+                            "当前 auth.json 缺少与认证模式匹配的 API Key 或访问令牌。",
                             "先在 Codex CLI 完成官方账号登录，或关闭 Provider 的 requires_openai_auth。",
                         ))
             elif credentials_store in {"auto", "keyring"}:
@@ -520,14 +525,14 @@ def _validate_claude_account_target(profile: ClaudeAccountProfile) -> list[Previ
 
 
 def _validate_codex_account_target(profile: CodexAccountProfile) -> list[PreviewCheck]:
-    ok, reason = profile_manager.validate_codex_account_snapshot(profile)
+    status, reason = profile_manager.codex_account_snapshot_check(profile)
     return [
         PreviewCheck(
             "Codex CLI",
             "官方账号快照",
-            "ok" if ok else "error",
+            status,
             reason,
-            "" if ok else "重新导入当前 Codex 官方账号快照。",
+            "" if status == "ok" else "请在源电脑核对登录后，重新导入当前 Codex 官方账号快照。",
         )
     ]
 
@@ -587,6 +592,9 @@ def _current_label(runtime: dict, *presence_keys: str) -> str:
 
 
 def _account_runtime_label(runtime: dict, presence_key: str) -> str:
+    store = runtime.get("credentials_store")
+    if store in {"auto", "keyring"}:
+        return f"{store} 凭据存储（无法静态确认登录）"
     profile_name = runtime.get("profile_name")
     if profile_name:
         return str(profile_name)
@@ -679,19 +687,6 @@ def _valid_http_url(value: object) -> bool:
     except ValueError:
         return False
     return True
-
-
-def _codex_has_official_tokens(auth: dict) -> bool:
-    tokens = auth.get("tokens") if isinstance(auth, dict) else None
-    return isinstance(tokens, dict) and bool(tokens)
-
-
-def _codex_has_openai_auth(auth: dict) -> bool:
-    if not isinstance(auth, dict):
-        return False
-    if str(auth.get("OPENAI_API_KEY") or "").strip():
-        return True
-    return _codex_has_official_tokens(auth)
 
 
 def _prefix_items(checks: list[PreviewCheck], prefix: str) -> list[PreviewCheck]:

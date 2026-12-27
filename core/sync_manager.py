@@ -1209,13 +1209,6 @@ def _read_remote_codex_account_state(client, ssh_profile) -> _RemoteCodexAccount
     )
 
 
-def _codex_existing_auth_is_newer(existing: dict | None, incoming: dict | None) -> bool:
-    # Use the same rotation ordering as local import/switching. A longer-lived
-    # old JWT does not outrank a newer refresh, and absent metadata is unknown.
-    return (isinstance(existing, dict) and isinstance(incoming, dict)
-            and auth_parser.codex_auth_is_newer(existing, incoming))
-
-
 def sync_claude_to_server(ssh_name: str, claude_name: str) -> str:
     """Sync Claude profile to remote server. Returns status message."""
     claude_profile = _find_profile(profile_manager.list_switchable_claude_profiles(), claude_name, "Claude API Profile")
@@ -1485,22 +1478,19 @@ def sync_codex_account_to_server(ssh_name: str, account_name: str) -> str:
     old_codex_env = snapshot[codex_env_path]
     from core import codex_env, persistent_env
     config = old_config or {}
-    preserved_newer_remote = False
-    if (profile_manager._codex_credentials_store(config) == "file"
-            and _codex_existing_auth_is_newer(old_auth, auth)):
+    retention = ""
+    if profile_manager._codex_credentials_store(config) == "file" and isinstance(old_auth, dict):
         # Only a complete, same-account file-backed bundle has authority to
         # protect a newer remote rotation. Keyring/auto leftovers, malformed
         # snapshots and display-name matches cannot override the chosen account.
-        from core.account_transfer import _clean_credentials, _same_login
+        from core.account_transfer import _same_login
 
-        try:
-            _clean_credentials("codex", old_auth)
-        except ValueError:
-            pass
-        else:
-            if _same_login("codex", old_auth, auth):
+        if _same_login("codex", old_auth, auth):
+            retention = profile_manager._codex_snapshot_retention_reason(
+                old_auth, auth, require_complete_saved=True,
+            )
+            if retention:
                 auth = profile_manager._normalize_codex_official_auth(old_auth)
-                preserved_newer_remote = True
     updated_config = toml_parser.apply_codex_official_account(deepcopy(config))
     validation_ok = None
     validation_output = ""
@@ -1560,8 +1550,11 @@ def sync_codex_account_to_server(ssh_name: str, account_name: str) -> str:
         detail = f" | {validation_output}" if validation_output else ""
     refresh_detail = " | 已在推送前刷新本机账号快照" if refreshed else ""
     newer_detail = (" | 已采用本机同一账号较新的完整登录快照"
-                    if newer_local_snapshot and not preserved_newer_remote else "")
-    retained_detail = " | 远端同一账号的登录凭据较新，已保留完整远端登录状态，未用旧快照覆盖" if preserved_newer_remote else ""
+                    if newer_local_snapshot and not retention else "")
+    retained_detail = {
+        "older": " | 远端同一账号的登录凭据较新，已保留完整远端登录状态，未用旧快照覆盖",
+        "incomplete": " | 本机快照不完整，已保留远端同一账号的完整登录状态",
+    }.get(retention, "")
     return f"已同步 Codex 账号 '{account_name}' 到 {ssh_profile.host}{refresh_detail}{newer_detail}{retained_detail}{detail}"
 
 
@@ -2230,12 +2223,12 @@ def pull_codex_account_from_server(ssh_name: str) -> str:
     existing_auth = profile_manager.get_codex_account_auth(existing) if existing else None
     if existing_auth == auth:
         return f"已检查 {ssh_profile.host} 的 Codex 账号，本机快照已是最新 '{name}' | {state.reason}"
-    if (
-        existing
-        and profile_manager._codex_account_matches_auth(existing, auth)
-        and _codex_existing_auth_is_newer(existing_auth, auth)
-    ):
-        return f"已检查 {ssh_profile.host} 的 Codex 账号，远端快照较旧；已保留本机较新快照 '{name}'"
+    if existing and profile_manager._codex_account_matches_auth(existing, auth):
+        retention = profile_manager._codex_snapshot_retention_reason(existing_auth, state.auth)
+        if retention == "incomplete":
+            return f"已检查 {ssh_profile.host} 的 Codex 账号，远端快照不完整；已保留本机完整快照 '{name}'"
+        if retention == "older":
+            return f"已检查 {ssh_profile.host} 的 Codex 账号，远端快照较旧；已保留本机较新快照 '{name}'"
     profile = CodexAccountProfile(
         name=name,
         auth_json_ref=ref,

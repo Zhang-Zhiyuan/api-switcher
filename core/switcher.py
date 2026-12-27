@@ -283,6 +283,9 @@ def switch_claude_profile(name: str) -> None:
         raise ValueError("只能切换第三方 Claude API 配置")
     if not (security.get_secret(target.auth_token_ref) or security.get_secret(getattr(target, "primary_api_key_ref", None))):
         raise ValueError("Claude API 配置需要 API Key 或 Auth Token")
+    # Reject known conflicts before a backup or transaction can touch the
+    # user's files. The parser rechecks the settings at the point of use.
+    parser.check_claude_gateway_auth(parser.read_claude_settings(), getattr(target, "base_url", "") or "")
     _ensure_switch_target_healthy("claude_api", name)
 
     # OAuth credentials can rotate while Claude Code is running. Snapshot the
@@ -410,6 +413,7 @@ def switch_claude_account(name: str) -> None:
     if not target:
         raise ValueError(f"Claude account '{name}' not found")
 
+    parser.check_claude_gateway_auth(parser.read_claude_settings(), None)
     # OAuth access/refresh tokens may have rotated since the account was first
     # imported.  Preserve the live credentials (and an unimported current
     # login) before this switch replaces the shared credentials file.
@@ -431,12 +435,10 @@ def switch_claude_account(name: str) -> None:
         ],
         env_names,
     ):
-        parser.write_claude_credentials(credentials)
-
-        _clear_local_claude_api_env(env_names)
-
         settings = parser.read_claude_settings()
         settings = parser.clear_claude_api_overrides(settings)
+        parser.write_claude_credentials(credentials)
+        _clear_local_claude_api_env(env_names)
         parser.write_claude_settings(settings)
 
         current_config = parser.read_claude_config()

@@ -348,6 +348,25 @@ def test_source_changed_after_save_before_ui_finish_rejects_old_results(quick_ta
     assert getattr(tab, "_quality_cancel_event", None) is None
 
 
+def test_stability_measures_checked_alias_but_keeps_it_out_of_ai_candidates(quick_tab, monkeypatch):
+    from test_ai_route_alias_policy import fixture_nodes
+
+    tab, calls = quick_tab
+    rejected, alias, allowed, tab._quality_results = fixture_nodes("label")
+    tab._subscription_nodes = [alias, allowed, rejected]
+    probes = []
+
+    def verify(items, *args, **kwargs):
+        probes.extend(items)
+        return None, {}
+
+    monkeypatch.setattr(local_proxy, "select_stable_local_proxy_node", verify)
+    tab._verify_subscription_stability()
+    flush(calls)
+    assert set(calls.saved[0][0]) == {remote_proxy.proxy_subscription_node_key(item) for item in (alias, allowed)}
+    assert probes == [allowed]
+
+
 def test_stability_selection_race_leaves_pending_node_untouched(quick_tab, monkeypatch):
     tab, calls = quick_tab
     profile_id = tab._current_subscription_profile_id()

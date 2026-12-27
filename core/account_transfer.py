@@ -104,6 +104,8 @@ def _clean_credentials(profile_type: str, value: object) -> dict:
         claims = auth_parser.codex_token_claims(tokens["id_token"])
         if not claims:
             raise ValueError("Codex id_token 格式无效，客户端无法读取；请重新登录后导出当前登录")
+        if len(profile_manager._codex_workspace_ids(value)) > 1:
+            raise ValueError(profile_manager._CODEX_WORKSPACE_CONFLICT)
         # Codex deserializes these optional claim fields as strings. A JSON
         # payload that Python can decode is not necessarily readable by Codex.
         # Unknown extra claims remain untouched; this is not signature checking.
@@ -233,16 +235,18 @@ def _saved_credentials(profile_type: str, profile) -> dict:
     return _clean_credentials(profile_type, value)
 
 
-def _same_login(profile_type: str, saved: dict, current: dict) -> bool:
+def _same_login(profile_type: str, saved: dict, current: dict, *, check_workspaces: bool = True) -> bool:
     # Display names alone are not identity proof and must not select another login.
     # One user/email can own multiple Codex accounts/workspaces. Explicit IDs
     # take precedence over shared email/JWT claims when exporting a chosen card.
-    if profile_manager._account_snapshot_identity_conflict(saved, current):
-        return False
     prefix = f"{profile_type}-login"
     saved_ids = profile_manager._account_stable_identity_candidates_from_json(saved, prefix)
     current_ids = profile_manager._account_stable_identity_candidates_from_json(current, prefix)
-    return bool(saved_ids & current_ids) if saved_ids and current_ids else saved == current
+    if not saved_ids or not current_ids:
+        return saved == current
+    return bool(saved_ids & current_ids) and not profile_manager._account_snapshot_identity_conflict(
+        saved, current, check_codex_workspaces=profile_type == "codex" and check_workspaces,
+    )
 
 
 def _validate_output_path(path: Path) -> None:
@@ -453,7 +457,9 @@ def import_account_login(
             chosen_profile = None
             matched = []
             for candidate, profile in candidates:
-                if not _same_login(profile_type, incoming, candidate):
+                # Collect even ambiguous matches so an incoming package without
+                # a workspace still raises instead of silently creating a card.
+                if not _same_login(profile_type, incoming, candidate, check_workspaces=False):
                     continue
                 # Older packages may have an email/subject but no workspace
                 # ID. Both A and B can then match the package while being
@@ -466,8 +472,8 @@ def import_account_login(
                         "请在源电脑切换到目标工作区，重新登录后导出，或在本机直接登录。"
                     )
                 matched.append(candidate)
-                if ((credentials is incoming or _same_login(profile_type, credentials, candidate))
-                        and auth_parser.codex_auth_is_newer(candidate, credentials)):
+                if (auth_parser.codex_auth_is_newer(candidate, credentials)
+                        and _same_login(profile_type, credentials, candidate)):
                     credentials, chosen_profile = candidate, profile
             if credentials != incoming:
                 warnings = (*_login_warnings(profile_type, credentials),

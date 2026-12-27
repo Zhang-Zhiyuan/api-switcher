@@ -28,7 +28,7 @@ def editor(tk_root):
 
 def capture(window, name):
     from tools.ui_visual_audit import capture_window_image
-    directory = Path("dist/route-scope-ui")
+    directory = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
     directory.mkdir(parents=True, exist_ok=True)
     capture_window_image(window).save(directory / name)
 

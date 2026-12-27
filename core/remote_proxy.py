@@ -36,7 +36,7 @@ from core import proxy_routing
 from core.proxy_update_result import update_result, with_update_message
 from core.proxy_probe_diagnostics import CORE_DIAGNOSTIC_READER, candidate_failure_details
 from core.redaction import redact_sensitive_text
-from core.subscription_transport import SubscriptionRedirectHandler, subscription_error_message
+from core.subscription_transport import SubscriptionRedirectHandler, subscription_error_message, subscription_failure_hint
 from core.subscription_http_cache import conditional_cache, normalize_validator, response_validator
 from core.subscription_usage import normalize_subscription_usage, parse_subscription_usage
 from core.lazy_imports import LazyAttribute, LazyModule
@@ -2219,6 +2219,41 @@ def proxy_subscription_node_ai_auto_selectable(
         return False
 
 
+def ai_subscription_connection_policy(nodes, quality_results=None):
+    """Screen a whole subscription before choosing any AI primary or standby.
+
+    A display alias can have a different key and no quality history. A rejection
+    on *any* alias must cover the same normalized connection, regardless of
+    order. Keep distinct credentials/transports on a shared host independent.
+    The connection fingerprint is internal and must not enter catalog/UI data.
+    """
+    qualities = quality_results or {}
+    connections = []
+    blocked = set()
+    for item in nodes or ():
+        try:
+            connection = _proxy_node_connection_key(item.node)
+            key = proxy_subscription_node_key(item)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        connections.append((item, connection))
+        if not proxy_subscription_node_ai_auto_selectable(item, qualities.get(key)):
+            blocked.add(connection)
+    for item, connection in connections:
+        yield item, connection, connection not in blocked
+
+
+def automatic_ai_subscription_nodes(nodes, quality_results=None) -> tuple[ProxySubscriptionNode, ...]:
+    return tuple(item for item, _, eligible in ai_subscription_connection_policy(nodes, quality_results)
+                 if eligible)
+
+
+def ai_refresh_no_candidate_message(nodes, quality_results=None) -> str:
+    if not automatic_proxy_subscription_nodes(nodes, quality_results):
+        return "订阅已刷新，但仅有香港节点可候选；香港仅允许手动选择，已保留当前运行节点"
+    return "订阅已刷新，但没有符合 AI 自动选择策略的独立连接（含别名筛查），已保留当前运行节点"
+
+
 def automatic_proxy_subscription_nodes(
     nodes,
     quality_results: dict[str, ProxyNodeQualityResult | dict] | None = None,
@@ -2321,9 +2356,18 @@ def best_proxy_subscription_node_for_ai_proxy(
     nodes,
     quality_results: dict[str, ProxyNodeQualityResult | dict],
     latency_results: dict[str, ProxyNodeLatencyResult | dict] | None = None,
+    candidate_keys: set[str] | None = None,
 ) -> ProxySubscriptionNode | None:
+    """Check every alias before restricting recommendations to this measurement."""
+    screened = automatic_ai_subscription_nodes(nodes, quality_results)
+    if candidate_keys is not None:
+        screened = tuple(item for item in screened if proxy_subscription_node_key(item) in candidate_keys)
+    return _best_screened_ai_node(screened, quality_results, latency_results)
+
+
+def _best_screened_ai_node(nodes, quality_results, latency_results):
     ranked = sort_proxy_subscription_nodes(
-        automatic_proxy_subscription_nodes(nodes, quality_results),
+        nodes,
         latency_results=latency_results,
         quality_results=quality_results,
         prefer_quality=True,
@@ -2371,22 +2415,26 @@ def best_proxy_subscription_node_for_hot_update(
 
     latencies = latency_results or {}
     reachable = []
-    for item in nodes or ():
-        if not isinstance(item, ProxySubscriptionNode):
+    failure = "unreachable"
+    for item, _, eligible in ai_subscription_connection_policy(nodes, quality_results):
+        key = proxy_subscription_node_key(item)
+        result = latencies.get(key)
+        if not proxy_node_latency_ok(result) or not proxy_node_latency_fresh(result):
             continue
-        result = latencies.get(proxy_subscription_node_key(item))
-        if proxy_node_latency_ok(result) and proxy_node_latency_fresh(result):
+        if eligible:
             reachable.append(item)
-    connected = sort_proxy_subscription_nodes(
-        automatic_proxy_subscription_nodes(reachable, quality_results),
-        latencies,
-    )
+        elif failure != "quality_rejected":
+            quality = (quality_results or {}).get(key)
+            failure = ("quality_rejected" if proxy_subscription_node_auto_selectable(item, quality)
+                       and proxy_node_quality_decisive_for_ai_proxy(quality)
+                       and not proxy_node_quality_for_ai_proxy_ok(quality) else "policy_excluded")
+    connected = sort_proxy_subscription_nodes(reachable, latencies)
     if not connected:
-        return None, "policy_excluded" if reachable else "unreachable"
+        return None, failure
     if not quality_results:
         return connected[0], "latency"
 
-    qualified = best_proxy_subscription_node_for_ai_proxy(
+    qualified = _best_screened_ai_node(
         connected,
         quality_results,
         latency_results,
@@ -4569,15 +4617,21 @@ def _remote_proxy_fallback_nodes(
     quality_results: dict[str, ProxyNodeQualityResult | dict] | None = None,
 ) -> tuple[dict, ...]:
     """Build a bounded policy-safe remote failover pool from the active cache."""
+    return _ranked_ai_fallback_nodes(
+        primary_node, automatic_ai_subscription_nodes(candidate_nodes, quality_results), quality_results,
+    )
+
+
+def _ranked_ai_fallback_nodes(primary_node, screened_nodes, quality_results) -> tuple[dict, ...]:
+    """Order and deduplicate nodes already screened together for AI routing."""
 
     try:
         primary_connection_key = _proxy_node_connection_key(primary_node)
     except (TypeError, ValueError):
         return ()
     qualities = quality_results or {}
-    candidates = ranked_proxy_subscription_nodes_for_ai_probe(
-        automatic_proxy_subscription_nodes(candidate_nodes, qualities),
-        qualities,
+    candidates = sort_proxy_subscription_nodes(
+        screened_nodes, quality_results=qualities, prefer_quality=bool(qualities),
     )
     selected: list[dict] = []
     seen = {primary_connection_key}
@@ -4585,10 +4639,6 @@ def _remote_proxy_fallback_nodes(
     for item in candidates:
         if len(selected) >= limit:
             break
-        item_key = proxy_subscription_node_key(item)
-        quality = qualities.get(item_key)
-        if not proxy_subscription_node_ai_auto_selectable(item, quality):
-            continue
         try:
             normalized = _normalize_proxy_node(item.node)
             connection_key = _proxy_node_connection_key(normalized)
@@ -5582,7 +5632,7 @@ def install_ai_proxy_verified(
         )
         return f"{install_message}；隔离验证通过: {_compact_probe_summary(requested_probe)}"
 
-    candidates = automatic_proxy_subscription_nodes(candidate_nodes, quality_results)
+    candidates = automatic_ai_subscription_nodes(candidate_nodes, quality_results)
     if not candidates:
         detail = f"；{tried[0]}" if tried else ""
         return f"{ssh_name}: 候选未通过隔离稳定性验证，未修改正式代理{detail}"
@@ -6075,7 +6125,7 @@ def _reload_ai_proxy_automatically_after_isolated_probe(
 
     candidates = tuple(
         item
-        for item in automatic_proxy_subscription_nodes(candidate_nodes, quality_results)
+        for item in automatic_ai_subscription_nodes(candidate_nodes, quality_results)
         if proxy_subscription_node_key(item) != requested_key
     )
     if not candidates:
@@ -6220,7 +6270,7 @@ def reload_ai_proxy_verified(
 
     candidates = tuple(
         item
-        for item in automatic_proxy_subscription_nodes(candidate_nodes, quality_results)
+        for item in automatic_ai_subscription_nodes(candidate_nodes, quality_results)
         if proxy_subscription_node_key(item) != requested_key
     )
     if not candidates:
@@ -6439,11 +6489,10 @@ def refresh_running_ai_proxy_from_subscription(
         else None
     )
     if chosen is None:
-        automatic_candidates = automatic_proxy_subscription_nodes(candidates, quality_results)
+        automatic_candidates = automatic_ai_subscription_nodes(candidates, quality_results)
         if not automatic_candidates:
             return update_result(
-                f"{ssh_name}: 订阅已刷新，但仅有香港节点可候选；"
-                "香港仅允许手动选择，已保留当前运行节点", "retained", warning=True,
+                f"{ssh_name}: {ai_refresh_no_candidate_message(candidates, quality_results)}", "retained", warning=True,
             )
         try:
             latencies = measure_proxy_node_latencies_on_server(
@@ -7867,6 +7916,7 @@ def _download_proxy_subscription(
         attempts = len(PROXY_SUBSCRIPTION_USER_AGENTS)
     attempts = max(1, attempts)
     last_error: Exception | None = None
+    first_hint = ""
     proxy_diagnostic = proxy_diagnostic or _subscription_proxy_environment_diagnostic(
         request.full_url
     )
@@ -7934,7 +7984,7 @@ def _download_proxy_subscription(
             return result
         except HTTPError as exc:
             if exc.code in PROXY_SUBSCRIPTION_PERMANENT_HTTP_ERRORS:
-                raise ValueError(f"订阅链接返回 HTTP {exc.code}，请检查订阅地址是否有效") from exc
+                raise ValueError(subscription_failure_hint(exc)) from exc
             last_error = exc
         except _ProxySubscriptionPayloadError as exc:
             last_error = exc
@@ -7942,6 +7992,9 @@ def _download_proxy_subscription(
             raise
         except Exception as exc:
             last_error = exc
+
+        if attempt == 1:
+            first_hint = subscription_failure_hint(last_error)
 
         # A reachable server rejecting a client signature does not justify
         # starting a disposable core yet. Try the cheap compatible signatures
@@ -7980,9 +8033,7 @@ def _download_proxy_subscription(
                 return result
             except HTTPError as exc:
                 if exc.code in PROXY_SUBSCRIPTION_PERMANENT_HTTP_ERRORS:
-                    raise ValueError(
-                        f"订阅链接返回 HTTP {exc.code}，请检查订阅地址是否有效"
-                    ) from exc
+                    raise ValueError(subscription_failure_hint(exc)) from exc
                 last_error = exc
             except _ProxySubscriptionPayloadError as exc:
                 last_error = exc
@@ -8070,9 +8121,7 @@ def _download_proxy_subscription(
                     return successful_result
             except HTTPError as exc:
                 if exc.code in PROXY_SUBSCRIPTION_PERMANENT_HTTP_ERRORS:
-                    raise ValueError(
-                        f"订阅链接返回 HTTP {exc.code}，请检查订阅地址是否有效"
-                    ) from exc
+                    raise ValueError(subscription_failure_hint(exc)) from exc
                 last_error = exc
             except _ProxySubscriptionPayloadError as exc:
                 last_error = exc
@@ -8111,26 +8160,28 @@ def _download_proxy_subscription(
             break
 
     recovery_suffix = trace.failure_suffix()
+    privacy_suffix = "；已禁止绕过代理直连回退" if not allow_direct_fallback else ""
+    reason = subscription_failure_hint(last_error)
+    if first_hint and reason and first_hint != reason:
+        reason = f"{first_hint}。重试后仍未成功（{reason}）"
     if isinstance(last_error, HTTPError) and 400 <= last_error.code < 500:
-        raise ValueError(
-            f"订阅链接返回 HTTP {last_error.code}，"
-            f"服务器可能拒绝了当前客户端或链接已失效{recovery_suffix}"
-        ) from last_error
+        raise ValueError(f"{reason}{privacy_suffix}{recovery_suffix}") from last_error
     if isinstance(last_error, _ProxySubscriptionPayloadError):
         raise ValueError(f"{last_error}{recovery_suffix}") from last_error
+    if isinstance(last_error, TimeoutError) and str(last_error) == "订阅下载超过总等待时间":
+        reason += "（订阅下载超过总等待时间）"
     suffix = (
         f"（最长等待 {timeout_seconds:g} 秒，最多重试 {attempts} 次）"
         if attempts > 1
         else ""
     )
-    privacy_suffix = "；已禁止绕过代理直连回退" if not allow_direct_fallback else ""
     proxy_suffix = (
         f"；{proxy_diagnostic.warning(bypassed=allow_direct_fallback)}"
         if proxy_diagnostic.has_invalid_proxy
         else ""
     )
     raise RuntimeError(
-        f"订阅下载失败{suffix}{privacy_suffix}{proxy_suffix}{recovery_suffix}: {last_error}"
+        f"订阅下载失败，{reason or last_error}{suffix}{privacy_suffix}{proxy_suffix}{recovery_suffix}"
     ) from last_error
 
 
@@ -8452,7 +8503,12 @@ def _proxy_subscription_request_with_user_agent(
     request: urlrequest.Request,
     user_agent: str,
 ) -> urlrequest.Request:
-    headers = dict(request.header_items())
+    # urllib mutates even failed requests. Never promote unredirected headers
+    # (Host, cache validators) or replay a previous proxy's credentials.
+    headers = {
+        name: value for name, value in request.headers.items()
+        if name.casefold() not in {"proxy-authorization", "host", "user-agent"}
+    }
     headers["User-Agent"] = str(user_agent or PROXY_SUBSCRIPTION_USER_AGENTS[0])
     clone = urlrequest.Request(
         request.full_url,
@@ -8553,9 +8609,7 @@ def _download_proxy_subscription_via_recovery(
                 return result, None
             except HTTPError as exc:
                 if exc.code in PROXY_SUBSCRIPTION_PERMANENT_HTTP_ERRORS:
-                    raise ValueError(
-                        f"订阅链接返回 HTTP {exc.code}，请检查订阅地址是否有效"
-                    ) from exc
+                    raise ValueError(subscription_failure_hint(exc)) from exc
                 last_error = exc
                 # 403/406 are commonly selected by User-Agent. Other route or
                 # origin failures are better served by changing the exit node.
@@ -11811,18 +11865,9 @@ def _find_matching_subscription_node(
             continue
     current_name = str(current.get("name") or "").strip().lower()
     if current_name:
-        for item in nodes or []:
-            try:
-                if (
-                    proxy_subscription_node_auto_selectable(
-                        item,
-                        (quality_results or {}).get(proxy_subscription_node_key(item)),
-                    )
-                    and str(item.node.get("name") or "").strip().lower() == current_name
-                ):
-                    return item
-            except Exception:
-                continue
+        for item in automatic_ai_subscription_nodes(nodes, quality_results):
+            if str(item.node.get("name") or "").strip().lower() == current_name:
+                return item
     return None
 
 

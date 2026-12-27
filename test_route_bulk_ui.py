@@ -476,7 +476,7 @@ def test_bulk_small_high_dpi_keeps_target_selection_reachable(bulk):
                 checkboxes.append(widget)
         assert len(checkboxes) == len(dialog._vars)
         viewport = dialog._body._parent_canvas
-        output = Path("dist/route-bulk-ui")
+        output = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
         output.mkdir(parents=True, exist_ok=True)
         capture_window_image(dialog).save(output / "bulk-small-high-dpi.png")
         assert viewport.winfo_height() >= 100 * dialog._get_widget_scaling()

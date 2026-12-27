@@ -4093,21 +4093,20 @@ def test_fetch_proxy_subscription_rejects_untrusted_recovery_proxy_urls(
         "_open_current_proxy_subscription_request",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError("direct failed")),
     )
-    monkeypatch.setattr(
-        remote_proxy.urlrequest,
-        "build_opener",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("untrusted recovery URL must not be used")
-        ),
-    )
+    def untrusted_opener(*_args, **_kwargs):
+        pytest.fail("untrusted recovery URL must not be used")
 
-    with pytest.raises(RuntimeError, match="direct failed"):
+    monkeypatch.setattr(remote_proxy.urlrequest, "build_opener", untrusted_opener)
+
+    with pytest.raises(RuntimeError, match="超时") as failure:
         remote_proxy.fetch_proxy_subscription(
             "https://example.com/sub",
             retries=1,
             retry_base_delay=0,
             recovery_proxy_provider=lambda _timeout: recovery_url,
         )
+    assert "direct failed" not in str(failure.value)
+    assert recovery_url not in str(failure.value)
 
 
 def test_fetch_proxy_subscription_can_forbid_direct_fallback(monkeypatch, tmp_path):

@@ -24,7 +24,7 @@ def settle(root, seconds=0.25):
 
 def capture(window, name):
     from tools.ui_visual_audit import capture_window_image
-    folder = Path(__file__).resolve().parent / "dist" / "route-runtime-ui"
+    folder = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
     folder.mkdir(parents=True, exist_ok=True)
     capture_window_image(window).save(folder / f"{name}.png")
 

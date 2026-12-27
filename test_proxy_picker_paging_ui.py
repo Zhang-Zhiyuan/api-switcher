@@ -58,7 +58,7 @@ def view(tk_root, monkeypatch):
     errors = []
     monkeypatch.setattr(tk_root, "report_callback_exception", lambda *args: errors.append(args))
     monkeypatch.setattr(module, "is_active_tab", lambda _widget: True)
-    monkeypatch.setattr(module, "recent_user_scroll", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(module, "scroll_idle_remaining_ms", lambda *_args, **_kwargs: 0)
     window = ctk.CTkToplevel(tk_root)
     window.geometry("740x760+30+30")
     picker = module.ProxyNodePicker(window)

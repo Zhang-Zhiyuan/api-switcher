@@ -673,7 +673,7 @@ def test_codex_recovery_requires_an_explicit_warning_and_confirmation(monkeypatc
     )
     monkeypatch.setattr(
         "ui.tabs.session_migration_tab.session_migration.inspect_package",
-        lambda path: inspected.append(path) or summary,
+        lambda path, **options: inspected.append((path, options)) or summary,
     )
 
     def do_import(*args, **kwargs):
@@ -707,7 +707,7 @@ def test_codex_recovery_requires_an_explicit_warning_and_confirmation(monkeypatc
     assert not dialogs and not imports
     pending.pop()()
     [dialog] = dialogs
-    assert inspected == ["input.asxsession"]
+    assert inspected == [("input.asxsession", {"target_ssh_name": target, "target_project_path": project})]
     assert not imports and not tab._session_operation_in_progress
     if missing:
         assert "部分历史缺失" in dialog["title"]
@@ -716,8 +716,11 @@ def test_codex_recovery_requires_an_explicit_warning_and_confirmation(monkeypatc
         assert "原迁移包保持不变" in dialog["message"] and "从原机重新导出" in dialog["message"]
     else:
         assert "部分历史缺失" not in dialog["title"] and "缺少更早的分页" not in dialog["message"]
+    assert (target or "本机") in dialog["summary"]
+    assert dialog["confirm_text"] == ("仅导入可用历史" if missing else "导入会话")
+    assert dialog["confirm_style"] == ("warning" if missing else "primary")
     if project:
-        assert project in dialog["message"]
+        assert project in dialog["summary"]
     dialog["on_confirm"]()
     assert not imports
     _ControlledThread.instances[1].target()
@@ -729,7 +732,7 @@ def test_codex_recovery_requires_an_explicit_warning_and_confirmation(monkeypatc
         expected["recover_incomplete"] = True
     path_args = (target, "input.asxsession") if target else ("input.asxsession",)
     assert imports == [(path_args, expected)]
-    assert inspected == ["input.asxsession"]
+    assert inspected == [("input.asxsession", {"target_ssh_name": target, "target_project_path": project})]
     [(text, style)] = messages
     if missing:
         assert "1 条 Codex 会话仅恢复了最近可用的连续历史" in text
@@ -741,7 +744,7 @@ def test_codex_recovery_requires_an_explicit_warning_and_confirmation(monkeypatc
 def test_incomplete_consent_does_not_leak_to_unreadable_packages_or_direct_transfers(monkeypatch):
     _ControlledThread.instances.clear()
     monkeypatch.setattr("ui.tabs.session_migration_tab.threading.Thread", _ControlledThread)
-    def inspect(path):
+    def inspect(path, **options):
         if path == "unreadable":
             raise ValueError("no preview")
         return SimpleNamespace(
@@ -807,7 +810,7 @@ def test_import_preview_rejects_reentry_and_stale_confirmations(monkeypatch, cha
     tab._run_on_ui_thread = lambda callback: False if change == "dispatch_failed" else callback() or True
     versions = iter([1, 2] if change == "during_preview" else [1, 1, 2])
     tab._package_stamp = lambda _path: next(versions)
-    tab._package_preview = lambda _path: ("部分历史缺失", True)
+    tab._package_preview = lambda _path, **options: ("部分历史缺失", True)
     tab._import_package_to_endpoint = lambda *_args, **_kw: pytest.fail("unconfirmed package must not be imported")
     tab._confirm_package_import("first", "gpu")
     tab._confirm_package_import("second", "gpu")

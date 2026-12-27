@@ -6,7 +6,7 @@ import customtkinter as ctk
 
 from core.lazy_imports import LazyModule
 from ui.tabs.tab_visibility import is_active_tab
-from ui.theme import COLORS, bind_wraplength, button_style, combo_style, font, input_style, recent_user_scroll
+from ui.theme import COLORS, bind_wraplength, button_style, combo_style, font, input_style, scroll_idle_remaining_ms
 
 
 remote_proxy = LazyModule("core.remote_proxy")
@@ -398,19 +398,11 @@ class ProxyNodePicker(ctk.CTkFrame):
         elif self._selected_key and self._selected_key not in available_keys:
             self._selected_key = ""
         if not self._selected_key:
-            automatic_default = next(
-                (
-                    item
-                    for item in self._nodes
-                    if remote_proxy.proxy_subscription_node_auto_selectable(
-                        item,
-                        self._quality_results.get(self._node_key(item)),
-                    )
-                ),
-                None,
-            )
-            if automatic_default is not None:
-                self._selected_key = self._node_key(automatic_default)
+            # Screen the entire subscription only for an implicit first pick.
+            # A manually chosen node remains selectable even when excluded.
+            eligible = remote_proxy.automatic_ai_subscription_nodes(self._nodes, self._quality_results)
+            if eligible:
+                self._selected_key = self._node_key(eligible[0])
         if not self._nodes:
             self._selected_key = ""
         self._checked_keys.intersection_update(available_keys)
@@ -976,10 +968,11 @@ class ProxyNodePicker(ctk.CTkFrame):
             self._render_plan_pending = False
             self._update_summary_label(match_count=self._last_match_count, visible_count=self._last_visible_count)
             return
-        if recent_user_scroll(self, idle_ms=self.SCROLL_IDLE_RENDER_MS):
+        remaining = scroll_idle_remaining_ms(self, idle_ms=self.SCROLL_IDLE_RENDER_MS)
+        if remaining:
             try:
                 self._render_batch_after_id = self.after(
-                    self.RENDER_BATCH_DELAY_MS,
+                    remaining,
                     lambda: self._render_plan_batch(generation, render_plan, start_index),
                 )
             except Exception:

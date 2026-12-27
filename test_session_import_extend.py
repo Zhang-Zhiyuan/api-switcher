@@ -52,7 +52,6 @@ def test_extend_requires_consent_and_preserves_title_on_repeat(target, remap):
     (ORIGINAL, ORIGINAL + NEW, "other"),
     (ORIGINAL[:-1], ORIGINAL + NEW, "main"),
     (ORIGINAL, ORIGINAL + NEW[:-1], "main"),
-    (ORIGINAL, ORIGINAL + b"{invalid}\n", "main"),
     (ORIGINAL, ORIGINAL + ORIGINAL, "main"),
     (ORIGINAL.replace(b'"id"', b'"session_id"'), ORIGINAL.replace(b'"id"', b'"session_id"') + NEW, "main"),
 ])
@@ -63,6 +62,18 @@ def test_extension_conflicts_never_install_or_index(target, before, after, threa
     assert result.conflicting_codex_count == result.skipped_existing == 1
     assert result.extended_codex_count == result.session_count == result.file_count == 0
     assert target.read(MAIN) == before and target.read(INDEX) is None
+    if target.sftp:
+        assert not any(".tmp." in key for key in target.sftp.files)
+
+
+def test_malformed_tail_is_rejected_before_extension_or_index_repair(target):
+    target.write(MAIN, ORIGINAL)
+    _pack(target, ORIGINAL + b"{invalid}\n")
+    with pytest.raises(ValueError, match="末条记录"):
+        migration.inspect_package(target.package)
+    with pytest.raises(ValueError, match="末条记录"):
+        target.run(extend_codex=True)
+    assert target.read(MAIN) == ORIGINAL and target.read(INDEX) is None
     if target.sftp:
         assert not any(".tmp." in key for key in target.sftp.files)
 
@@ -149,13 +160,15 @@ def test_ui_extension_requires_current_consent(monkeypatch, ssh_name):
     tab._extend_codex_var = SimpleNamespace(get=lambda: consent)
     tab._import_preview_token = object()
     tab._show_import_confirmation("pkg", ssh_name, None, "preview", False, 1, tab._import_preview_token)
-    assert "已有文件将跳过" in actions[-1]["message"]
+    assert "已有文件将跳过" in actions[-1]["summary"]
+    assert actions[-1]["confirm_text"] == "导入会话"
     consent = True
     actions[-1]["on_confirm"]()
     assert alerts and not starts
     tab._import_preview_token = object()
     tab._show_import_confirmation("pkg", ssh_name, None, "preview", False, 1, tab._import_preview_token)
-    assert "已启用补齐" in actions[-1]["message"]
+    assert "已启用补齐" in actions[-1]["summary"]
+    assert actions[-1]["confirm_text"] == "导入并补齐"
     actions[-1]["on_confirm"]()
     assert starts[-1]["extend_codex"] is True
 

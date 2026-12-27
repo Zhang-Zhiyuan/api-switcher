@@ -176,7 +176,7 @@ def test_compact_overview_fits_dpi_and_keeps_actions_reachable(tk_root, simple_o
             assert widget.winfo_viewable()
             assert widget.winfo_rootx() >= viewport.winfo_rootx() - 2
             assert widget.winfo_rootx() + widget.winfo_width() <= viewport.winfo_rootx() + viewport.winfo_width() + 2
-        folder = Path(__file__).resolve().parent / "dist" / "routing-access-ui"
+        folder = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
         folder.mkdir(parents=True, exist_ok=True)
         from tools.ui_visual_audit import capture_window_image
         capture_window_image(window).save(folder / f"overview-simple-{int(scale * 100)}.png")

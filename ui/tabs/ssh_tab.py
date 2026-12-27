@@ -4918,6 +4918,7 @@ class SSHTab(ctk.CTkScrollableFrame):
             "范围已在启动时锁定，后续筛选或勾选变化不会影响本次任务..."
         )
         candidate_nodes = tuple(candidates)
+        subscription_nodes = tuple(self._proxy_subscription_nodes)
         existing_quality_results = dict(self._proxy_quality_results)
         existing_latency_results = dict(self._proxy_latency_results)
         profile_id = self._current_proxy_subscription_profile_id()
@@ -4958,15 +4959,11 @@ class SSHTab(ctk.CTkScrollableFrame):
                     existing_quality_results,
                     completed_results,
                 )
-                selection_results = {
-                    key: merged_results[key]
-                    for key in completed_results
-                    if key in merged_results
-                }
                 best = remote_proxy.best_proxy_subscription_node_for_ai_proxy(
-                    candidate_nodes,
-                    selection_results,
+                    subscription_nodes,
+                    merged_results,
                     existing_latency_results,
+                    completed_results.keys() & {remote_proxy.proxy_subscription_node_key(n) for n in candidate_nodes},
                 )
                 save_error = ""
                 try:

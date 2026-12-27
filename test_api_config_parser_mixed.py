@@ -109,6 +109,16 @@ def test_malformed_or_conflicting_provider_reference_does_not_become_the_key(ref
         parse_api_config_text(json.dumps(data), "codex")
 
 
+@pytest.mark.parametrize("client, prefix", [("claude", "ANTHROPIC"), ("codex", "OPENAI")])
+def test_single_gateway_cannot_silently_select_between_different_keys(client, prefix):
+    text = (f"{prefix}_BASE_URL=https://gateway.invalid\n"
+            f"{prefix}_API_KEY=synthetic-one\n{prefix}_AUTH_TOKEN=synthetic-two")
+    with pytest.raises(ValueError, match="密钥") as error:
+        parse_api_config_text(text, client)
+    assert "synthetic-" not in str(error.value)
+    assert parse_api_config_text(text.replace("-two", "-one"), client).token == "synthetic-one"
+
+
 def test_invalid_complete_alias_cannot_fall_back_to_the_partial_endpoint():
     with pytest.raises(ValueError):
         parse_api_config_text(

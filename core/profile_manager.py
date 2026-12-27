@@ -1656,7 +1656,29 @@ def _account_stable_identity_candidates_from_json(data: dict, fallback_prefix: s
     return set(_account_identity_parts(data, fallback_prefix)["stable_candidates"])
 
 
-def _account_snapshot_identity_conflict(saved: dict, current: dict) -> bool:
+_CODEX_WORKSPACE_CONFLICT = "Codex 登录凭据中的工作区标识不一致，请在源端重新登录目标工作区后再导出。"
+
+
+def _codex_workspace_ids(auth: dict) -> set[str]:
+    """Extract workspace hints only, never user IDs or organization memberships."""
+    from core.auth_parser import codex_token_claims
+
+    tokens = auth.get("tokens")
+    if not isinstance(tokens, dict):
+        return set()
+    values = [tokens.get(key) for key in ("account_id", "accountId", "chatgpt_account_id")]
+    for key in ("id_token", "idToken", "access_token", "accessToken"):
+        claims = codex_token_claims(tokens.get(key))
+        values.append(claims.get("chatgpt_account_id"))
+        namespace = claims.get("https://api.openai.com/auth")
+        if isinstance(namespace, dict):
+            values.append(namespace.get("chatgpt_account_id"))
+    return {item.strip() for item in values if isinstance(item, str) and item.strip()}
+
+
+def _account_snapshot_identity_conflict(
+    saved: dict, current: dict, *, check_codex_workspaces: bool = False,
+) -> bool:
     """Explicit account/workspace IDs outrank a shared email or display name.
 
     Tokens rotate independently of these IDs. Keep subjects separate from user
@@ -1683,23 +1705,41 @@ def _account_snapshot_identity_conflict(saved: dict, current: dict) -> bool:
                         group.add(value.strip())
         return groups
 
-    return any(left and right and left.isdisjoint(right)
-               for left, right in zip(identifiers(saved), identifiers(current)))
+    left_ids, right_ids = identifiers(saved), identifiers(current)
+    if any(left and right and left.isdisjoint(right) for left, right in zip(left_ids, right_ids)):
+        return True
+    # A stale JWT from A can make a file explicitly targeting B look like
+    # {A, B}. A non-empty intersection is not enough to select a rotation.
+    # An exact copy can still be preserved in place before switching away.
+    if len(left_ids[0] | right_ids[0]) > 1 and saved != current:
+        if len(_codex_workspace_ids(saved) | _codex_workspace_ids(current)) > 1:
+            return True
+    if not check_codex_workspaces or bool(left_ids[0]) == bool(right_ids[0]):
+        return False
+
+    # A legacy rotation without an account ID may match both A and B by
+    # email/subject. Never use that rotation to replace a named workspace
+    # (or vice versa) when another saved workspace also fits it.
+    explicit, sparse = (saved, current) if left_ids[0] else (current, saved)
+    for profile in list_codex_account_profiles():
+        other = get_codex_account_auth(profile)
+        if (isinstance(other, dict) and _account_snapshot_identity_conflict(explicit, other)
+                and _account_snapshots_match(sparse, other, "codex-login")):
+            return True
+    return False
 
 
-def _account_snapshots_match(saved: dict, current: dict, fallback_prefix: str = "official-login") -> bool:
+def _account_snapshots_match(
+    saved: dict, current: dict, fallback_prefix: str = "official-login", *, check_codex_workspaces: bool = False,
+) -> bool:
     if not isinstance(saved, dict) or not saved or not isinstance(current, dict) or not current:
         return False
-    if _account_snapshot_identity_conflict(saved, current):
-        return False
-
     saved_parts = _account_identity_parts(saved, fallback_prefix)
     current_parts = _account_identity_parts(current, fallback_prefix)
-    saved_stable = set(saved_parts["stable_candidates"])
-    current_stable = set(current_parts["stable_candidates"])
-    if saved_stable and current_stable:
-        return bool(saved_stable & current_stable)
-    return bool(set(saved_parts["candidates"]) & set(current_parts["candidates"]))
+    key = "stable_candidates" if saved_parts["stable_candidates"] and current_parts["stable_candidates"] else "candidates"
+    return bool(set(saved_parts[key]) & set(current_parts[key])) and not _account_snapshot_identity_conflict(
+        saved, current, check_codex_workspaces=check_codex_workspaces,
+    )
 
 
 def _account_import_name(prefix: str, identity: str, existing: set[str]) -> str:
@@ -1713,8 +1753,7 @@ def _codex_auth_identity_from_auth(auth: dict) -> str:
         api_key = auth.get("OPENAI_API_KEY")
         return f"key-{_short_fingerprint(api_key)}" if api_key else "api-key"
 
-    tokens = auth.get("tokens", {})
-    return "official-login" if isinstance(tokens, dict) and tokens else "no-api-key"
+    return "official-login" if _codex_official_auth_available(auth) else "no-api-key"
 
 
 def describe_codex_profile_identity(profile: CodexProfile) -> str:
@@ -1964,7 +2003,9 @@ def get_codex_runtime_summary() -> dict:
     from core.auth_parser import read_codex_auth
 
     config = read_codex_config()
-    auth = read_codex_auth()
+    # The file can be left behind after moving to an OS credential store.
+    store = _codex_credentials_store(config)
+    auth = read_codex_auth() if store == "file" else {}
     current_name = None
     if config or auth:
         for profile in list_switchable_codex_profiles():
@@ -1977,8 +2018,8 @@ def get_codex_runtime_summary() -> dict:
         "stored_active": get_active_codex_name(),
         "provider": config.get("model_provider", "openai") if config else "openai",
         "model": config.get("model", "gpt-5.5") if config else "gpt-5.5",
-        "auth_mode": _codex_auth_mode(auth),
-        "auth_identity": _codex_auth_identity_from_auth(auth),
+        "auth_mode": _codex_auth_mode(auth) if store == "file" else store,
+        "auth_identity": _codex_auth_identity_from_auth(auth) if store == "file" else "无法静态确认",
         "has_config": bool(config),
         "has_auth": bool(auth),
     }
@@ -2238,11 +2279,39 @@ def _validate_codex_account_auth(auth: object) -> tuple[bool, str]:
         return ok, reason
     if not _codex_official_auth_available(auth):
         return False, "Codex 账号快照里没有可用 ChatGPT 登录 token"
+    if len(_codex_workspace_ids(auth)) > 1:
+        return False, _CODEX_WORKSPACE_CONFLICT
     return True, "本地快照可读取，服务端有效性未验证"
 
 
+def _codex_login_hint(auth: dict) -> str:
+    """Report transfer compatibility and local expiry without trying to refresh."""
+    from core.account_transfer import _clean_credentials, _login_warnings
+
+    try:
+        clean = _clean_credentials("codex", auth)
+    except ValueError as exc:
+        # The transfer validator reports fixed field names, never token values.
+        return str(exc).split("。", 1)[0]
+    if _login_warnings("codex", clean):
+        return "访问令牌已过期，需由 Codex 续期。若续期失败，请重新登录"
+    return ""
+
+
+def codex_account_snapshot_check(profile: CodexAccountProfile) -> tuple[str, str]:
+    auth = get_codex_account_auth(profile)
+    ok, reason = _validate_codex_account_auth(auth)
+    if not ok:
+        return "error", reason
+    # A legacy snapshot may still be usable locally, or have a fresher
+    # same-account copy. Don't silently disable those recovery paths.
+    hint = _codex_login_hint(auth)
+    return ("warning", hint) if hint else ("ok", reason)
+
+
 def validate_codex_account_snapshot(profile: CodexAccountProfile) -> tuple[bool, str]:
-    return _validate_codex_account_auth(get_codex_account_auth(profile))
+    status, reason = codex_account_snapshot_check(profile)
+    return status != "error", reason
 
 
 def load_codex_account_auth(profile: CodexAccountProfile) -> dict:
@@ -2296,7 +2365,7 @@ def _codex_account_identity_candidates(auth: dict) -> set[str]:
 def _codex_account_matches_auth(profile: CodexAccountProfile, auth: dict) -> bool:
     saved = get_codex_account_auth(profile)
     if isinstance(saved, dict) and saved:
-        return _account_snapshots_match(saved, auth, "codex-login")
+        return _account_snapshots_match(saved, auth, "codex-login", check_codex_workspaces=True)
 
     identity = _codex_account_identity_from_auth(auth)
     if profile.identity == identity:
@@ -2359,8 +2428,39 @@ def _require_exportable_codex_file_credentials(config: dict) -> None:
     )
 
 
+def _codex_snapshot_retention_reason(
+    saved: dict | None, incoming: dict | None, *, require_complete_saved: bool = False,
+) -> str:
+    """Compare same-account snapshots without letting partial logins win on age.
+
+    Legacy snapshots can lack fields required by modern Codex. Keep their
+    existing rotation ordering when neither snapshot passes transfer validation.
+    Callers must check that both snapshots belong to the same workspace.
+    """
+    from core.account_transfer import _clean_credentials
+    from core.auth_parser import codex_auth_is_newer
+
+    if not isinstance(saved, dict) or not isinstance(incoming, dict):
+        return ""
+
+    def complete(auth: dict) -> bool:
+        try:
+            _clean_credentials("codex", auth)
+        except ValueError:
+            return False
+        return True
+
+    saved_complete = complete(saved)
+    if require_complete_saved and not saved_complete:
+        return ""
+    if saved_complete != complete(incoming):
+        return "incomplete" if saved_complete else ""
+    return "older" if codex_auth_is_newer(saved, incoming) else ""
+
+
 def _save_current_codex_account_auth(auth: dict) -> CodexAccountProfile:
     """Persist already-validated Codex auth as a refreshed snapshot."""
+    raw_auth = auth
     auth = _normalize_codex_official_auth(auth)
 
     identity = _codex_account_identity_from_auth(auth)
@@ -2368,12 +2468,11 @@ def _save_current_codex_account_auth(auth: dict) -> CodexAccountProfile:
     name = _pick_codex_account_import_name(identity, preferred_name, auth)
     existing = next((profile for profile in list_codex_account_profiles() if profile.name == name), None)
     if existing is not None:
-        from core.auth_parser import codex_auth_is_newer
-
         saved = get_codex_account_auth(existing)
-        if isinstance(saved, dict) and _account_snapshots_match(saved, auth, "codex-login") and codex_auth_is_newer(saved, auth):
-            # A stale file restored by another tool must not destroy the newer
-            # refresh token we already saved for this account.
+        if (isinstance(saved, dict) and _account_snapshots_match(saved, auth, "codex-login")
+                and _codex_snapshot_retention_reason(saved, raw_auth)):
+            # A stale or partial file must not destroy a complete imported
+            # login when the user first activates that snapshot.
             return existing
     ref = f"codex-account:{name}:auth_json"
     profile = CodexAccountProfile(
@@ -2396,6 +2495,8 @@ def import_current_codex_account() -> CodexAccountProfile | None:
     auth = read_codex_auth()
     if not _codex_official_auth_available(auth):
         return None
+    if len(_codex_workspace_ids(auth)) > 1:
+        raise ValueError(_CODEX_WORKSPACE_CONFLICT)
     return _save_current_codex_account_auth(auth)
 
 
@@ -2449,10 +2550,8 @@ def refresh_codex_account_snapshot_if_current(name: str) -> bool:
     ok, _reason = _validate_codex_account_auth(auth)
     if not ok or not _codex_account_matches_auth(target, auth):
         return False
-    from core.auth_parser import codex_auth_is_newer
-
     saved = get_codex_account_auth(target)
-    if isinstance(saved, dict) and codex_auth_is_newer(saved, auth):
+    if _codex_snapshot_retention_reason(saved, auth):
         return False
     refreshed = copy.copy(target)
     refreshed.identity = _codex_account_identity_from_auth(auth)
@@ -2498,7 +2597,7 @@ def get_codex_account_runtime_summary() -> dict:
     credentials_store = _codex_credentials_store(config)
     auth = read_codex_auth() if credentials_store == "file" else {}
     has_official_auth = _codex_official_auth_available(auth)
-    override_active = _codex_account_override_active(config, auth)
+    override_active = config.get("model_provider", "openai") != "openai" or _codex_auth_mode(auth) == "api_key"
     identity = _codex_account_identity_from_auth(auth) if has_official_auth else "no-login"
     profile_name = None
     if has_official_auth and not override_active:
@@ -2516,6 +2615,7 @@ def get_codex_account_runtime_summary() -> dict:
         "identity": identity,
         "has_auth": bool(auth),
         "has_official_auth": has_official_auth,
+        "login_hint": _codex_login_hint(auth) if has_official_auth else "",
         "api_override_active": override_active,
         "credentials_store": credentials_store,
     }

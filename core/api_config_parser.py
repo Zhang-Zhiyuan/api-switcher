@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
 from core.env_validation import validate_codex_env_key
+from core.parser import CLAUDE_MODEL_ENV_KEYS, claude_model_from_settings
 from core.url_validation import normalize_claude_base_url, validate_api_base_url
 
 
@@ -107,7 +108,11 @@ _URL_KEYS = {
 _CLAUDE_MODEL_KEYS = ("ANTHROPIC_MODEL", "CLAUDE_CODE_MODEL", "CLAUDE_MODEL")
 _CODEX_MODEL_KEYS = ("OPENAI_MODEL", "CODEX_MODEL")
 _GENERIC_MODEL_KEYS = ("DEFAULT_MODEL", "MODEL")
-_MODEL_KEYS = _CLAUDE_MODEL_KEYS + _CODEX_MODEL_KEYS + _GENERIC_MODEL_KEYS
+# Alias targets and the subagent model are not a generic primary MODEL.
+_MODEL_KEYS = (
+    *_CLAUDE_MODEL_KEYS, *_CODEX_MODEL_KEYS, *_GENERIC_MODEL_KEYS,
+    *CLAUDE_MODEL_ENV_KEYS, "ANTHROPIC_DEFAULT_MODEL",
+)
 _CLAUDE_TOKEN_KEYS = (
     "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_AUTH_TOKEN", "ANTHROPIC_API_KEY",
     "CLAUDE_API_KEY", "API_KEY", "APIKEY", "API_TOKEN", "AUTH_TOKEN",
@@ -1091,6 +1096,8 @@ def _scope_client_aliases(values: dict[str, str], target: str) -> dict[str, str]
     chosen = complete[0]
     if len({url for key, url in urls.items() if key.startswith(chosen)}) > 1:
         raise ValueError("检测到同一客户端的多个 API 地址，请只复制目标配置")
+    if len({_clean_value(value) for key, value in tokens.items() if key.startswith(chosen)}) > 1:
+        raise ValueError("同一客户端有多个不同的密钥，请只保留要使用的那一个")
     if any(not _normalize_url(url, profile_type=target, inferred=False)
            for key, url in urls.items() if key.startswith(chosen)):
         raise ValueError("所选配置的 API 地址无效，请只复制目标配置")
@@ -1201,6 +1208,10 @@ def parse_api_config_text(text: str, profile_type: str | None = None) -> ParsedA
 
     model_keys = _CLAUDE_MODEL_KEYS if target_type == "claude" else _CODEX_MODEL_KEYS
     model, model_key = _pick_value(values, model_keys + _GENERIC_MODEL_KEYS)
+    if target_type == "claude":
+        model = claude_model_from_settings({"model": model, "env": values})
+        if model and not model_key:
+            model_key = "ANTHROPIC_DEFAULT_MODEL"
     provider_id = _provider_for_url(normalized_candidate)
     if provider_id == "custom":
         provider_id = _provider_for_keys({token_key})

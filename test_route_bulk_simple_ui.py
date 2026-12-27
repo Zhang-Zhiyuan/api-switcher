@@ -116,7 +116,7 @@ def test_compact_bulk_route_choice_screenshots(bulk, tk_root, scale):
         assert dialog._apply_button.winfo_rooty() + dialog._apply_button.winfo_height() <= dialog.winfo_rooty() + dialog.winfo_height()
         viewport = dialog._body._parent_canvas
         assert viewport.winfo_height() > 100
-        folder = Path(__file__).resolve().parent / "dist" / "proxy-simple-workflow-v2470"
+        folder = Path(__file__).resolve().parent / "build" / "ui-tests" / Path(__file__).stem
         folder.mkdir(parents=True, exist_ok=True)
         capture_window_image(dialog, onscreen=True).save(folder / f"bulk-{int(scale * 100)}.png")
         assert not bulk.applied
