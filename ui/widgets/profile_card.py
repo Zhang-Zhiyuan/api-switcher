@@ -8,7 +8,11 @@ def _profile_card_action_columns(width: int, item_count: int) -> int:
 
     count = max(1, int(item_count))
     available = max(1, int(width))
-    if available >= 420:
+    if count == 6 and available >= 575:
+        columns = 6
+    elif count == 6 and available >= 280:
+        columns = 3
+    elif available >= 420:
         columns = 5
     elif available >= 280:
         columns = 3
@@ -83,7 +87,7 @@ class ProfileCard(ctk.CTkFrame):
 
     def __init__(self, master, name: str, info_lines: list[str], is_active: bool = False,
                  active_label: str = "当前运行", switch_label: str = "切换", on_switch=None, on_test=None,
-                 on_edit=None, on_clone=None, on_delete=None, on_export=None, **kwargs):
+                 on_edit=None, on_clone=None, on_delete=None, on_export=None, on_tool=None, **kwargs):
         border_color = kwargs.pop("border_color", COLORS["success"] if is_active else COLORS["border_soft"])
         frame_kwargs = card_frame_kwargs(border_color)
         if is_active:
@@ -97,6 +101,7 @@ class ProfileCard(ctk.CTkFrame):
         self._on_clone = on_clone
         self._on_delete = on_delete
         self._on_export = on_export
+        self._on_tool = on_tool
         self._name = name
         self._is_active = is_active
         self._inactive_color = kwargs.get("fg_color", COLORS["surface"])
@@ -184,6 +189,8 @@ class ProfileCard(ctk.CTkFrame):
 
         if self._on_export:
             actions.append(("export", "导出登录", 86, "secondary"))
+        if self._on_tool:
+            actions.append(("tool", "用于其他工具", 94, "secondary"))
 
         if self._on_delete:
             actions.append(("delete", "删除", 58, "danger"))
@@ -252,12 +259,13 @@ class ProfileCard(ctk.CTkFrame):
 
     def update_content(self, name, info_lines, is_active=False, active_label="当前运行", switch_label="切换",
                        on_switch=None, on_test=None, on_edit=None, on_clone=None, on_delete=None, on_export=None,
-                       border_color=None):
+                       border_color=None, on_tool=None):
         """Refresh a card in place; a summary edit must not unmap the list."""
         self._name = name
         self._is_active = is_active
         for action, callback in (("switch", on_switch), ("test", on_test), ("edit", on_edit),
-                                 ("clone", on_clone), ("delete", on_delete), ("export", on_export)):
+                                 ("clone", on_clone), ("delete", on_delete), ("export", on_export),
+                                 ("tool", on_tool)):
             setattr(self, f"_on_{action}", callback)
         configure_if_changed(self, border_color=border_color or (COLORS["success"] if is_active else COLORS["border_soft"]),
                              fg_color=COLORS["surface_alt"] if is_active else self._inactive_color)

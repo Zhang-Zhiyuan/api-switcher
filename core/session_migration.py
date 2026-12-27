@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from core.atomic_io import replace_with_retry, temp_path_for
-from core import codex_history, profile_manager, remote_config
+from core import codex_history, profile_manager, remote_config, session_archives, session_clients
 from core.ssh_manager import ssh_manager
 
 
@@ -150,6 +150,11 @@ class SessionImportResult:
     conflicting_worker_count: int = 0
     unchanged_codex_count: int = 0
     archived_codex_count: int = 0
+    archive_count: int = 0
+    archive_path: str = ""
+    revision_count: int = 0
+    identical_archive_count: int = 0
+    existing_client_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -167,6 +172,9 @@ class SessionPackageSummary:
     invalid_group_count: int = 0
     archived_codex_count: int = 0
     existing_codex_count: int = 0
+    revision_count: int = 0
+    identical_archive_count: int = 0
+    existing_client_count: int = 0
 
 
 def default_claude_home() -> Path:
@@ -249,12 +257,28 @@ def list_sessions(
     ssh_name: str | None = None,
     *,
     include_codex_auxiliary: bool = False,
+    client_homes: dict[str, Path] | None = None,
 ) -> list[SessionRecord]:
     """Return conversations newest first, with Codex worker rollouts folded by default."""
+    provider = (provider or "all").lower()
     if ssh_name:
         return list_remote_sessions(ssh_name, provider, include_codex_auxiliary=include_codex_auxiliary)
 
-    provider = (provider or "all").lower()
+    if provider in session_clients.LOCAL:
+        result = session_clients.discover((provider,), client_homes)
+    else:
+        records = _list_core_sessions(provider, claude_home, codex_home, include_codex_auxiliary)
+        # An explicit pair of sandbox roots must not pull in the user's other clients.
+        if provider != "all" or (client_homes is None and (claude_home or codex_home)):
+            return records
+        providers = tuple(key for key in session_clients.LOCAL if client_homes is None or key in client_homes)
+        result = session_clients.discover(providers, client_homes)
+        result.extend(records)
+    result.sort(key=lambda item: item.updated_at or item.created_at, reverse=True)
+    return result
+
+
+def _list_core_sessions(provider, claude_home, codex_home, include_codex_auxiliary):
     claude_home = claude_home or default_claude_home()
     codex_home = codex_home or default_codex_home()
     cache_key = _local_session_cache_key(provider, claude_home, codex_home)
@@ -296,6 +320,8 @@ def list_remote_sessions(
 ) -> list[SessionRecord]:
     """Return Claude Code and/or Codex sessions from an SSH server."""
     provider = (provider or "all").lower()
+    if provider in session_clients.LOCAL:
+        raise ValueError("该工具目前仅支持本机迁移包，请在源电脑导出。")
     profile, client = _connect_ssh(ssh_name)
     claude_home, codex_home = _remote_session_homes(client, profile, {provider})
 
@@ -840,6 +866,7 @@ def export_sessions(
     content_mode: str = CONTENT_MODE_FULL,
     *,
     codex_groups: dict[str, tuple[str, ...]] | None = None,
+    client_homes: dict[str, Path] | None = None,
 ) -> SessionExportResult:
     """Export selected sessions to a portable .asxsession zip package."""
     content_mode = _normalize_content_mode(content_mode)
@@ -851,12 +878,22 @@ def export_sessions(
     codex_home = codex_home or default_codex_home()
     output_path = Path(output_path)
     _validate_local_export_path(output_path, claude_home, codex_home)
+    session_clients.validate_output(output_path.expanduser().resolve(strict=False), client_homes)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    extra = {key for key in keys if key.partition(":")[0] in session_clients.LOCAL}
     selected, skipped_keys, history_lookup = _export_selection(
-        keys, codex_home, codex_groups,
+        keys - extra, codex_home, codex_groups,
         lambda: list_sessions("all", claude_home=claude_home, codex_home=codex_home),
     )
+    if extra:
+        providers = sorted({key.partition(":")[0] for key in extra})
+        found = [item for item in session_clients.discover(providers, client_homes) if item.key in extra]
+        if len(found) != len(extra) or {item.key for item in found} != extra:
+            raise SessionSourceChangedError("会话已移动、重复或暂时不可读，请刷新后重新选择。")
+        selected.extend(found)
+        if extra == keys:
+            content_mode = CONTENT_MODE_FULL
     if not selected:
         raise ValueError("没有找到可导出的会话")
 
@@ -872,6 +909,27 @@ def export_sessions(
     try:
         with _ExportBundle(tmp_output, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
             for index, record in enumerate(selected):
+                if record.provider in session_clients.LOCAL:
+                    snapshots.append((record.source_path, _export_source_stamp(record.source_path.lstat())))
+                    if record.provider == "kimi":
+                        wire = record.source_path.with_name("wire.jsonl")
+                        if wire.exists():
+                            snapshots.append((wire, _export_source_stamp(wire.lstat())))
+                    data = session_clients.payload(record, client_homes)
+                    relative = session_clients.package_path(record.provider, record.key)
+                    if len(data) > _package_file_limit(record.provider, relative, total_bytes, main=True):
+                        raise ValueError("会话超过迁移包大小限制，请分批导出。")
+                    member = f"files/{index}/{relative}"
+                    entry = record.to_manifest()
+                    entry.update(source_path="", relative_path=relative, size_bytes=len(data), files=[
+                        {"relative_path": relative, "archive_path": member, "size": len(data), "main": True},
+                    ])
+                    bundle.writestr(member, data)
+                    manifest_entries.append(entry)
+                    total_bytes += len(data)
+                    file_count += 1
+                    del data
+                    continue
                 home = _provider_home(record.provider, claude_home, codex_home)
                 segments = {r.relative_path: r for r in (record, *record.codex_auxiliary) if r.provider == "codex"}
                 entry = record.to_manifest()
@@ -1046,8 +1104,11 @@ def export_remote_sessions(
 
     output_path = Path(output_path)
     _validate_local_export_path(output_path, default_claude_home(), default_codex_home())
-    profile, client = _connect_ssh(ssh_name)
+    session_clients.validate_output(output_path.expanduser().resolve(strict=False), None)
     provider = (provider or "all").lower()
+    if provider in session_clients.LOCAL:
+        raise ValueError("该工具仅支持本机导出迁移包。")
+    profile, client = _connect_ssh(ssh_name)
     if provider == "all":
         for kind in ("claude", "codex"):
             if all(key.startswith(f"ssh:{ssh_name}:{kind}:") for key in keys):
@@ -1495,6 +1556,9 @@ def _package_plan(bundle, manifest, *, remap=False, remote=False):
     mapped = set()
     for session, entries in _package_conversations(bundle, manifest):
         entries = entries or []
+        local_only = isinstance(session, dict) and str(session.get("provider")).lower() in session_clients.LOCAL
+        if local_only and remote:
+            raise ValueError("该包包含仅支持本机的工具。请在目标电脑本机导入，SSH 仅支持 Claude Code 和 Codex CLI。")
         mains = [
             pair for pair in entries if pair[0] is session and isinstance(pair[1], dict)
             and pair[1].get("main") is True
@@ -1502,6 +1566,8 @@ def _package_plan(bundle, manifest, *, remap=False, remote=False):
         checked = []
         size = 0
         try:
+            if local_only and len(entries) != 1:
+                raise ValueError("该工具每条会话应只有一个数据文件")
             if len(mains) != 1 or mains[0][1].get("relative_path") != session.get("relative_path"):
                 raise ValueError("主会话条目缺失或不唯一")
             for owner, entry in entries:
@@ -1511,6 +1577,8 @@ def _package_plan(bundle, manifest, *, remap=False, remote=False):
                 size += bundle.budget_size(info)
                 checked.append((entry, bundle.bundle.getinfo(info.filename)))
         except ValueError:
+            if local_only:
+                raise
             plan.invalid_groups += 1
             plan.invalid_entries += max(1, len(entries))
             continue
@@ -1539,6 +1607,7 @@ def _prepared_package(input_path, recover_incomplete, *, remap=False, remote=Fal
     with _open_session_package(input_path) as original, tempfile.TemporaryDirectory(prefix="asx-history-") as tmp:
         manifest = _read_manifest(original)
         bundle = _PreparedBundle(original)
+        bundle.staging = Path(tmp)
         remaining = MAX_PACKAGE_TOTAL_BYTES
         for number, (info, history, limit) in enumerate(_package_histories(original, manifest, bundle.links)):
             if history.missing:
@@ -1787,6 +1856,112 @@ def _extension_workers(bundle, session, entries):
     return workers
 
 
+def _check_client_support(base, dest, content, shared):
+    """Reuse only identical orphaned support files and matching project markers."""
+    info = _validate_local_source_file(dest, base)
+    with _open_validated_local_source(dest, base, info) as fp:
+        if shared:
+            from core.session_google import _normalized
+            existing = fp.read(16385).decode("utf-8-sig").strip()
+            if _normalized(existing) != content.decode():
+                raise ValueError("Gemini 项目归属已改变，请刷新后重试。")
+        elif info.st_size != len(content) or fp.read(len(content) + 1) != content:
+            raise ValueError("目标已有不同的会话附属文件，请核对后再导入。")
+
+
+def _client_import_plan(bundle, plan, project, homes, *, stage=False):
+    """Validate every client before any writes. Stage one logical conversation at a time."""
+    prepared = {}
+    mapped = {}
+    checked_kimi = False
+    total = plan.total_bytes
+    for session, entries in plan.conversations:
+        provider = str(session["provider"]).lower()
+        if provider not in session_clients.LOCAL:
+            continue
+        info = bundle.getinfo(entries[0][1]["archive_path"])
+        with bundle.open(info) as source:
+            base, files = session_clients.restore_files(
+                provider, session.get("session_id"), source.read(), project, homes,
+            )
+        total += max(0, sum(map(len, files.values())) - info.file_size)
+        if total > MAX_PACKAGE_TOTAL_BYTES:
+            raise ValueError("展开后的会话超过迁移包大小限制，请分批导入。")
+        disposition = "native"
+        if provider in session_clients.ARCHIVE:
+            files, disposition = session_archives.plan(base, provider, files)
+        elif provider == "kimi" and project and not checked_kimi:
+            from core.session_transcripts import register_kimi_project
+            register_kimi_project(base, project, preview=True)
+            checked_kimi = True
+        group = []
+        for index, (name, content) in enumerate(files.items()):
+            destination = _safe_destination(base, name)
+            shared = provider == "gemini" and destination.name == ".project_root"
+            if destination in mapped:
+                if not shared or mapped[destination] != content:
+                    raise ValueError("多条会话指向同一文件，请分开导入。")
+            mapped[destination] = content if shared else None
+            existing = _validate_local_import_destination(base, destination)
+            if index == 0:
+                main_exists = existing
+                if existing and disposition == "native":
+                    disposition = "existing"
+            elif existing and not main_exists:
+                _check_client_support(base, destination, content, shared)
+            if stage:
+                path = bundle.staging / f"client-{len(prepared)}-{len(group)}"
+                path.write_bytes(content)
+                group.append((destination, path, shared))
+        prepared[id(session)] = base, group, disposition
+        del files
+    return prepared
+
+
+def _restore_client_group(base, group, disposition, *, kimi_project=""):
+    """Never replace an active transcript. Publish the main file last."""
+    pending = []
+    if kimi_project:
+        from core.session_transcripts import register_kimi_project
+    for index, (dest, path, shared) in enumerate(group):
+        existing = _validate_local_import_destination(base, dest)
+        if disposition == "identical":
+            if not existing:
+                raise ValueError("导入期间原归档已移动，请重新导入。")
+            _check_client_support(base, dest, path.read_bytes(), False)
+            continue
+        if existing:
+            if disposition in {"new", "revision"}:
+                raise ValueError("导入期间出现新的同名归档，请重新导入。")
+            if index == 0:
+                if kimi_project:
+                    register_kimi_project(base, kimi_project)
+                return 0, 0
+            _check_client_support(base, dest, path.read_bytes(), shared)
+            continue
+        pending.append((dest, path))
+    created = []
+    amount = 0
+    try:
+        for dest, path in reversed(pending):
+            content = path.read_bytes()
+            if not _write_local_bytes_atomic(dest, content, root=base, overwrite=False):
+                raise FileExistsError("导入期间会话文件已出现，请重试。")
+            created.append((dest, _export_source_stamp(dest.lstat())))
+            amount += len(content)
+        if kimi_project:
+            register_kimi_project(base, kimi_project)
+    except Exception:
+        for dest, stamp in reversed(created):
+            try:
+                if _export_source_stamp(_validate_local_source_file(dest, base)) == stamp:
+                    dest.unlink()
+            except (OSError, ValueError):
+                pass
+        raise
+    return len(created), amount
+
+
 def import_sessions(
     input_path: str | Path,
     claude_home: Path | None = None,
@@ -1796,8 +1971,9 @@ def import_sessions(
     *,
     recover_incomplete: bool = False,
     extend_codex: bool = False,
+    client_homes: dict[str, Path] | None = None,
 ) -> SessionImportResult:
-    """Import a .asxsession package into local Claude/Codex session folders."""
+    """Restore native sessions or publish individual files in the local archive."""
     if extend_codex and overwrite:
         raise ValueError("补齐 Codex 对话不能与强制覆盖同时使用")
     extended = conflicts = 0
@@ -1815,10 +1991,32 @@ def import_sessions(
 
     recovered = set()
     target_rollouts = _CodexRollouts(codex_home, None)
+    archive_count = revision_count = identical_archives = existing_clients = 0
+    kimi_target = target_project_text
     with _prepared_package(input_path, recover_incomplete, remap=bool(target_project_text)) as (bundle, plan):
+        clients = _client_import_plan(bundle, plan, target_project_text, client_homes, stage=True)
         skipped_invalid = plan.invalid_entries
         for session, file_entries in plan.conversations:
             provider = str(session.get("provider") or "").lower()
+            if provider in session_clients.LOCAL:
+                source_bytes += bundle.getinfo(file_entries[0][1]["archive_path"]).file_size
+                base, group, disposition = clients[id(session)]
+                count, amount = _restore_client_group(
+                    base, group, disposition, kimi_project=kimi_target if provider == "kimi" else "",
+                )
+                if provider == "kimi":
+                    kimi_target = ""
+                if count:
+                    file_count += count
+                    imported_bytes += amount
+                    imported_sessions.add(session["relative_path"])
+                    archive_count += int(provider in session_clients.ARCHIVE)
+                    revision_count += int(disposition == "revision")
+                else:
+                    skipped_existing += 1
+                    identical_archives += int(disposition == "identical")
+                    existing_clients += int(disposition in {"existing", "native"})
+                continue
             home = _provider_home(provider, claude_home, codex_home)
             imported_main = False
             if provider == "codex" and target_rollouts.has_archived_thread(bundle, file_entries):
@@ -1954,6 +2152,11 @@ def import_sessions(
         conflicting_worker_count=worker_conflicts,
         unchanged_codex_count=unchanged,
         archived_codex_count=archived,
+        archive_count=archive_count,
+        archive_path=str(session_clients.archive_root()) if archive_count else "",
+        revision_count=revision_count,
+        identical_archive_count=identical_archives,
+        existing_client_count=existing_clients,
     )
 
 
@@ -2184,6 +2387,7 @@ def _preview_codex_target(bundle, conversations, ssh_name):
 
 def inspect_package(
     input_path: str | Path, *, target_ssh_name: str | None = None, target_project_path: str | Path | None = None,
+    client_homes: dict[str, Path] | None = None,
 ) -> SessionPackageSummary:
     """Check a package. None skips the target check, an empty name selects the local client."""
     with _open_session_package(input_path) as original:
@@ -2196,6 +2400,10 @@ def inspect_package(
         plan = _package_plan(
             bundle, manifest, remap=bool(str(target_project_path or "").strip()), remote=bool(target_ssh_name),
         )
+        dispositions = []
+        if not target_ssh_name:
+            clients = _client_import_plan(bundle, plan, _normalize_project_path(target_project_path), client_homes)
+            dispositions = [status for _, _, status in clients.values()]
         existing, archived = _preview_codex_target(bundle, plan.conversations, target_ssh_name)
         incomplete_count = 0
         providers: dict[str, int] = {}
@@ -2212,6 +2420,9 @@ def inspect_package(
                 incomplete_count += 1
         return SessionPackageSummary(
             invalid_group_count=plan.invalid_groups,
+            revision_count=dispositions.count("revision"),
+            identical_archive_count=dispositions.count("identical"),
+            existing_client_count=dispositions.count("existing"),
             existing_codex_count=existing,
             archived_codex_count=archived,
             incomplete_codex_count=incomplete_count,
@@ -2590,6 +2801,8 @@ def _package_file_limit(provider: str, relative_path: str, current_total: int, *
     """Only a validated Codex session JSONL can use the entire package budget."""
     _validate_provider_session_path(provider, relative_path)
     limit = min(MAX_PACKAGE_FILE_BYTES, MAX_PACKAGE_TOTAL_BYTES - current_total)
+    if provider in session_clients.LOCAL:
+        return min(limit, MAX_REGULAR_PACKAGE_FILE_BYTES, session_clients.MAX_CLIENT_BYTES)
     if provider == "codex" and main and PurePosixPath(relative_path).suffix.lower() == ".jsonl":
         return limit
     return min(limit, MAX_REGULAR_PACKAGE_FILE_BYTES)
@@ -3724,6 +3937,8 @@ def _safe_destination(root: Path, relative_path: str) -> Path:
 def _validate_provider_session_path(provider: str, relative_path: str) -> None:
     """Restrict package writes to provider-owned session subtrees."""
     pure = _validated_portable_relative_path(relative_path)
+    if session_clients.valid_member(provider, relative_path):
+        return
     expected_root = {"claude": "projects", "codex": "sessions"}.get(provider)
     if (
         expected_root is None

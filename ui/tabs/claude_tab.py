@@ -578,6 +578,7 @@ class ClaudeTab(ProfileTabRendering, ctk.CTkScrollableFrame):
             name=profile.name, info_lines=info, is_active=is_active,
             active_label="当前 API",
             switch_label="切换 API",
+            on_tool=self._share_api,
             on_switch=self._switch_profile,
             on_test=self._test_profile,
             on_edit=self._edit_profile,
@@ -585,6 +586,10 @@ class ClaudeTab(ProfileTabRendering, ctk.CTkScrollableFrame):
             on_delete=self._delete_profile,
             border_color=COLORS["success"] if is_active else COLORS["border_soft"],
         )
+
+    def _share_api(self, name):
+        from ui.dialogs.tool_provider_dialog import share_api
+        share_api(self.winfo_toplevel(), "claude", name)
 
     def _create_profile_card(self, item):
         card = ProfileCard(self._cards_frame, **self._profile_card_options(item))
