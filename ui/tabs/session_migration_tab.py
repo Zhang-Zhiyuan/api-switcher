@@ -176,6 +176,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._codex_auxiliary_var = ctk.BooleanVar(value=False)
         self._compact_export_var = ctk.BooleanVar(value=False)
         self._compact_export_checkbox = None
+        self._extend_codex_var = ctk.BooleanVar(value=False)
+        self._extend_codex_checkbox = None
         self._session_operation_lock = threading.Lock()
         self._session_operation_in_progress = False
         self._session_critical_key = ""
@@ -229,7 +231,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             set_state(button)
         for name in ("_source_location_combo", "_target_location_combo", "_filter_combo"):
             set_state(getattr(self, name, None), "readonly")
-        for name in ("_compact_export_checkbox", "_select_visible_button", "_clear_selection_button"):
+        for name in ("_compact_export_checkbox", "_extend_codex_checkbox", "_select_visible_button", "_clear_selection_button"):
             set_state(getattr(self, name, None))
         set_state(
             getattr(self, "_codex_auxiliary_checkbox", None),
@@ -529,6 +531,21 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         )
         compact_description.pack(side="left", fill="x", expand=True)
         bind_wraplength(compact_row, compact_description, padding=128, min_width=180, max_width=760)
+
+        extend_row = ctk.CTkFrame(self, fg_color="transparent")
+        extend_row.pack(fill="x", padx=14, pady=(0, 10))
+        self._extend_codex_checkbox = ctk.CTkCheckBox(
+            extend_row, text="补齐已有 Codex 对话", variable=self._extend_codex_var,
+            text_color=COLORS["text"], font=font(12), checkbox_width=18, checkbox_height=18,
+        )
+        self._extend_codex_checkbox.pack(side="left", anchor="n", padx=(0, 8))
+        extend_description = ctk.CTkLabel(
+            extend_row,
+            text="同步主对话和子代理的新消息。仅补齐历史一致的记录，请先停止在目标端续聊。",
+            text_color=COLORS["muted"], font=font(12), anchor="w", justify="left",
+        )
+        extend_description.pack(side="left", fill="x", expand=True)
+        bind_wraplength(extend_row, extend_description, padding=189, min_width=160, max_width=760)
 
         self._cards_frame = ctk.CTkFrame(self, fg_color="transparent")
         self._cards_frame.pack(fill="both", expand=True, padx=14, pady=(0, 12))
@@ -1266,6 +1283,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                     f"{mode_label}会话迁移包已导出: {result.session_count} 个会话, "
                     f"{result.file_count} 个文件, 包大小 {session_migration.format_size(payload['package_size'])}"
                 )
+                if stamp := getattr(result, "last_event_at", ""):
+                    message += f"。主对话末条记录 {self._display_time(stamp)}"
                 if result.omitted_output_count:
                     message += (
                         f"，省略 {result.omitted_output_count} 段超大工具输出"
@@ -1358,10 +1377,21 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         info = Path(input_path).stat()
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
+    def _extend_requested(self) -> bool:
+        var = getattr(self, "_extend_codex_var", None)
+        return bool(var is not None and var.get())
+
+    @staticmethod
+    def _existing_files_hint(extend_codex: bool) -> str:
+        if extend_codex:
+            return "已启用补齐。主对话和子代理分别核对，只有历史一致才补入后续内容。目标端已有分支将保留。"
+        return "已有文件将跳过，不会覆盖。如要同步新增消息，请先勾选“补齐已有 Codex 对话”。"
+
     def _show_import_confirmation(
         self, input_path, target_ssh_name, target_project, preview, incomplete, stamp, token,
     ):
         target_label = self._endpoint_label(target_ssh_name)
+        extend_codex = self._extend_requested()
         if target_project:
             title = "确认导入并重映射项目"
             destination = (
@@ -1381,14 +1411,18 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             if target_ssh_name != self._current_target_ssh_name():
                 show_toast(self.winfo_toplevel(), "导入目标已变化，请重新确认", is_error=True)
                 return
+            if extend_codex != self._extend_requested():
+                show_toast(self.winfo_toplevel(), "补齐选项已变化，请重新确认", severity="warning")
+                return
             self._start_import_task(
                 input_path, target_ssh_name, target_project, expected_stamp=stamp, recover_incomplete=incomplete,
+                **({"extend_codex": True} if extend_codex else {}),
             )
 
         ConfirmDialog(
             self.winfo_toplevel(),
             title="部分历史缺失，确认导入？" if incomplete else title,
-            message=f"{preview}\n\n{destination}已有文件将跳过，不会覆盖。",
+            message=f"{preview}\n\n{destination}\n{self._existing_files_hint(extend_codex)}",
             on_confirm=do_import,
         )
 
@@ -1400,6 +1434,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         *,
         expected_stamp=None,
         recover_incomplete: bool = False,
+        extend_codex: bool = False,
     ) -> None:
         if not self._begin_session_operation(
             critical_key=SESSION_IMPORT_CRITICAL_KEY,
@@ -1419,6 +1454,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                     target_ssh_name,
                     target_project_path,
                     **({"recover_incomplete": True} if recover_incomplete else {}),
+                    **({"extend_codex": True} if extend_codex else {}),
                 )
                 payload = {"result": result, "error": None}
             except Exception as exc:
@@ -1463,6 +1499,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         lines = [
             f"迁移包包含 {summary.session_count} 个会话、{summary.file_count} 个文件、{session_migration.format_size(summary.total_bytes)}。",
         ]
+        if stamp := getattr(summary, "last_event_at", ""):
+            lines.append(f"主对话末条记录 {self._display_time(stamp)}（本机时间）")
         if incomplete:
             lines.insert(0, (
                 f"有 {incomplete} 条 Codex 会话缺少更早的分页。确认后仅恢复这些会话最近可用的连续历史，"
@@ -1489,25 +1527,49 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         skipped = _export_skipped_hint(exported)
         repaired = _nonnegative_int(getattr(result, "repaired_indexes", 0))
         recovered = _nonnegative_int(getattr(result, "recovered_codex_count", 0))
+        extended = _nonnegative_int(getattr(result, "extended_codex_count", 0))
+        conflicts = _nonnegative_int(getattr(result, "conflicting_codex_count", 0))
+        workers = _nonnegative_int(getattr(result, "extended_worker_count", 0))
+        worker_conflicts = _nonnegative_int(getattr(result, "conflicting_worker_count", 0))
+        unchanged = _nonnegative_int(getattr(result, "unchanged_codex_count", 0))
         if result.session_count and result.file_count:
             action = "会话已迁移到目标" if exported is not None else "会话迁移包已导入"
             message = f"{action}: {result.session_count} 个会话, {result.file_count} 个文件"
+        elif extended:
+            message = f"已补齐 {extended} 条 Codex 主对话"
+            if result.file_count > extended + workers:
+                message += f"，另写入 {result.file_count - extended - workers} 个文件"
+        elif workers:
+            message = f"已更新 {result.file_count} 个文件"
         elif result.file_count:
             message = f"已向已有会话补充 {result.file_count} 个文件"
+        elif unchanged:
+            message = f"已核对 {unchanged} 个 Codex 文件，内容一致"
         elif repaired:
             message = "已保留目标上的对话文件"
         else:
             message = f"目标未新增会话，写入 {result.file_count} 个文件"
+        if extended and result.session_count:
+            message += f"，已补齐 {extended} 条 Codex 主对话"
         if repaired:
             message += f"，已补回 {repaired} 条 Codex 会话索引"
-        skipped_existing = max(0, result.skipped_existing - repaired)
+        if workers:
+            message += f"，已补齐 {workers} 个子代理"
+        if unchanged and result.file_count:
+            message += f"，另有 {unchanged} 个文件内容一致"
+        skipped_existing = max(0, result.skipped_existing - max(repaired, unchanged) - conflicts - worker_conflicts)
         if skipped_existing:
             message += f"，跳过已有文件 {skipped_existing} 个"
         if result.skipped_invalid:
             message += f"，跳过无效条目 {result.skipped_invalid} 个"
         if recovered:
             message += f"。{recovered} 条 Codex 会话仅恢复了最近可用的连续历史。如需更早的记录，请从原机重新导出。"
-        if recovered or skipped or skipped_existing or result.skipped_invalid or not (repaired or result.file_count):
+        if conflicts:
+            message += f"。{conflicts} 条 Codex 主对话未补齐，目标内容不同、较新或无法安全更新，已保留原记录。"
+        if worker_conflicts:
+            message += f"。{worker_conflicts} 个子代理无法安全补齐，已保留目标记录。"
+        if (conflicts or worker_conflicts or recovered or skipped or skipped_existing or result.skipped_invalid
+                or not (repaired or result.file_count or unchanged)):
             show_toast(self.winfo_toplevel(), message + skipped, severity="warning")
         else:
             show_toast(self.winfo_toplevel(), message)
@@ -1527,12 +1589,14 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             return
         generation = getattr(self, "_refresh_generation", 0)
         count = self._selected_session_count(selected_keys)
+        extend_codex = self._extend_requested()
 
         def do_transfer():
             if (
                 selected_keys != self._selection_snapshot()
                 or source_ssh_name != self._current_source_ssh_name()
                 or target_ssh_name != self._current_target_ssh_name()
+                or extend_codex != self._extend_requested()
                 or generation != getattr(self, "_refresh_generation", 0)
             ):
                 show_toast(self.winfo_toplevel(), "会话或位置已变化，请重新确认后迁移", is_error=True)
@@ -1544,7 +1608,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             title="迁移选中会话",
             message=(
                 f"将把已选 {count} 个会话从{source_label}迁移到{target_label}。\n"
-                "会先生成临时会话包再导入目标；已有文件默认跳过，不会覆盖。"
+                f"会先生成临时会话包再导入目标。\n{self._existing_files_hint(extend_codex)}"
             ),
             on_confirm=do_transfer,
         )
@@ -1562,6 +1626,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         ):
             return
         provider_filter = self._provider_filter
+        extend_codex = self._extend_requested()
         if self._stats_label:
             self._stats_label.configure(
                 text=f"正在将 {count} 个会话从{self._endpoint_label(source_ssh_name)}"
@@ -1583,7 +1648,9 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                 )
                 if not exported.session_count or not exported.file_count:
                     raise ValueError("未导出任何会话，未写入目标" + _export_skipped_hint(exported))
-                imported = self._import_package_to_endpoint(temp_path, target_ssh_name)
+                imported = self._import_package_to_endpoint(
+                    temp_path, target_ssh_name, **({"extend_codex": True} if extend_codex else {}),
+                )
                 payload = {"ok": True, "exported": exported, "imported": imported, "error": None}
             except Exception as exc:
                 payload = {"ok": False, "exported": None, "imported": None, "error": str(exc)}
@@ -1642,8 +1709,11 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
     def _import_package_to_endpoint(
         input_path, target_ssh_name: str, target_project_path: str | None = None, *,
         recover_incomplete: bool = False,
+        extend_codex: bool = False,
     ):
         options = {"recover_incomplete": True} if recover_incomplete else {}
+        if extend_codex:
+            options["extend_codex"] = True
         if target_ssh_name:
             return session_migration.import_sessions_to_ssh(
                 target_ssh_name,
@@ -1696,7 +1766,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             return "未知"
         text = value.replace("Z", "+00:00")
         try:
-            parsed = datetime.fromisoformat(text)
-        except Exception:
+            parsed = datetime.fromisoformat(text).astimezone()
+        except (ValueError, OSError, OverflowError):
             return value[:19]
         return parsed.strftime("%Y-%m-%d %H:%M")

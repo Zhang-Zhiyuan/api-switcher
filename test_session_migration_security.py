@@ -232,6 +232,15 @@ class _ImportSFTP:
 
     stat = lstat
 
+    def listdir_attr(self, path):
+        result = []
+        for child in sorted(self.dirs | self.links | set(self.files)):
+            if child != path and posixpath.dirname(child) == path:
+                attr = self.lstat(child)
+                attr.filename = posixpath.basename(child)
+                result.append(attr)
+        return result
+
     def mkdir(self, path):
         self.dirs.add(posixpath.normpath(path))
 

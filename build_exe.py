@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 APP_NAME = "API切换器"
-APP_VERSION = "2.4.85"
+APP_VERSION = "2.4.87"
 SPEC_PATH = Path(f"{APP_NAME}.spec")
 VERSION_INFO_PATH = Path("version_info.txt")
 RELEASE_REQUIREMENTS_PATH = Path("requirements-release.txt")
@@ -223,6 +223,7 @@ coll = COLLECT(
         "paramiko",
         "cryptography",
         "pystray",
+        "backports.zstd",
         "ui.dialogs.close_choice_dialog",
         "ui.dialogs.proxy_quality_dialog",
         "ui.widgets.proxy_quality_panel",

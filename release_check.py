@@ -25,6 +25,7 @@ RUNTIME_DEPENDENCY_IMPORTS = (
     "pystray",
     "cryptography",
     "yaml",
+    "backports.zstd",
 )
 
 APP_NAME = "API切换器"

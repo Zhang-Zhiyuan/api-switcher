@@ -2335,69 +2335,43 @@ def test_remote_session_export_skips_unreadable_support_file(monkeypatch, tmp_pa
     assert manifest["sessions"][0]["files"][0]["main"] is True
 
 
-def test_remote_session_export_uses_actual_size_when_source_shrinks(monkeypatch, tmp_path):
-    remote_path = "/home/test/.codex/sessions/2026/05/01/rollout-shrunk.jsonl"
+@pytest.mark.parametrize("mode", ["full", "compact"])
+@pytest.mark.parametrize("reported_delta", [4096, -8], ids=["shrank", "grew"])
+def test_remote_session_export_rejects_size_change_and_preserves_backup(monkeypatch, tmp_path, mode, reported_delta):
+    remote_path = "/home/test/.codex/sessions/2026/05/01/rollout-changing.jsonl"
     content = json.dumps({
         "type": "session_meta",
-        "payload": {"id": "shrunk", "cwd": "/workspace"},
+        "payload": {"id": "changing", "cwd": "/workspace"},
     }).encode("utf-8") + b"\n"
 
-    class ShrinkingSFTP(_SessionSFTP):
+    class ChangingSFTP(_SessionSFTP):
+        delta = 0
+
         def stat(self, path: str):
             attr = super().stat(path)
             if posixpath.normpath(path) == remote_path:
-                attr.st_size = len(content) + 4096
+                attr.st_size += self.delta
             return attr
 
-    sftp = ShrinkingSFTP()
+    sftp = ChangingSFTP()
     sftp.add_file(remote_path, content)
     _patch_session_ssh(monkeypatch, sftp)
     [record] = session_migration.list_sessions("codex", ssh_name="gpu")
-    bundle_path = tmp_path / "remote-shrunk.asxsession"
+    bundle_path = tmp_path / "remote-backup.asxsession"
 
-    result = session_migration.export_remote_sessions(
-        "gpu", bundle_path, {record.key}, provider="codex"
-    )
+    def export():
+        return session_migration.export_remote_sessions(
+            "gpu", bundle_path, {record.key}, provider="codex", content_mode=mode
+        )
 
-    assert result.session_count == 1
-    assert result.file_count == 1
-    assert result.total_bytes == len(content)
-    with zipfile.ZipFile(bundle_path, "r") as bundle:
-        manifest = json.loads(bundle.read("manifest.json"))
-        [file_entry] = manifest["sessions"][0]["files"]
-        assert file_entry["size"] == len(content)
-        assert bundle.read(file_entry["archive_path"]) == content
-
-
-def test_remote_session_export_skips_grown_source_without_orphan_zip_entry(monkeypatch, tmp_path):
-    remote_path = "/home/test/.codex/sessions/2026/05/01/rollout-grown.jsonl"
-    content = json.dumps({
-        "type": "session_meta",
-        "payload": {"id": "grown", "cwd": "/workspace", "padding": "x" * 100},
-    }).encode("utf-8") + b"\n"
-
-    class GrowingSFTP(_SessionSFTP):
-        def stat(self, path: str):
-            attr = super().stat(path)
-            if posixpath.normpath(path) == remote_path:
-                attr.st_size = 8
-            return attr
-
-    sftp = GrowingSFTP()
-    sftp.add_file(remote_path, content)
-    _patch_session_ssh(monkeypatch, sftp)
-    [record] = session_migration.list_sessions("codex", ssh_name="gpu")
-    bundle_path = tmp_path / "remote-grown.asxsession"
-
-    result = session_migration.export_remote_sessions(
-        "gpu", bundle_path, {record.key}, provider="codex"
-    )
-
-    assert result.session_count == 0
-    assert result.file_count == 0
-    assert result.skipped_keys == [record.key]
-    with zipfile.ZipFile(bundle_path, "r") as bundle:
-        assert bundle.namelist() == ["manifest.json"]
+    assert export().total_bytes == len(content)
+    assert session_migration.inspect_package(bundle_path).session_count == 1
+    backup = bundle_path.read_bytes()
+    sftp.delta = reported_delta
+    with pytest.raises(session_migration.SessionSourceChangedError):
+        export()
+    assert bundle_path.read_bytes() == backup
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_remote_session_export_rejects_local_output_inside_live_home(monkeypatch, tmp_path):

@@ -6,8 +6,11 @@ import io
 import json
 import os
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import BinaryIO, Callable, ContextManager
+
+from backports import zstd
 
 
 class HistoryError(ValueError):
@@ -15,11 +18,12 @@ class HistoryError(ValueError):
 
 
 _UUID = r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}"
+ROLLOUT_SUFFIXES = (".jsonl", ".jsonl.zst")
 _ROLLOUT = re.compile(rf"rollout-(?:.+-)?({_UUID})(?:_({_UUID}))?\.jsonl", re.I)
 
 
 def rollout_ids(filename: str) -> tuple[str, str] | None:
-    match = _ROLLOUT.fullmatch(filename)
+    match = _ROLLOUT.fullmatch(filename.removesuffix(".zst"))
     if match:
         logical, physical = match.groups()
         return logical.lower(), (physical or logical).lower()
@@ -30,7 +34,20 @@ def rollout_ids(filename: str) -> tuple[str, str] | None:
 class Source:
     name: str
     open: Callable[[], ContextManager[BinaryIO]]
-    size: int
+    size: int | None  # Compressed ancestors only have a known decoded prefix length.
+
+
+@contextmanager
+def decoded(stream, name):
+    """Read native Zstd rollouts without modifying the original Codex home."""
+    if not name.endswith(".jsonl.zst"):
+        yield stream
+        return
+    try:
+        with zstd.ZstdFile(stream, "rb", options={zstd.DecompressionParameter.window_log_max: 27}) as reader:
+            yield reader
+    except (zstd.ZstdError, EOFError) as exc:
+        raise HistoryError("Codex 压缩会话损坏或被截断，无法完整读取") from exc
 
 
 def _file_stamp(stream):
@@ -140,7 +157,8 @@ class History:
             start = head.get("ordinal", 0)
             if type(start) is not int or start < 0 or (end is not None and start >= end):
                 raise HistoryError("Codex 分页历史起始序号无效")
-            if not 0 < length <= src.size or length > byte_limit:
+            if (length is None or length <= 0 or length > byte_limit
+                    or (src.size is not None and length > src.size)):
                 raise HistoryError("Codex 分页历史被截断或超过迁移包上限")
             byte_limit -= length
             result.segments.append(Segment(src, start, end, length, header_digest(head), getattr(head, "stamp", None)))

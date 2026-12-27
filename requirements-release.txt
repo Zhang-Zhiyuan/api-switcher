@@ -1,8 +1,9 @@
-# Audited Windows x64 release environment for API切换器 v2.4.75.
+# Windows x64 release environment for API切换器 v2.4.87.
 # Generated from the validated CPython 3.12.10 build environment. Keep direct
 # and transitive dependencies exact so a clean release machine cannot silently
 # absorb a future incompatible package version.
 altgraph==0.17.5
+backports.zstd==1.9.0
 bcrypt==5.0.0
 cffi==2.0.0
 colorama==0.4.6
