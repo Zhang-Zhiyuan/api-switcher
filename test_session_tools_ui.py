@@ -33,7 +33,8 @@ def top(tk_root, monkeypatch):
         assert not errors
 
 
-def test_local_only_tool_scope_and_ssh_reset(top, monkeypatch, tmp_path):
+@pytest.fixture
+def migration_page(top, monkeypatch):
     monkeypatch.setattr(sessions.SessionMigrationTab, "_schedule_initial_refresh", lambda _: None)
     monkeypatch.setattr(sessions.SessionMigrationTab, "refresh", lambda _: None)
     monkeypatch.setattr(sessions, "is_active_tab", lambda _: True)
@@ -41,6 +42,11 @@ def test_local_only_tool_scope_and_ssh_reset(top, monkeypatch, tmp_path):
     page = sessions.SessionMigrationTab(top)
     page.pack(fill="both", expand=True)
     settle(top)
+    return page
+
+
+def test_local_only_tool_scope_and_ssh_reset(top, monkeypatch, tmp_path, migration_page):
+    page = migration_page
     assert len(page._filter_combo.cget("values")) == 1 + len(session_clients.CLIENTS)
     page._tools_button.invoke()
     settle(top)
@@ -72,6 +78,44 @@ def test_local_only_tool_scope_and_ssh_reset(top, monkeypatch, tmp_path):
     page._on_source_location_change("本机")
     settle(top)
     assert "ZCode" in page._filter_combo.cget("values")
+
+
+def test_tool_folder_edits_apply_together_or_cancel(top, monkeypatch, tmp_path, migration_page):
+    page = migration_page
+    database = tmp_path / "opencode.db"
+    monkeypatch.setattr("ui.dialogs.session_clients_dialog.filedialog.askdirectory", lambda **kw: str(tmp_path))
+    monkeypatch.setattr("ui.dialogs.session_clients_dialog.filedialog.askopenfilename", lambda **kw: str(database))
+
+    def open_tools():
+        page._tools_button.invoke()
+        settle(top)
+        return next(item for item in top.winfo_children() if isinstance(item, SessionClientsDialog))
+
+    dialog = open_tools()
+    dialog._buttons["zcode"].invoke()
+    dialog._browse.invoke()
+    dialog._buttons["opencode"].invoke()
+    dialog._database.invoke()
+    assert not page._client_homes
+    dialog._apply()
+    settle(top)
+    expected = {"zcode": tmp_path, "opencode": database}
+    assert page._client_homes == expected and page._provider_filter == "opencode"
+
+    dialog = open_tools()
+    dialog._buttons["zcode"].invoke()
+    dialog._reset.invoke()
+    dialog.destroy()
+    settle(top)
+    assert page._client_homes == expected and page._provider_filter == "opencode"
+
+    dialog = open_tools()
+    dialog._buttons["zcode"].invoke()
+    dialog._reset.invoke()
+    dialog._buttons["codex"].invoke()
+    dialog._apply()
+    settle(top)
+    assert page._client_homes == {"opencode": database} and page._provider_filter == "codex"
 
 
 def test_tool_api_switch_resets_default_and_stale_button(top, monkeypatch, tmp_path):
@@ -142,6 +186,52 @@ def test_archive_dialog_filters_and_copies_the_selected_version(top, tmp_path, m
     win._scan()
     win.destroy()
     settle(top)
+
+
+def test_archive_old_title_selects_newest_matching_version(top, tmp_path, monkeypatch):
+    from core import session_archives
+    from ui.dialogs import session_archives_dialog as view
+
+    records = []
+    for index, title in enumerate(("新标题", "旧标题二", "旧标题一")):
+        path = tmp_path / f"version-{index}.md"
+        path.write_text(title, encoding="utf-8")
+        records.append(session_archives.Archive(
+            "zcode", "topic", title, path, 1700000000000000000 - index * 10**9, str(index),
+        ))
+    monkeypatch.setattr(session_clients, "archive_root", lambda: tmp_path)
+    monkeypatch.setattr(session_archives, "list_archives", lambda: records)
+    monkeypatch.setattr(view, "show_toast", lambda *_a, **_kw: None)
+    win = view.SessionArchivesDialog(top)
+    copied = []
+    monkeypatch.setattr(win, "clipboard_clear", lambda: None)
+    monkeypatch.setattr(win, "clipboard_append", copied.append)
+    for _ in range(20):
+        settle(top)
+        if not win._busy:
+            break
+    for query, index in (("zcode 旧标题", 1), ("旧标题一", 2), ("", 0)):
+        win._search.delete(0, "end")
+        # The paste binding can run before Tk inserts the clipboard text.
+        win._queue_filter()
+        win._search.insert(0, query)
+        win._copy.invoke()
+        assert win._filter_timer is None
+        assert copied[-1] == str(records[index].path)
+        settle(top)
+        assert win._list.set("0", "title") == records[index].title
+        assert list(win._versions.values()) == records
+        assert next(iter(win._versions)).startswith("最近保存")
+        assert win._version.get() == list(win._versions)[index]
+        win._copy.invoke()
+        assert copied[-1] == str(records[index].path)
+    count = len(copied)
+    win._search.insert(0, "没有这样的标题")
+    win._queue_filter()
+    win._copy.invoke()
+    assert len(copied) == count and win._selected_path() is None
+    assert win._copy.cget("state") == "disabled"
+    win.destroy()
 
 
 def test_archive_render_queue_cannot_repopulate_filtered_rows(top, tmp_path, monkeypatch):

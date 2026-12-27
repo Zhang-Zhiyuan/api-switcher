@@ -190,3 +190,70 @@ def test_old_flat_cursor_transcripts_and_malformed_lines(tmp_path, sample):
         handle.write('{"role":"assistant"')
     with pytest.raises(ValueError):
         migration.export_sessions(tmp_path / "sample.asxsession", [record.key], client_homes=sample)
+
+
+@pytest.mark.parametrize("provider", ["cline", "roo"])
+def test_completion_result_is_a_reply_but_other_tool_inputs_are_private(tmp_path, sample, provider):
+    task = sample[provider] / "tasks/demo/api_conversation_history.json"
+    completion = {"type": "tool_use", "name": "attempt_completion",
+                  "input": {"result": "最终答复", "command": "private-command"}}
+    _save(task, json.dumps([
+        {"role": "user", "content": "问题"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "第一步"},
+            {"type": "tool_use", "name": "other", "input": {"result": "private-tool"}},
+            {"type": "tool_use", "name": "attempt_completion", "input": None},
+            completion,
+        ]},
+        {"role": "user", "content": [dict(completion, input={"result": "private-user"})]},
+        {"role": "assistant", "content": [{"type": "text", "text": "最终答复"}, completion]},
+    ]))
+    [record] = migration.list_sessions(provider, client_homes=sample)
+    out = tmp_path / "complete.asxsession"
+    migration.export_sessions(out, [record.key], client_homes=sample)
+    migration.import_sessions(out)
+    archive = clients.archive_root() / provider / f"{provider}-demo.json"
+    assert json.loads(archive.read_bytes())["messages"] == [
+        {"role": "user", "text": "问题"},
+        {"role": "assistant", "text": "第一步\n最终答复"},
+        {"role": "assistant", "text": "最终答复"},
+    ]
+
+
+def test_new_kimi_wire_during_export_does_not_replace_prior_package(tmp_path, sample, monkeypatch):
+    [record] = migration.list_sessions("kimi", client_homes=sample)
+    wire = record.source_path.with_name("wire.jsonl")
+    wire.unlink()
+    previous = tmp_path / "old.asxsession"
+    previous.write_bytes(b"previous")
+    original = migration._ExportBundle.writestr
+
+    def changing(*args, **kwargs):
+        _save(wire, _lines({"type": "TurnEnd"}))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(migration._ExportBundle, "writestr", changing)
+    with pytest.raises(migration.SessionSourceChangedError):
+        migration.export_sessions(previous, [record.key], client_homes=sample)
+    assert previous.read_bytes() == b"previous"
+
+
+def test_divergent_gemini_sources_must_be_exported_separately(tmp_path, sample):
+    from test_session_google import _gemini
+
+    _gemini(sample["gemini"], child=True)
+    legacy = _gemini(sample["gemini"], old=True)
+    data = json.loads(legacy.read_bytes())
+    data["messages"][-1]["content"] = "另一份回答"
+    _save(legacy, json.dumps(data))
+    opts = dict(client_homes=sample, claude_home=tmp_path / "claude", codex_home=tmp_path / "codex")
+    records = migration.list_sessions("gemini", **opts)
+    assert len(records) == 2
+    package = tmp_path / "merged.asxsession"
+    with pytest.raises(ValueError, match="分开导出"):
+        migration.export_sessions(package, [r.key for r in records], **opts)
+    assert not package.exists()
+    for record in records:
+        assert migration.export_sessions(package, [record.key], **opts).session_count == 1
+        summary = migration.inspect_package(package, client_homes={"gemini": tmp_path / "new"})
+        assert summary.providers == {"gemini": 1}

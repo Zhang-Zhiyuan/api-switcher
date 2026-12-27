@@ -155,13 +155,24 @@ def _sources(provider, home):
             yield main if main.is_file() else item / "ui_messages.json", item.name, ""
 
 
-def _content(value):
+def _content(value, *, include_completion=False):
     if isinstance(value, str):
         return value
     if isinstance(value, list):
-        return "\n".join(part["text"] for part in value if isinstance(part, dict)
-                         and part.get("type") in {"text", "input_text", "output_text"}
-                         and isinstance(part.get("text"), str))
+        lines = []
+        for part in value:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") in ("text", "input_text", "output_text") and isinstance(part.get("text"), str):
+                lines.append(part["text"])
+            elif (include_completion and part.get("type") == "tool_use"
+                  and part.get("name") == "attempt_completion" and isinstance(part.get("input"), dict)):
+                # Recover the user-facing final answer only. Never copy commands
+                # or arbitrary tool parameters from the API conversation log.
+                result = part["input"].get("result")
+                if isinstance(result, str) and result.strip() and (not lines or lines[-1].strip() != result.strip()):
+                    lines.append(result)
+        return "\n".join(lines)
     return ""
 
 
@@ -197,7 +208,7 @@ def _parse(provider, session_id, text, is_array):
             body = row.get("text")
         elif provider == "kimi" and not isinstance(role, str):
             raise ValueError("无效 Kimi 会话")
-        value = _content(body)
+        value = _content(body, include_completion=provider in {"cline", "roo"} and role == "assistant")
         if role in ("user", "assistant") and value.strip():
             messages.append({"role": role, "text": value})
     if not messages:

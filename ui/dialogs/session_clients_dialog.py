@@ -90,7 +90,8 @@ class SessionClientsDialog(RestoreGrabDialog):
         else:
             self._database.pack_forget()
         self._scope.configure(text=(
-            "选择工具的数据根目录。仅对本次运行的读取和导出有效，不改导入位置。" if custom
+            "可依次选择多个工具的数据根目录，点击「查看本机会话」一起应用。"
+            "仅对本次运行的读取和导出有效，不改导入位置。" if custom
             else "目录由 CODEX_HOME 和 CLAUDE_CONFIG_DIR 决定。"
         ))
         self._destination.configure(text=(
@@ -118,7 +119,7 @@ class SessionClientsDialog(RestoreGrabDialog):
 
     def _apply(self):
         self.destroy()
-        self._on_select(self._key, self._homes.get(self._key))
+        self._on_select(self._key, self._homes.copy())
 
     def _open_archive(self):
         from core.session_migration import _local_directory_is_safe

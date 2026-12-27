@@ -1333,12 +1333,9 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
     def _show_tools(self):
         from ui.dialogs.session_clients_dialog import SessionClientsDialog
 
-        def select(key, path):
+        def select(key, homes):
             self._source_location_combo.set("本机")
-            if path:
-                self._client_homes[key] = path
-            else:
-                self._client_homes.pop(key, None)
+            self._client_homes = homes
             label = session_clients.CLIENTS[key].name
             self._filter_combo.set(label)
             self._reset_search()

@@ -106,6 +106,33 @@ def test_wal_latest_committed_reply_and_stale_record(home):
             zcode.export_data(record, home)
 
 
+def test_reply_committed_to_wal_while_packaging_keeps_previous_package(tmp_path, home, monkeypatch):
+    from core import session_migration as sm
+
+    output = tmp_path / "session.asxsession"
+    output.write_bytes(b"previous")
+    opts = dict(client_homes={"zcode": home}, claude_home=tmp_path / "claude", codex_home=tmp_path / "codex")
+    original = sm._ExportBundle.writestr
+    with closing(sqlite3.connect(home / "cli/db/db.sqlite")) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        [record] = sm.list_sessions("zcode", **opts)
+
+        def changing(bundle, name, *args, **kwargs):
+            if name != "manifest.json":
+                conn.executescript("""
+                    INSERT INTO message VALUES('latest','root','{"role":"assistant"}',2000,1);
+                    INSERT INTO part VALUES('tail','root','latest','{"type":"text","text":"latest"}',2000,0);
+                """)
+            return original(bundle, name, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sm._ExportBundle, "writestr", changing)
+            with pytest.raises(sm.SessionSourceChangedError):
+                sm.export_sessions(output, [record.key], **opts)
+        assert output.read_bytes() == b"previous"
+        assert sm.export_sessions(output, [record.key], **opts).session_count == 1
+
+
 def test_runtime_instructions_and_copied_parent_history_are_not_user_messages(home):
     with closing(sqlite3.connect(home / "cli/db/db.sqlite")) as conn:
         conn.executescript("""

@@ -144,9 +144,10 @@ def valid_member(provider, name):
     return provider in LOCAL and re.fullmatch(rf"{provider}/[0-9a-f]{{64}}\.asxdata", name)
 
 
-def payload(record, overrides):
+def payload(record, overrides, snapshots=None):
     key = record.provider
-    data = adapter(key).export_data(record, _source(key, overrides))
+    options = {"snapshots": snapshots} if key in {"gemini", "qwen"} and snapshots is not None else {}
+    data = adapter(key).export_data(record, _source(key, overrides), **options)
     if not isinstance(data, bytes) or not 0 < len(data) <= MAX_CLIENT_BYTES:
         raise ValueError(f"{CLIENTS[key].name} 单条会话为空或超出 64 MiB 上限，已取消导出。")
     return data

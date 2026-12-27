@@ -99,6 +99,43 @@ def test_v2_keeps_wal_updates_and_orders_child_files(tmp_path):
             oc.export_data(replace(root, relative_path="v1/ses_main.json"), db)
 
 
+def test_commit_during_packaging_preserves_old_bundle_and_retry_restores_tail(tmp_path, monkeypatch):
+    from core import session_clients, session_migration as sm
+
+    home = tmp_path / "opencode"
+    home.mkdir()
+    inbox = tmp_path / "restored"
+    monkeypatch.setattr(session_clients, "archive_root", lambda: inbox)
+    opts = dict(client_homes={"opencode": home}, claude_home=tmp_path / "claude", codex_home=tmp_path / "codex")
+    package = tmp_path / "export.asxsession"
+    with closing(sqlite3.connect(home / "opencode.db")) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        _seed(conn, "v2", group=True)
+        root = next(r for r in sm.list_sessions("opencode", **opts) if r.session_id == "ses_main")
+        sm.export_sessions(package, [root.key], **opts)
+        previous = package.read_bytes()
+        original = sm._ExportBundle.writestr
+
+        def commit_before_publish(bundle, name, *args, **kwargs):
+            if name == "manifest.json":
+                conn.execute("INSERT INTO session_message VALUES (?,?,?,?,?)", (
+                    "msg_tail", "ses_main", 3, "user", json.dumps({"text": "最后一条", "time": {"created": 2000}}),
+                ))
+                conn.commit()
+            return original(bundle, name, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sm._ExportBundle, "writestr", commit_before_publish)
+            with pytest.raises(SessionSourceChangedError):
+                sm.export_sessions(package, [root.key], **opts)
+        assert package.read_bytes() == previous
+        sm.export_sessions(package, [root.key], **opts)
+    assert sm.import_sessions(package, **opts).session_count == 1
+    [main] = inbox.rglob("0001-ses_main.json")
+    latest = json.loads(main.read_bytes())["messages"][-1]
+    assert latest["id"] == "msg_tail" and latest["text"] == "最后一条"
+
+
 @pytest.mark.parametrize("custom_db", [False, True])
 def test_media_requires_owned_blob_and_valid_hash(tmp_path, monkeypatch, custom_db):
     digest = hashlib.sha256(b"abc").hexdigest()

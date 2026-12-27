@@ -153,7 +153,7 @@ class SessionArchivesDialog(RestoreGrabDialog):
         if self._modal_destroyed:
             return
         self._cancel_filters()
-        self._groups = session_archives.grouped_archives(self._records, self._search.get())
+        self._groups = list(session_archives.archive_matches(self._records, self._search.get()))
         self._list.delete(*self._list.get_children())
         if self._groups:
             self._append_rows(0)
@@ -168,8 +168,7 @@ class SessionArchivesDialog(RestoreGrabDialog):
         self._render_timer = None
         end = min(len(self._groups), start + 100)
         for i in range(start, end):
-            group = self._groups[i]
-            row = group[0]
+            row, group = self._groups[i]
             versions = f"{len(group)} 个版本" if len(group) > 1 else ""
             self._list.insert("", "end", iid=str(i), values=("  " + row.tool, row.title, versions))
         if end < len(self._groups):
@@ -177,18 +176,22 @@ class SessionArchivesDialog(RestoreGrabDialog):
 
     def _select(self, _event=None):
         indices = self._list.selection()
-        group = self._groups[int(indices[0])] if indices else []
+        match, group = self._groups[int(indices[0])] if indices else (None, [])
         self._versions = {}
+        selected = "暂无版本"
         for i, record in enumerate(group):
             try:
                 stamp = datetime.fromtimestamp(record.modified_ns / 1e9).strftime("%Y-%m-%d %H:%M:%S")
             except (ValueError, OSError, OverflowError):
                 stamp = "时间未知"
             label = "最近保存" if i == 0 else f"较早版本 {i}"
-            self._versions[f"{label}　{stamp}"] = record
+            label = f"{label}　{stamp}"
+            self._versions[label] = record
+            if record is match:
+                selected = label
         self._version.configure(values=list(self._versions) or ["暂无版本"],
                                 state="readonly" if len(group) > 1 else "disabled")
-        self._version.set(next(iter(self._versions), "暂无版本"))
+        self._version.set(selected)
         self._show_version(self._version.get())
 
     def _show_version(self, label):
@@ -207,6 +210,10 @@ class SessionArchivesDialog(RestoreGrabDialog):
     def _selected_path(self):
         from core.session_migration import _validate_local_source_file
 
+        # Paste and keyboard filtering are debounced. A quick action must use
+        # the visible query, even if its filter callback has not run yet.
+        if self._filter_timer is not None:
+            self._filter()
         row = self._versions.get(self._version.get())
         if row:
             try:

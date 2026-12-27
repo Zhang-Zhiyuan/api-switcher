@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from core.session_clients import MAX_CLIENT_BYTES as _MAX_BYTES
@@ -50,6 +51,30 @@ def _project(value):
 
 def _normalized(value):
     return value.lower() if value[1:2] == ":" else value
+
+
+def _gemini_project(directories, digest):
+    """Recover an unmarked project only when a directory matches its recorded hash."""
+    for value in directories:
+        if not isinstance(value, str) or not value:
+            continue
+        try:
+            path = _project(value)
+        except ValueError:
+            continue
+        if any(hashlib.sha256(candidate.encode()).hexdigest() == digest.lower()
+               for candidate in (value, path, _normalized(path))):
+            return path
+    return ""
+
+
+def _same_project(value, source):
+    if not source or not isinstance(value, str):
+        return False
+    try:
+        return _normalized(_project(value)) == _normalized(source)
+    except ValueError:
+        return False
 
 
 def _qwen_key(value):
@@ -180,7 +205,7 @@ def _gemini_item(kind, content, model, has_tools=False):
     return kind, "", model, kind == "gemini" and (has_tools or bool(sm._extract_text(content).strip()))
 
 
-def _gemini_edit(index, row):
+def _gemini_edit(index, row, *, raw=False):
     """Follow Gemini's visible message order without storing complete tool outputs."""
     if "$rewindTo" in row:
         # Rewind discards the named message and everything after it.
@@ -198,7 +223,11 @@ def _gemini_edit(index, row):
         if not isinstance(update, dict):
             raise ValueError("Gemini 消息修订内容无效")
         key = update.get("id")
-        if isinstance(key, str) and key in index and "content" in update:
+        if not isinstance(key, str) or key not in index:
+            continue
+        if raw:
+            index[key].update({k: v for k, v in update.items() if k not in ("updates", "removeIds", "orderIds")})
+        elif "content" in update:
             kind, _, model, visible = index[key]
             index[key] = _gemini_item(kind, update["content"], model, visible)
     for key in patch.get("removeIds", []):
@@ -256,13 +285,15 @@ def _parse(provider, raw, filename, *, source="", target="", child_of="", previe
                 index.clear()
             if "$rewindTo" in row or "$patch" in row:
                 _gemini_edit(index, row)
+            directories = metadata.get("directories")
+            if not cwd and isinstance(directories, list):
+                cwd = _gemini_project(directories, project_hash)
             if target:
                 if "projectHash" in metadata:
                     metadata["projectHash"] = hashlib.sha256(target.encode()).hexdigest()
-                if isinstance(metadata.get("directories"), list):
+                if isinstance(directories, list):
                     metadata["directories"] = [
-                        target if isinstance(p, str) and source and _normalized(p) == _normalized(source) else p
-                        for p in metadata["directories"]
+                        target if _same_project(p, source or cwd) else p for p in directories
                     ]
         else:
             sid = sid or _valid_id(row.get("sessionId"))
@@ -357,6 +388,7 @@ def _children(provider, path, sid, snapshots):
         try:
             marker = folder.lstat()
         except FileNotFoundError:
+            snapshots.append((folder, None))
             return
         if not sm._local_directory_is_safe(folder):
             raise ValueError("子任务目录存在链接或不可访问")
@@ -364,6 +396,59 @@ def _children(provider, path, sid, snapshots):
     for child in directory.iterdir():
         if child.suffix == ".jsonl" and (provider == "gemini" or _QWEN_AGENT.fullmatch(child.name)):
             yield child
+
+
+def _gemini_conversion(home, records):
+    """Recognize a conversion by its actual history, never the backup's mtime."""
+    if len(records) != 2:
+        return None
+    legacy, modern = sorted(records, key=lambda item: item.source_path.suffix)
+    if (legacy.source_path.suffix != ".json" or modern.source_path.suffix != ".jsonl"
+            or legacy.source_path.parent != modern.source_path.parent):
+        return None
+    # Keep both sources when comparing complete editable histories would make
+    # discovery load two potentially huge chats alongside the normal preview.
+    if legacy.size_bytes + modern.size_bytes > 8 * 1024 * 1024:
+        return None
+    try:
+        checked = []
+        old = json.loads(_read(home, legacy.source_path, snapshots=checked))
+        expected = old.get("messages") if isinstance(old, dict) else None
+        if not isinstance(expected, list) or not expected:
+            return None
+        current = {}
+        edited = False
+        for row in _json_lines(_read(home, modern.source_path, snapshots=checked)):
+            metadata = row.get("$set", row)
+            if not isinstance(metadata, dict) or metadata.get("sessionId", legacy.session_id) != legacy.session_id:
+                return None
+            if metadata.get("projectHash", old.get("projectHash")) != old.get("projectHash"):
+                return None
+            if "messages" in metadata and current:
+                current.clear()
+                edited = True
+            if "$patch" in row or "$rewindTo" in row:
+                _gemini_edit(current, row, raw=True)
+                edited = True
+            messages = metadata.get("messages", [row] if "id" in row else [])
+            if not isinstance(messages, list):
+                return None
+            for message in messages:
+                if not isinstance(message, dict) or not isinstance(message.get("id"), str):
+                    return None
+                current[message["id"]] = message
+        # The new client can regenerate IDs after a rewind. Require the actual
+        # content, timestamps, model, tools and other fields to match in order.
+        for left, right in zip(expected, current.values()):
+            if not isinstance(left, dict) or left != {**right, "id": left.get("id")}:
+                return None
+        if len(current) >= len(expected):
+            return replace(modern, _conversion_sources=tuple(checked))
+        # A partial conversion must not hide the complete legacy transcript.
+        # An intentional rewind is a different history, so retain both.
+        return replace(legacy, _conversion_sources=tuple(checked)) if current and not edited else None
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
 def discover(provider: str, home: Path):
@@ -392,20 +477,26 @@ def discover(provider: str, home: Path):
                 relative = path.relative_to(home).as_posix()
                 record = sm.SessionRecord(
                     key=f"{provider}:{relative}", provider=provider, source_path=path, relative_path=relative,
-                    project_key=folder.name, project_path=projects.get(folder.name, "") if provider == "gemini" else cwd,
+                    project_key=folder.name, project_path=projects.get(folder.name) or cwd,
                     size_bytes=info.st_size, **fields,
                 )
-                identity = (folder.name, record.session_id)
-                # Gemini may leave the old .json file after converting it to JSONL.
-                rank = (info.st_mtime_ns, not legacy)
-                if identity not in found or rank > found[identity][0]:
-                    found[identity] = rank, record
+                identity = ("" if provider == "gemini" else folder.name, record.session_id)
+                found.setdefault(identity, []).append(record)
             except (OSError, ValueError, RecursionError):
                 continue
-    return [v[1] for v in found.values()]
+    result = []
+    for records in found.values():
+        if len(records) == 1:
+            result.extend(records)
+        elif provider == "gemini" and (converted := _gemini_conversion(home, records)):
+            result.append(converted)
+        else:
+            result.extend(replace(row, title=f"【同 ID 不同来源 · {row.source_path.suffix[1:].upper()}】{row.title}")
+                          for row in records)
+    return result
 
 
-def export_data(record, home: Path) -> bytes:
+def export_data(record, home: Path, *, snapshots: list[tuple[Path, tuple | None]] | None = None) -> bytes:
     from core import session_migration as sm
 
     home = Path(home).absolute()
@@ -415,8 +506,14 @@ def export_data(record, home: Path) -> bytes:
             or not _SLUG.fullmatch(record.project_key)
             or path != home / _ROOTS[provider] / record.project_key / "chats" / path.name):
         raise ValueError("源文件不属于所选会话目录")
-    snapshots = []
-    raw = _read(home, path, snapshots=snapshots)
+    checked = list(record._conversion_sources)
+    if provider == "gemini" and path.suffix == ".json":
+        # A client may start the conversion after discovery. The new log can
+        # receive replies without touching the original JSON or child folder.
+        peer = path.with_suffix(".jsonl")
+        if not any(source == peer for source, _ in checked):
+            checked.append((peer, sm._optional_export_stamp(peer)))
+    raw = _read(home, path, snapshots=checked)
     fields, digest, cwd, _ = _parse(provider, raw, path.name)
     sid = fields["session_id"]
     if sid != record.session_id:
@@ -424,21 +521,24 @@ def export_data(record, home: Path) -> bytes:
     children = []
     remaining = _MAX_BYTES - len(raw.encode())
     seen = {_filename_id(sid).casefold()}
-    for child in _children(provider, path, sid, snapshots):
+    for child in _children(provider, path, sid, checked):
         if len(children) >= 4998:
             raise ValueError("子任务过多，已取消导出")
-        text = _read(home, child, limit=remaining, snapshots=snapshots)
+        text = _read(home, child, limit=remaining, snapshots=checked)
         child_info, child_hash, _, _ = _parse(provider, text, child.name, child_of=sid)
         if _filename_id(child_info["session_id"]) != child.stem or child_hash != digest or child.stem.casefold() in seen:
             raise ValueError("子任务与主会话不匹配或标识重复")
         seen.add(child.stem.casefold())
         children.append(text)
         remaining -= len(text.encode())
-    payload = _dump({"version": 1, "name": path.name, "project": cwd or record.project_path,
+    project = (record.project_path or cwd) if provider == "gemini" else cwd
+    payload = _dump({"version": 1, "name": path.name, "project": project,
                      "transcript": raw, "children": children}).encode()
     if len(payload) > _MAX_BYTES:
         raise ValueError("单个会话包内容超过 64 MiB，已取消导出，未截断会话")
-    sm._verify_export_sources(snapshots)
+    sm._verify_export_sources(checked)
+    if snapshots is not None:
+        snapshots.extend(checked)
     return payload
 
 
@@ -464,6 +564,9 @@ def restore_files(provider: str, home: Path, session_id: str, data: bytes, proje
         files = {f"projects/{key}/chats/{name}": content.encode()}
         children_root = f"projects/{key}/subagents/{session_id}"
     else:
+        # Earlier packages could lack the project field even though a matching
+        # directory is verifiable from the transcript's own project hash.
+        project = project or cwd
         project_hash = hashlib.sha256(target.encode()).hexdigest() if target else digest
         slug = _gemini_slug(Path(home), project, project_hash)
         root = f"tmp/{slug}"

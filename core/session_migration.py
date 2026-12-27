@@ -95,6 +95,8 @@ class SessionRecord:
     codex_header_digest: bytes = field(default=b"", repr=False)
     codex_auxiliary: tuple[SessionRecord, ...] = field(default=(), repr=False)
     codex_preview: tuple[int, bytes] | None = field(default=None, repr=False, compare=False)
+    # Local-only observations used when a newer format supersedes an older log.
+    _conversion_sources: tuple[tuple[Path, tuple], ...] = field(default=(), repr=False, compare=False)
 
     @property
     def codex_child_count(self) -> int:
@@ -106,7 +108,7 @@ class SessionRecord:
 
     def to_manifest(self) -> dict[str, Any]:
         # A worker contributes a file, never a second title, preview or index row.
-        data = {f.name: getattr(self, f.name) for f in fields(self) if not f.name.startswith("codex_")}
+        data = {f.name: getattr(self, f.name) for f in fields(self) if not f.name.startswith(("codex_", "_"))}
         data["source_path"] = str(self.source_path)
         return data
 
@@ -846,15 +848,27 @@ def _export_source_stamp(info) -> tuple:
     ))
 
 
+def _optional_export_stamp(path):
+    """Remember missing sidecars too. A new file can contain the latest reply."""
+    try:
+        return _export_source_stamp(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
 def _verify_export_sources(snapshots, *, sftp=None) -> None:
     # A long-running export can finish copying the root well before its newest
     # messages land on disk. Check the earliest files last, just before publish.
     for path, expected in reversed(snapshots):
         try:
-            info = path.lstat() if sftp is None else _remote_lstat(sftp, path)
+            if sftp is None:
+                current = _optional_export_stamp(path)
+            else:
+                info = _remote_lstat(sftp, path)
+                current = _export_source_stamp(info) if info is not None else None
         except (OSError, ValueError, EOFError) as exc:
             raise SessionSourceChangedError("无法复核会话源文件，已取消导出，请刷新后重试。") from exc
-        if info is None or _export_source_stamp(info) != expected:
+        if current != expected:
             raise SessionSourceChangedError("会话在打包期间发生变化，已取消导出。请等待写入完成后刷新重试。")
 
 
@@ -891,6 +905,17 @@ def export_sessions(
         found = [item for item in session_clients.discover(providers, client_homes) if item.key in extra]
         if len(found) != len(extra) or {item.key for item in found} != extra:
             raise SessionSourceChangedError("会话已移动、重复或暂时不可读，请刷新后重新选择。")
+        # Divergent Gemini backups can share a native session ID and child log
+        # directory. Keep both selectable, but never create an ambiguous package.
+        gemini_ids = set()
+        for item in found:
+            if item.provider == "gemini":
+                # Gemini's legacy hash and newer project slug can both map to
+                # the same destination. The on-disk folder isn't an identity.
+                identity = item.session_id.casefold()
+                if identity in gemini_ids:
+                    raise ValueError("同一 Gemini 会话有不同来源，请只选一个版本，或分开导出。")
+                gemini_ids.add(identity)
         selected.extend(found)
         if extra == keys:
             content_mode = CONTENT_MODE_FULL
@@ -911,11 +936,16 @@ def export_sessions(
             for index, record in enumerate(selected):
                 if record.provider in session_clients.LOCAL:
                     snapshots.append((record.source_path, _export_source_stamp(record.source_path.lstat())))
-                    if record.provider == "kimi":
+                    if record.provider == "kimi" and record.source_path.name == "context.jsonl":
                         wire = record.source_path.with_name("wire.jsonl")
-                        if wire.exists():
-                            snapshots.append((wire, _export_source_stamp(wire.lstat())))
-                    data = session_clients.payload(record, client_homes)
+                        snapshots.append((wire, _optional_export_stamp(wire)))
+                    if record.provider == "opencode" or (
+                        record.provider == "zcode" and record.relative_path.startswith("cli/db/")
+                    ):
+                        # SQLite can append new messages without touching the main file.
+                        wal = record.source_path.with_name(record.source_path.name + "-wal")
+                        snapshots.append((wal, _optional_export_stamp(wal)))
+                    data = session_clients.payload(record, client_homes, snapshots)
                     relative = session_clients.package_path(record.provider, record.key)
                     if len(data) > _package_file_limit(record.provider, relative, total_bytes, main=True):
                         raise ValueError("会话超过迁移包大小限制，请分批导出。")

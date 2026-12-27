@@ -142,16 +142,25 @@ def list_archives():
     return sorted(records, key=lambda row: row.modified_ns, reverse=True)
 
 
-def grouped_archives(records, query=""):
+def archive_matches(records, query=""):
+    """Yield the newest matching record and all versions in their original order."""
     groups = {}
     terms = query.casefold().split()
     for row in records:
         groups.setdefault((row.provider, row.session_id), []).append(row)
-    if not terms:
-        return list(groups.values())
-    return [group for group in groups.values() if any(
-        all(term in f"{row.tool} {row.session_id} {row.title}".casefold() for term in terms) for row in group
-    )]
+    for group in groups.values():
+        if not terms:
+            yield group[0], group
+            continue
+        for row in group:
+            text = f"{row.tool} {row.session_id} {row.title}".casefold()
+            if all(term in text for term in terms):
+                yield row, group
+                break
+
+
+def grouped_archives(records, query=""):
+    return [group for _, group in archive_matches(records, query)]
 
 
 def read_excerpt(path):
