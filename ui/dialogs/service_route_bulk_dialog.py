@@ -212,13 +212,28 @@ class RouteBulkDialog(DraftChoiceDialog):
                                 or group == "sites" and not row["always"] and not key.startswith("custom:"))
         self._changed()
 
+    def _selection(self):
+        operation = self._operation.get()
+        chosen, skipped = [], 0
+        for row in self._rows:
+            key = row["id"]
+            if not self._vars[key].get():
+                continue
+            if ((operation in (ENABLE, DISABLE) and row["always"])
+                    or (operation == TAGGED and not preferred_network_type(key))):
+                skipped += 1
+            else:
+                chosen.append(key)
+        return chosen, skipped
+
     def _changed(self):
-        count = sum(var.get() for var in self._vars.values())
+        chosen, skipped = self._selection()
+        count = len(chosen)
         ready = self._operation.get() != SET_ROUTE or bool(self._profile_id)
         self._apply_button.configure(state="normal" if count and ready else "disabled", text=f"确认 {count} 项，返回编辑")
         prefix = "已带入筛选 · " if self._initial_selection else ""
-        self._selection_note.configure(text=f"{prefix}勾选要修改的目标 · {count} / {len(self._vars)}")
-        self._update_status(count=count, ready=ready)
+        self._selection_note.configure(text=f"{prefix}勾选要修改的目标 · {count + skipped} / {len(self._vars)}")
+        self._update_status(count=count, skipped=skipped, ready=ready)
 
     def _schedule_target_layout(self, event=None):
         # CTkFrame.bind delegates to its canvas, so real Configure events use
@@ -246,12 +261,17 @@ class RouteBulkDialog(DraftChoiceDialog):
             self._target_checks[service].grid(row=row, column=column * 2, sticky="nw", padx=(4, 4), pady=5)
             self._target_labels[service].grid(row=row, column=column * 2 + 1, sticky="ew", padx=(0, 12), pady=5)
 
-    def _update_status(self, *, count=None, ready=None):
-        count = sum(var.get() for var in self._vars.values()) if count is None else count
+    def _update_status(self, *, count=None, skipped=0, ready=None):
+        if count is None:
+            chosen, skipped = self._selection()
+            count = len(chosen)
         if ready is None:
             ready = self._operation.get() != SET_ROUTE or bool(self._profile_id)
         if self._status_error:
             text = self._status_error
+        elif skipped:
+            text = (f"将处理 {count} 项，跳过 {skipped} 项不适用的目标。" if count else
+                    "所选目标不适用，请更换线路或目标。")
         elif not count:
             text = "请勾选目标并选择访问线路。" if not ready else "请勾选要修改的目标。"
         elif not ready:
@@ -364,7 +384,7 @@ class RouteBulkDialog(DraftChoiceDialog):
     def _commit(self):
         if self._closed:
             return
-        chosen = [key for key, var in self._vars.items() if var.get()]
+        chosen, _ = self._selection()
         if not chosen:
             return
         if self._operation.get() == SET_ROUTE and not self._profile_id:

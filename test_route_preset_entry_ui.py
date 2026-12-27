@@ -139,7 +139,7 @@ def test_preset_previews_hong_kong_exclusion_before_any_save(tk_root, opened, al
     ][:1 if all_hk else 2]
     parent, saved = opened(catalog_loader=lambda: sources)
     child = _ready(tk_root, parent)
-    child._preview_tab.invoke()
+    assert child._view == "preview"
     tk_root.update()
     text = child._preview_rows["openai"][1].cget("text")
     assert "香港" in text
@@ -161,7 +161,7 @@ def test_manual_hk_is_kept_but_visible_as_needing_attention(tk_root, opened):
     original["service_node_bindings"]["openai"] = "h1"
     parent, saved = opened(catalog_loader=lambda: sources, load_preferences=lambda _: original)
     child = _ready(tk_root, parent)
-    child._preview_tab.invoke()
+    assert child._view == "preview"
     tk_root.update()
     assert "保留 · 需检查" in child._preview_rows["openai"][0].cget("text")
     assert "香港" in child._preview_rows["openai"][1].cget("text")

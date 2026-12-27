@@ -105,7 +105,9 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
         requests = []
         monkeypatch.setattr(tab, f"_measure_{prefix}subscription_latencies", lambda **kwargs: requests.append(kwargs))
         missing.configure(state="normal")
-        scoped_test = getattr(tab, f"_{prefix}latency_button")
+        quality = getattr(tab, f"_{prefix}quality_button")
+        prepare = getattr(tab, f"_{prefix}use_node_button")
+        selected = getattr(tab, f"_{prefix}selected_label")
         name_entry.insert(0, "尚未保存的订阅名称")
         url_entry.insert(0, "https://subscription.example.invalid/synthetic")
         auto_var.set(True)
@@ -132,13 +134,15 @@ def test_advanced_controls_stay_folded_and_preserve_draft_across_layout(tk_root,
             assert missing.winfo_viewable()
             assert missing.winfo_rootx() + missing.winfo_width() <= tab.winfo_rootx() + tab.winfo_width() + 2
             missing.invoke()
-            assert not scoped_test.winfo_viewable()
+            assert not quality.winfo_viewable()
+            assert prepare.cget("text") == "替换手工配置"
+            assert "手工配置优先" in selected.cget("text")
             assert cancel.winfo_viewable()
             cancel.invoke()
             advanced.invoke()
             settle(tk_root)
             assert all_test.winfo_viewable()
-            assert scoped_test.winfo_viewable()
+            assert quality.winfo_viewable()
             all_test.invoke()
             advanced.invoke()
             disclosure.toggle.invoke()

@@ -253,11 +253,100 @@ def test_failed_apply_preserves_draft_and_successful_servers_are_not_reapplied(e
     assert saved == [first]
     assert dialog._originals[first] == dialog._drafts[first]
     assert dialog._originals[second] != dialog._drafts[second]
-    dialog._apply()
+    assert dialog._details.get("1.0", "end").startswith("失败  ·  " + second)
+    assert dialog._retry_button.winfo_viewable()
+    assert not dialog._save_button.winfo_manager()
+    dialog._retry_button.invoke()
     dialog._scope_confirm_dialog._confirm()
     _wait(root, lambda: not dialog._busy)
     assert saved == [first]
     assert "服务器暂时无法连接" in dialog._details.get("1.0", "end")
+
+
+def test_back_from_partial_failure_edits_and_undoes_only_failed_destination(editor):
+    root, dialog, saved = editor
+    first, second = dialog._scopes
+    dialog._select_node("claude", "日本 · 家宽 01")
+    dialog._copy_to_scopes([second])
+
+    def apply(scope, *_):
+        saved.append(scope)
+        if scope == second:
+            raise RuntimeError("模拟失败")
+        return "已应用"
+
+    dialog._applier = apply
+    dialog._save_button.invoke()
+    _wait(root, lambda: not dialog._busy)
+    assert dialog._back_button.cget("text") == "编辑失败位置"
+    dialog._back_button.invoke()
+    root.update()
+    assert dialog._scope == dialog._scope_combo.get() == second
+    assert dialog._pending_scopes() == (second,)
+    assert dialog._reset_button.winfo_viewable()
+    dialog._reset_button.invoke()
+    assert not dialog._pending_scopes()
+    assert dialog._drafts[first]["service_node_bindings"]["claude"] == "one"
+    assert dialog._drafts[second]["service_node_bindings"]["claude"] == "two"
+    assert saved == [first, second]
+
+
+def test_other_server_draft_stays_identifiable_when_switching_tabs(editor):
+    root, dialog, saved = editor
+    first, second = dialog._scopes
+    dialog._select_node("claude", "日本 · 家宽 01")
+    dialog._switch_scope(second)
+    root.update()
+    assert dialog._destinations.winfo_viewable()
+    assert first in dialog._destinations.cget("text") and second not in dialog._destinations.cget("text")
+    dialog._preview_toggle.invoke()
+    assert dialog._preview.get("1.0", "end").splitlines()[0] == "将应用到 " + first
+    dialog._back_button.invoke()
+    dialog._save_button.invoke()
+    _wait(root, lambda: not dialog._busy)
+    assert [scope for scope, *_ in saved] == [first]
+    assert not dialog._destinations.winfo_manager()
+    assert not dialog._save_button.winfo_manager()
+    assert dialog._close_button.cget("text") == "完成"
+
+
+def test_retry_reapply_without_draft_keeps_original_target_and_rechecks_guards(editor, monkeypatch):
+    root, dialog, saved = editor
+    first, second = dialog._scopes
+    def apply(scope, *_):
+        saved.append(scope)
+        if len(saved) == 1:
+            raise RuntimeError("模拟连接超时")
+        return "已恢复"
+    dialog._applier = apply
+    dialog._reapply_current()
+    _wait(root, lambda: not dialog._busy)
+    assert dialog._retry_button.winfo_viewable() and not dialog._pending_scopes()
+    def unavailable(*_args):
+        raise RuntimeError("模拟线程启动失败")
+    with monkeypatch.context() as patch:
+        patch.setattr("ui.dialogs.service_routes_dialog.threading.Thread.start", unavailable)
+        dialog._retry_button.invoke()
+    assert not dialog._busy and saved == [first]
+    assert dialog._results_open and dialog._retry_button.cget("state") == "normal"
+    assert "模拟连接超时" in dialog._details.get("1.0", "end")
+    dialog._scope = second
+    dialog._retry_button.invoke()
+    assert not dialog._busy and saved == [first]
+    dialog._scope = first
+    dialog._contexts[first]["_authority_missing"] = True
+    prompts = []
+    monkeypatch.setattr("ui.dialogs.service_routes_dialog.ConfirmDialog", lambda *_, **kw: prompts.append(kw))
+    dialog._retry_button.invoke()
+    assert saved == [first] and prompts
+    prompts[0]["on_confirm"]()
+    _wait(root, lambda: not dialog._busy)
+    assert saved == [first, first]
+    assert not dialog._retry_button.winfo_manager()
+    dialog._back_button.invoke()
+    root.update()
+    assert dialog._close_button.cget("text") == "关闭"
+    assert dialog._save_button.cget("state") == "disabled"
 
 
 def test_custom_target_add_remove_and_invalid_input_feedback(editor):

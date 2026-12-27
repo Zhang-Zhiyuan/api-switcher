@@ -131,31 +131,78 @@ def test_details_disclosure_never_changes_draft_and_restores_order(preset, tk_ro
     assert view._plan == original and not accepted
 
 
-def test_adjustment_back_returns_to_current_results_without_accepting(preset, tk_root):
+def test_discard_reverts_to_the_last_reviewed_plan_without_accepting(preset, tk_root):
     view, accepted = preset()
+    assert view._accept_button.cget("text") == "写入草稿"
     view._setup_tab.invoke()
+    assert not view._setup_tab.winfo_manager()
+    assert view._back_button.cget("text") == "放弃调整"
+    assert view._accept_button.cget("text") == "查看调整结果"
     view._scheme.set(ROUTE_PRESETS["ai_only"]["label"])
+    view._replace.set(True)
+    label = next(label for label, key in view._options["residential"].items() if key)
+    view._source_combos["residential"].set(label)
     view._refresh()
+    view._accept_button.invoke()
+    assert "直连" in view._summary_rows["sites"][2].cget("text")
+    before = copy.deepcopy((view._choices(), view._plan))
+    view._setup_tab.invoke()
+    view._source_combos["residential"].set("自动推荐")
+    view._replace.set(False)
+    view._ai_strategy.set(AI_NODE_STRATEGIES["auto"])
+    view._scheme.set(ROUTE_PRESETS["datacenter"]["label"])
+    view._refresh()
+    assert view._source_combos["residential"].cget("state") == "disabled"
     view._back_button.invoke()
     tk_root.update()
     assert view._view == "preview" and not accepted
-    assert "直连" in view._summary_rows["sites"][2].cget("text")
+    assert (view._choices(), view._plan) == before
     assert view._reviewed_choices == view._choices()
     view._back_button.invoke()
     assert not view.winfo_exists() and not accepted
 
 
-def test_invalid_adjustment_can_still_be_cancelled(preset, tk_root):
+def test_discard_invalid_adjustment_clears_error_and_restores_valid_plan(preset, tk_root):
     view, accepted = preset()
     view._strict_privacy = True
+    view._setup_tab.invoke()
     view._scheme.set(ROUTE_PRESETS["ai_only"]["label"])
     view._refresh()
     tk_root.update()
     assert view._plan is None and view._view == "setup"
     assert "严格隐私" in view._error_detail.cget("text")
+    assert view._back_button.cget("text") == "放弃调整"
+    view._back_button.invoke()
+    tk_root.update()
+    assert view._view == "preview" and view._plan is not None and not accepted
+    assert not view._error_detail.winfo_manager() and not view._error_detail.cget("text")
+    assert view._choices()["preset_id"] == "balanced"
     assert view._back_button.cget("text") == "取消"
     view._back_button.invoke()
     assert not view.winfo_exists() and not accepted
+
+
+def test_discard_never_restores_prior_ai_permission(preset, tk_root):
+    view, accepted = preset()
+    view._setup_tab.invoke()
+    view._ai_strategy.set(AI_NODE_STRATEGIES["auto"])
+    view._refresh()
+    view._accept_button.invoke()
+    view._auto_ack_checkbox.toggle()
+    assert view._auto_ack.get()
+    view._setup_tab.invoke()
+    view._ai_strategy.set(AI_NODE_STRATEGIES["fixed"])
+    view._refresh()
+    view._back_button.invoke()
+    tk_root.update()
+    assert view._view == "preview" and view._choices()["ai_strategy"] == "auto"
+    assert not view._auto_ack.get() and view._auto_ack_checkbox.winfo_viewable()
+    assert view._accept_button.cget("state") == "disabled"
+    view._accept()
+    assert not accepted
+    view._auto_ack_checkbox.toggle()
+    view._accept_button.invoke()
+    assert len(accepted) == 1 and accepted[0]["ai_strategy"] == "auto"
 
 
 @pytest.mark.parametrize("mode", ["unchanged", "missing", "replacement"])

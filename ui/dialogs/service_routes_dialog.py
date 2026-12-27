@@ -22,6 +22,7 @@ from ui.widgets.service_route_overview import route_changes, route_description
 
 DEFAULT_NODE = "订阅首选 + 故障切换"
 AUTO_PROFILE = "按用途重新分配"
+UNASSIGNED_SITE = "未设置（可智能分配）"
 MISSING_PROFILE = "订阅已失效，请重新选择"
 MISSING_NODE = "固定节点已失效，请重新选择"
 
@@ -102,6 +103,7 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         self._default_notices = {}
         self._preview_open = False
         self._results_open = False
+        self._failed_scopes = ()
         self._more_open = False
         self._content_view = None
         self._custom_open = False
@@ -136,7 +138,8 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         self._scope_toolbar = toolbar
         toolbar.pack(fill="x")
         toolbar.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(toolbar, text="应用位置", font=font(12), text_color=COLORS["text"]).grid(row=0, column=0, padx=(0, 8))
+        ctk.CTkLabel(toolbar, text="当前编辑" if len(self._scopes) > 1 else "应用位置",
+                     font=font(12), text_color=COLORS["text"]).grid(row=0, column=0, padx=(0, 8))
         self._scope_combo = ctk.CTkComboBox(
             toolbar, values=self._scopes, width=225, state="readonly",
             command=self._switch_scope, **combo_style(),
@@ -240,6 +243,9 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         note.grid(row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 8))
         self._footer_note = note
         bind_wraplength(self._more_tools, note, padding=20)
+        self._destinations = ctk.CTkLabel(footer, text="", font=font(12, "bold"), anchor="w",
+                                          text_color=COLORS["warning"], justify="left", height=20)
+        bind_wraplength(self, self._destinations, padding=44)
         self._status = ctk.CTkLabel(footer, text="正在加载…", font=font(12), anchor="w", justify="left", height=22)
         self._status.pack(fill="x", padx=20)
         bind_wraplength(self, self._status, padding=44)
@@ -250,7 +256,8 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         actions = ctk.CTkFrame(footer, fg_color="transparent")
         self._actions = actions
         actions.pack(fill="x", padx=20, pady=(4, 8))
-        self._reset_button = ctk.CTkButton(actions, text="撤销修改", command=self._reset, width=100,
+        self._reset_button = ctk.CTkButton(actions, text="撤销当前位置" if len(self._scopes) > 1 else "撤销修改",
+                                         command=self._reset, width=100,
                                          state="disabled", **button_style("secondary", compact=True))
         self._reload_button = ctk.CTkButton(self._more_tools, text="重读订阅缓存", command=self._reload_catalog, width=100,
                                           state="disabled", **button_style("secondary", compact=True))
@@ -258,6 +265,8 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
                                             state="disabled", **button_style("secondary", compact=True))
         self._save_button = ctk.CTkButton(actions, text="保存并应用", command=self._apply, width=112,
                                         state="disabled", **button_style("accent"))
+        self._retry_button = ctk.CTkButton(actions, text="重试失败项", command=self._retry_failed, width=112,
+                                         **button_style("accent"))
         self._close_button = ctk.CTkButton(actions, text="关闭", command=self._close, width=70,
                                          **button_style("secondary", compact=True))
         self._back_button = ctk.CTkButton(actions, text="返回编辑", command=self._toggle_preview, width=90,
@@ -299,6 +308,14 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         if self._results_open:
             self._results_open = False
             self._preview_open = False
+            if self._failed_scopes and self._scope not in self._failed_scopes:
+                self._switch_scope(self._failed_scopes[0])
+                if not self._visible_services:
+                    self._clear_filters()
+                self._table._parent_canvas.yview_moveto(0)
+                return
+            self._changed()
+            return
         else:
             self._preview_open = not self._preview_open
         self._update_preview()
@@ -333,6 +350,8 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         """Review/results use the content area, never shrink the editor footer."""
         view = "preview" if self._preview_open else "results" if self._results_open else "edit"
         _configure_changed(self._preview_toggle, text="返回编辑" if view != "edit" else "修改清单")
+        _configure_changed(self._back_button, text="编辑失败位置" if view == "results" and self._failed_scopes else "返回编辑")
+        _configure_changed(self._close_button, text="完成" if view == "results" and not self._failed_scopes else "关闭")
         self._layout_actions()
         if view == self._content_view:
             return
@@ -355,7 +374,12 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
                 self._custom_open = False
                 self._custom_form.pack_forget()
                 self._custom_toggle.configure(text="＋ 自定义")
-            self._review_heading.configure(text="修改清单与规则说明" if view == "preview" else "应用结果")
+            heading = "应用结果"
+            if view == "preview":
+                heading = "修改清单与规则说明"
+            elif self._failed_scopes:
+                heading = "部分应用失败" if len(self._failed_scopes) < self._last_apply_count else "应用失败"
+            self._review_heading.configure(text=heading)
             self._review_heading.pack(fill="x", pady=(0, 6))
             (self._preview if view == "preview" else self._details).pack(fill="both", expand=True)
 
@@ -364,39 +388,57 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         if not self._preview_open or not self._drafts:
             return
         lines = []
+        pending = self._pending_scopes()
+        if len(self._scopes) > 1 and pending:
+            lines.extend(["将应用到 " + "、".join(pending), ""])
+        if not pending:
+            lines.extend([f"没有未保存修改。再次应用只处理当前位置：{self._scope}。", ""])
+        # Saving includes every dirty destination, which can exclude the
+        # currently displayed source of a copy. Flag risks before a long diff.
+        rules = []
+        for scope in pending or (self._scope,):
+            preview = self._preflight(scope)
+            context = self._contexts.get(scope, {})
+            if preview["privacy_conflict"]:
+                lines.append(f"[{scope}] 无法应用：直连目标与该设备的严格隐私模式冲突，请调整后再保存。")
+            elif preview["direct"] and context.get("strict_privacy") is None:
+                lines.append(f"[{scope}] 直连依赖目标设备自身网络，远端严格隐私状态将在应用时核验。")
+            if context.get("_authority_missing"):
+                lines.append(f"[{scope}] 本机尚无此服务器的分流记录。若远端已有分流，请先恢复本地记录，避免用空白草稿重建。")
+            if preview["overlaps"]:
+                rules.extend(self._describe_overlaps(scope, preview["overlaps"]))
+        if lines and lines[-1]:
+            lines.append("")
         for item in self._changes:
             lines.extend([f"[{item['scope']}] {item['label']}", f"  原：{item['before']}",
                           f"  新：{'移除目标及其独立绑定' if item['removed'] else item['after']}", ""])
-        text = "\n".join(lines) if lines else f"没有未保存修改。再次应用只处理当前位置：{self._scope}。"
-        notices = self._default_notices.get(self._scope, [])
-        if notices:
-            text += "\n\n按用途分流说明：\n" + "\n".join(notices)
-        preview = self._preflight(self._scope)
-        rows = {row["id"]: row for row in proxy_routing.route_rows(self._drafts[self._scope])}
-        def describe(service):
-            row = rows[service]
-            description = route_description(row, self._drafts[self._scope], self._catalog)
-            return f"{row['label']}（{description['profile']}）"
-        text += ("\n\n规则覆盖 / 生效范围（当前位置草稿，非运行态）：\n"
-                 "同一目标以自定义设置为准；子域名 / 更小网段优先。域名规则排在 IP 规则之前。\n"
-                 "沿用原规则不等于直连；直连需目标设备自身网络可达，不能与严格隐私同时启用。")
-        for notice in preview["overlaps"][:40]:
-            label = "覆盖" if notice["kind"] == "override" else f"子范围例外于 {notice['parent']}"
-            text += f"\n• {notice['target']}：{label}；{describe(notice['shadowed'])} → {describe(notice['winner'])}"
-        if len(preview["overlaps"]) > 40:
-            text += f"\n另有 {len(preview['overlaps']) - 40} 处覆盖 / 例外，请缩小目标范围后逐项核对。"
-        if not preview["overlaps"]:
-            text += "\n未发现不同出口间的重叠规则。"
-        if preview["privacy_conflict"]:
-            text += "\n无法应用：直连目标与该设备的严格隐私模式冲突，请调整后再保存。"
-        elif preview["direct"] and self._contexts.get(self._scope, {}).get("strict_privacy") is None:
-            text += "\n直连依赖目标设备自身网络；远端严格隐私状态将在应用时核验。"
-        if self._contexts.get(self._scope, {}).get("_authority_missing"):
-            text += "\n本机尚无此服务器的分流记录。若远端已有分流，请先恢复本地记录，避免用空白草稿重建。"
+        for scope in dict.fromkeys((*pending, self._scope)):
+            notices = self._default_notices.get(scope)
+            if notices:
+                lines.extend([f"[{scope}] 按用途分流说明：", *notices, ""])
+        lines.extend(["规则覆盖 / 生效范围（草稿，非运行态）：",
+                      "同一目标以自定义设置为准；子域名 / 更小网段优先。域名规则排在 IP 规则之前。",
+                      "沿用原规则不等于直连；直连需目标设备自身网络可达，不能与严格隐私同时启用。"])
+        lines.extend(rules or ["未发现不同出口间的重叠规则。"])
         self._preview.configure(state="normal")
         self._preview.delete("1.0", "end")
-        self._preview.insert("1.0", safe_feedback_text(text))
+        self._preview.insert("1.0", safe_feedback_text("\n".join(lines)))
+        self._preview.see("1.0")
         self._preview.configure(state="disabled")
+
+    def _describe_overlaps(self, scope, overlaps):
+        draft = self._drafts[scope]
+        rows = {row["id"]: row for row in proxy_routing.route_rows(draft)}
+        def describe(service):
+            row = rows[service]
+            description = route_description(row, draft, self._catalog)
+            return f"{row['label']}（{description['profile']}）"
+        yield f"[{scope}] 共 {len(overlaps)} 处覆盖 / 例外"
+        for notice in overlaps[:40]:
+            label = "覆盖" if notice["kind"] == "override" else f"子范围例外于 {notice['parent']}"
+            yield f"• {notice['target']}：{label}；{describe(notice['shadowed'])} → {describe(notice['winner'])}"
+        if len(overlaps) > 40:
+            yield f"另有 {len(overlaps) - 40} 处覆盖 / 例外，请缩小目标范围后逐项核对。"
 
     def _preflight(self, scope):
         draft = self._drafts[scope]
@@ -433,13 +475,17 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
             buttons.append(self._back_button)
         elif self._scope in self._drafts and self._drafts[self._scope] != self._originals[self._scope]:
             buttons.append(self._reset_button)
-        buttons.extend((self._close_button, self._save_button))
+        buttons.append(self._close_button)
+        if not self._results_open:
+            buttons.append(self._save_button)
+        elif self._failed_scopes:
+            buttons.append(self._retry_button)
         columns = min(columns, len(buttons))
         signature = (columns, tuple(buttons))
         if signature == self._action_columns:
             return
         self._action_columns = signature
-        for button in (self._reset_button, self._back_button, self._close_button, self._save_button):
+        for button in (self._reset_button, self._back_button, self._close_button, self._save_button, self._retry_button):
             button.grid_forget()
         for col in range(4):
             self._actions.grid_columnconfigure(col, weight=1 if col < columns else 0, uniform="route-actions" if col < columns else "")
@@ -495,7 +541,10 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
             self._busy = False
             if self._drafts:
                 self._set_editable(True)
-                self._changed()
+                # A retry that never started must keep its original errors
+                # and destinations, including reapply with no dirty draft.
+                if not self._results_open:
+                    self._changed()
             detail = safe_feedback_text(str(exc)) or type(exc).__name__
             recovery = "草稿和现有线路未改变，可重试或关闭。" if self._drafts else "请关闭窗口后重新打开。"
             self._status.configure(text=f"后台任务未启动：{detail}。{recovery}", text_color=COLORS["danger"])
@@ -681,14 +730,19 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
             self._set_editable(True)
             self._preview_open = False
             self._changed()
-            lines = [f"{scope}: {message}" for scope, _prefs, message in succeeded]
-            lines.extend(f"{scope}: {error}" for scope, error in errors)
-            self._status.configure(text=f"已处理 {len(succeeded)} 个位置，未成功 {len(errors)} 个。"
-                                       + ("未成功项保留草稿，可再次应用重试。" if errors else ""),
+            self._failed_scopes = tuple(scope for scope, _ in errors)
+            self._last_apply_count = len(succeeded) + len(errors)
+            self._destinations.pack_forget()
+            lines = [f"失败  ·  {scope}\n{error}" for scope, error in errors]
+            lines.extend(f"成功  ·  {scope}\n{message}" for scope, _prefs, message in succeeded)
+            self._retry_button.configure(text=f"重试失败项（{len(errors)}）" if len(errors) > 1 else "重试失败项")
+            self._status.configure(text=f"成功 {len(succeeded)} 个位置"
+                                       + (f" · 失败 {len(errors)} 个。重试只处理失败位置。" if errors else "，已全部应用。"),
                                    text_color=COLORS["warning"] if errors else COLORS["success"])
             self._details.configure(state="normal")
             self._details.delete("1.0", "end")
-            self._details.insert("1.0", safe_feedback_text("\n".join(lines)))
+            self._details.insert("1.0", safe_feedback_text("\n\n".join(lines)))
+            self._details.see("1.0")
             self._details.configure(state="disabled")
             self._results_open = True
             self._sync_content_view()
@@ -731,7 +785,7 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
                 label += " · " + ("家宽" if profile["network_type"] == "residential" else "非家宽")
             if not profile["nodes"]:
                 label += " · 请先拉取"
-            if label in (AUTO_PROFILE, DIRECT_PROFILE, ORIGINAL_RULES, RESUME_ROUTE):
+            if label in (AUTO_PROFILE, DIRECT_PROFILE, ORIGINAL_RULES, RESUME_ROUTE, UNASSIGNED_SITE, MISSING_PROFILE):
                 label += "（订阅）"
             label = _unused_label(label, mapping, suffixes)
             mapping[label] = profile["id"]
@@ -841,13 +895,17 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
                 label = DIRECT_PROFILE
         active = bool(row["enabled"].get())
         row["saved_choice"] = label
+        # An absent switch can be filled by a preset. Explicit False is an
+        # opt-out even though both currently use the device's original rules.
+        unassigned = (not active and not service.startswith("custom:") and service not in draft["builtin_sites"]
+                      and not profile_id and not mode)
         if not active:
-            label = ORIGINAL_RULES
+            label = UNASSIGNED_SITE if unassigned else ORIGINAL_RULES
         profile_labels = list(profiles)
         profile_labels.insert(1, DIRECT_PROFILE)
         if not row["always"]:
             profile_labels.insert(0, ORIGINAL_RULES)
-            if not active:
+            if not active and not unassigned:
                 profile_labels.insert(1, RESUME_ROUTE)
         _configure_changed(row["profile"], state="disabled" if self._busy else "readonly", values=[
             *profile_labels, *([AUTO_PROFILE] if preferred_network_type(service) else []),
@@ -872,7 +930,8 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         state = "自定义目标共用设置" if service == "custom" else ("专用线路" if active else "沿用代理范围")
         preferred = preferred_network_type(service)
         if not active:
-            state += " · 原线路已保留"
+            if not unassigned:
+                state += " · 原线路已保留" if profile_id or mode or service.startswith("custom:") else " · 已关闭"
         elif mode == "direct":
             state += " · 手动直连"
         elif preferred:
@@ -889,18 +948,28 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         _configure_changed(row["tile"], border_width=1 if dirty or description["warning"] else 0,
                                border_color=COLORS["warning"] if description["warning"] else COLORS["accent"] if dirty else COLORS["border_soft"])
 
-    def _row_changed(self, service):
+    def _row_changed(self, service, *, compared_to=None):
         def value(preferences):
             enabled = True
             if service.startswith("custom:"):
                 enabled = next((item for item in preferences["custom_targets"] if f"custom:{item['id']}" == service), None)
             elif not self._rows[service]["always"]:
-                enabled = bool(preferences["builtin_sites"].get(service))
+                enabled = preferences["builtin_sites"].get(service)
             return (enabled, preferences["service_profile_bindings"].get(service, ""),
                     preferences["service_node_bindings"].get(service, ""),
                     tuple(preferences.get("service_node_pools", {}).get(service, [])),
                     preferences.get("service_route_modes", {}).get(service, ""))
-        return value(self._drafts[self._scope]) != value(self._originals[self._scope])
+        original = self._originals[self._scope] if compared_to is None else compared_to
+        return value(self._drafts[self._scope]) != value(original)
+
+    def _record_switch_choice(self, service):
+        # Reversing a toggle on an unassigned site must restore eligibility
+        # for recommendations. A reselected subscription remains intentional.
+        protected = self._manually_edited[self._scope]
+        if self._row_changed(service) or service in self._drafts[self._scope]["service_profile_bindings"]:
+            protected.add(service)
+        else:
+            protected.discard(service)
 
     def _layout_rows(self):
         for service, row in self._rows.items():
@@ -1124,7 +1193,6 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
             return
         if self._rows[service]["always"]:
             return
-        self._manually_edited[self._scope].add(service)
         self._rows[service]["enabled"].set(bool(enabled))
         draft = self._drafts[self._scope]
         if service.startswith("custom:"):
@@ -1133,11 +1201,21 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
                     item["enabled"] = enabled
         else:
             draft["builtin_sites"][service] = enabled
+        self._record_switch_choice(service)
         self._changed(service)
 
     def _changed(self, service=""):
         self._results_open = False
-        count = sum(self._drafts[scope] != self._originals[scope] for scope in self._scopes)
+        pending = self._pending_scopes()
+        count = len(pending)
+        if any(scope != self._scope for scope in pending):
+            destinations = "、".join(pending)
+            if len(destinations) > 54:
+                destinations = f"{destinations[:48]}… 共 {count} 个位置（见修改清单）"
+            self._destinations.configure(text=f"将应用到 {destinations}")
+            self._destinations.pack(fill="x", padx=20, before=self._status)
+        else:
+            self._destinations.pack_forget()
         self._changes = route_changes(self._originals, self._drafts, self._catalog)
         keys = ([service] + [key for key in self._rows if key.startswith("custom:") and service == "custom"]) if service else self._rows
         for key in keys:
@@ -1287,11 +1365,19 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
     def _accept_bulk_edit(self, scope, services, operation, **choices):
         if self._busy or self._closed or scope != self._scope:
             raise ValueError("当前位置已变化，请重新打开批量设置")
-        from ui.dialogs.service_route_bulk_dialog import apply_route_batch
+        from ui.dialogs.service_route_bulk_dialog import DISABLE, ENABLE, TAGGED, apply_route_batch
 
-        draft, notices = apply_route_batch(self._drafts[scope], self._catalog, services, operation, **choices)
+        before = self._drafts[scope]
+        draft, notices = apply_route_batch(before, self._catalog, services, operation, **choices)
         self._drafts[scope] = draft
-        self._manually_edited[scope].update(services)
+        # A skipped always-on target or failed recommendation is not a
+        # manual choice. Explicit subscription reselection remains protected.
+        for service in services:
+            if operation in (ENABLE, DISABLE, TAGGED):
+                if self._row_changed(service, compared_to=before):
+                    self._record_switch_choice(service)
+            else:
+                self._manually_edited[scope].add(service)
         self._default_notices[scope] = notices
         self._preview_open = False
         self._render()
@@ -1360,7 +1446,7 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
         state = "normal" if enabled else "disabled"
         for button in (self._copy_button, self._add_button, self._reset_button, self._save_button, self._reload_button,
                        self._tags_button, self._tag_routes_button, self._bulk_button, self._preset_button, self._legacy_cleanup_button,
-                       self._recovery_button, self._preview_toggle, self._reapply_button):
+                       self._recovery_button, self._preview_toggle, self._reapply_button, self._retry_button):
             if button:
                 button.configure(state=state)
         self._scope_combo.configure(state="readonly" if enabled and len(self._scopes) > 1 else "disabled")
@@ -1373,10 +1459,24 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
             self._refresh_row(service)
         if self._drafts:
             self._update_legacy_cleanup()
-        pending = any(value != self._originals.get(scope) for scope, value in self._drafts.items())
+        pending = bool(self._pending_scopes())
         self._save_button.configure(state="normal" if enabled and pending else "disabled")
         self._reapply_button.configure(state="normal" if enabled and self._drafts and not pending else "disabled")
         self._update_bulk_action(enabled=enabled)
+
+    def _pending_scopes(self):
+        return tuple(scope for scope, draft in self._drafts.items() if draft != self._originals.get(scope))
+
+    def _retry_failed(self):
+        if self._busy or self._closed or not self._results_open or not self._failed_scopes:
+            return
+        # A reapply has no dirty draft. Never fall through to reapplying a
+        # different host if the failed drafts have changed since the result.
+        targets = self._pending_scopes() or (self._scope,)
+        if targets != self._failed_scopes:
+            self._status.configure(text="待应用位置已变化，请返回编辑并核对。", text_color=COLORS["warning"])
+            return
+        self._apply()
 
     def _reapply_current(self):
         if self._busy or self._closed or not self._drafts:
@@ -1391,8 +1491,7 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
     def _apply(self, *, allow_missing=False, approved_scope_change=None):
         if self._closed or self._busy or not self._drafts:
             return
-        pending = {scope: copy.deepcopy(value) for scope, value in self._drafts.items()
-                   if value != self._originals[scope]}
+        pending = {scope: copy.deepcopy(self._drafts[scope]) for scope in self._pending_scopes()}
         if not pending:
             # Allow explicitly reapplying refreshed subscription caches.
             pending[self._scope] = copy.deepcopy(self._drafts[self._scope])
@@ -1403,6 +1502,10 @@ class ServiceRoutesDialog(ctk.CTkToplevel):
             return
         conflicts = [scope for scope in pending if self._preflight(scope)["privacy_conflict"]]
         if conflicts:
+            self._results_open = False
+            if self._scope not in conflicts:
+                self._switch_scope(conflicts[0])
+            self._clear_filters()
             self._preview_open = True
             self._update_preview()
             self._status.configure(text="未应用：以下位置的直连与严格隐私冲突：" + "、".join(conflicts),

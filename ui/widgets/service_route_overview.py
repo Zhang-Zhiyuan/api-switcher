@@ -138,18 +138,24 @@ def route_changes(originals, drafts, catalog):
                 inherited = (service.startswith("custom:") and not profiles.get(service)
                              and not preferences.get("service_route_modes", {}).get(service))
                 source = "custom" if inherited else service
-                return (row, profiles.get(service), nodes.get(service), profiles.get(source), nodes.get(source),
+                return (row, preferences.get("builtin_sites", {}).get(service),
+                        profiles.get(service), nodes.get(service), profiles.get(source), nodes.get(source),
                         preferences.get("service_route_modes", {}).get(service),
                         tuple(preferences.get("service_node_pools", {}).get(source, [])))
             if identity(original, old_row) == identity(draft, new_row) and old == new:
                 continue
-            def describe(row, description):
+            def describe(row, description, preferences):
                 if row is None:
                     return "未添加"
                 enabled = "启用" if row["enabled"] else "未启用（不新增专属规则）"
+                if not row["enabled"] and not service.startswith("custom:"):
+                    if preferences.get("builtin_sites", {}).get(service) is False:
+                        enabled = "已关闭（智能方案不会启用）"
+                    elif not description["bound"] and not preferences.get("service_route_modes", {}).get(service):
+                        enabled = "未设置（可智能分配）"
                 return f'{enabled} · {description["profile"]} → {description["node"]}'
             changes.append({"scope": scope, "service": service, "label": (new_row or old_row)["label"],
-                            "before": describe(old_row, old), "after": describe(new_row, new),
+                            "before": describe(old_row, old, original), "after": describe(new_row, new, draft),
                             "removed": new_row is None})
     return changes
 

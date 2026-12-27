@@ -211,7 +211,7 @@ class ProfileTabRendering:
             return
         self._profile_card_lists[1].render(accounts, self._create_account_card, lambda: EmptyState(
             self._account_cards_frame, f"暂无 {self._client_label} 官方账号",
-            f"先在 {self._client_label} 登录，再导入当前账号快照。", "导入当前账号", self._import_current_account,
+            f"先在 {self._client_label} 登录，再把本机登录保存为账号快照。", "保存本机登录", self._import_current_account,
         ), update_card=self._update_account_card)
 
     def _update_profile_card(self, card, item):

@@ -3,6 +3,7 @@
 These tests use synthetic widgets only: no Tk interpreter, proxy, or user data.
 """
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -220,6 +221,73 @@ def test_disappeared_checkbox_variable_is_ignored_without_changing_scope(view):
     variable.get = stale_variable
     action()
     assert not picker._checked_keys
+
+
+@pytest.fixture
+def toolbar(view, monkeypatch):
+    picker = view.picker
+    calls = []
+    picker._destroyed = picker._scope_test_visible = False
+    picker._render_after_id = None
+    picker._scope_label = Widget()
+    picker._batch_buttons = [Widget(command=picker._set_matching_checked), Widget(command=picker._clear_checked)]
+    picker._scope_test_button = Widget(command=picker._test_scope)
+    picker._on_test_scope = lambda: calls.append(picker.batch_items())
+    picker._search_entry = Variable("")
+    picker._filter_combo = Variable("全部")
+    picker._apply_responsive_layout = lambda: None
+    picker._update_scope_label = module.ProxyNodePicker._update_scope_label.__get__(picker)
+    monkeypatch.setattr(module, "is_active_tab", lambda _: True)
+    picker._request_render_nodes = lambda _ms: None
+
+    def render():
+        picker._page_nodes(picker._filtered_nodes())
+        picker._update_scope_label()
+
+    picker._render_nodes = render
+    return picker, calls
+
+
+def test_pending_search_reset_cannot_turn_uncheck_matches_into_select_all(toolbar):
+    picker, _ = toolbar
+    nodes = [node(1), node(2), node(3)]
+    picker.set_nodes(nodes)
+    picker._set_group_checked([picker._node_key(n) for n in nodes[:2]], True)
+    picker._search_entry.set("node-2.")
+    picker._render_nodes()
+    match = picker._batch_buttons[0]
+    assert match.values["text"] == "取消匹配项"
+    assert "筛选外 1" in picker._scope_label.values["text"]
+    picker._search_entry.set("")
+    match.invoke()  # Before the delayed redraw.
+    assert picker.checked_items() == nodes[:2]
+    assert match.values["text"] == "全选匹配"
+    match.invoke()
+    assert picker.checked_items() == nodes
+
+
+@pytest.mark.parametrize("action", ["select", "test"])
+@pytest.mark.parametrize("read_before_click", [False, True])
+def test_expiry_cannot_silently_expand_rendered_pending_scope(toolbar, action, read_before_click):
+    picker, calls = toolbar
+    nodes = [node(1), node(2)]
+    result = dict(ok=True, latency_ms=10, measured_at=datetime.now(timezone.utc).isoformat())
+    picker._filter_combo.set("待补测")
+    picker.set_nodes(nodes, {picker._node_key(nodes[0]): result})
+    assert picker.filtered_items() == nodes[1:]
+    result["measured_at"] = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    picker._metadata_next_expiry = 0
+    if read_before_click:
+        assert picker.filtered_items() == nodes
+    button = picker._batch_buttons[0] if action == "select" else picker._scope_test_button
+    button.invoke()
+    assert not picker.checked_items() and not calls
+    assert "当前筛选 2 个节点" in picker._scope_label.values["text"]
+    button.invoke()
+    if action == "select":
+        assert picker.checked_items() == nodes
+    else:
+        assert calls == [nodes]
 
 
 @pytest.mark.parametrize("kind", ["select", "check", "group", "quality"])

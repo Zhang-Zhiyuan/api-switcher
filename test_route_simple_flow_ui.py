@@ -173,7 +173,12 @@ def test_scaling_while_reviewing_keeps_hidden_editor_pack_anchors(editor, monkey
             ctk.set_widget_scaling(scale)
             root.update()
             assert not dialog._table.winfo_viewable()
-            assert dialog._save_button.winfo_viewable()
+            assert dialog._back_button.winfo_viewable()
+            assert dialog._close_button.winfo_viewable()
+            assert bool(dialog._save_button.winfo_viewable()) == (view == "preview")
+            if view == "results":
+                assert dialog._close_button.cget("text") == "完成"
+                assert not dialog._retry_button.winfo_viewable()
         dialog._preview_toggle.invoke()
         root.update()
         assert dialog._content_view == "edit"

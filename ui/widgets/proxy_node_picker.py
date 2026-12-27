@@ -80,11 +80,14 @@ class ProxyNodePicker(ctk.CTkFrame):
     # bounded even with long names, and let users jump directly between pages.
     PAGE_SIZE = 40
 
-    def __init__(self, master, on_select=None, on_scope_change=None, on_group_quality=None, **kwargs):
+    def __init__(self, master, on_select=None, on_scope_change=None, on_group_quality=None,
+                 on_test_scope=None, **kwargs):
         super().__init__(master, fg_color="transparent", **kwargs)
         self._on_select = on_select
         self._on_scope_change = on_scope_change
         self._on_group_quality = on_group_quality
+        self._on_test_scope = on_test_scope
+        self._scope_test_visible = False
         self._nodes = []
         self._latency_results = {}
         self._quality_results = {}
@@ -121,6 +124,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         self._last_visible_count = 0
         self._page_index = 0
         self._page_filter_snapshot = None
+        self._page_match_snapshot = None
         self._page_bar = None
         self._page_label = None
         self._previous_page_button = None
@@ -129,6 +133,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         self._metadata_checked_at = None
         self._metadata_next_expiry = None
         self._filter_cache_key = None
+        self._filter_match_keys = set()
         self._filter_cache_nodes = ()
         self._search_entry = None
         self._filter_combo = None
@@ -167,6 +172,9 @@ class ProxyNodePicker(ctk.CTkFrame):
             "<KeyRelease>",
             lambda _event: self._request_render_nodes(self.SEARCH_RENDER_DELAY_MS),
         )
+        for event in ("<<Paste>>", "<<Cut>>"):
+            self._search_entry.bind(event, lambda _event: self._request_render_nodes(self.SEARCH_RENDER_DELAY_MS))
+        self._search_entry.bind("<Escape>", self._clear_search)
 
         self._filter_bar = ctk.CTkFrame(toolbar, fg_color="transparent")
         self._filter_bar.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
@@ -217,8 +225,8 @@ class ProxyNodePicker(ctk.CTkFrame):
         self._quality_combo.grid(row=0, column=1, sticky="ew")
         self._filter_reset_button = ctk.CTkButton(
             self._filter_bar,
-            text="重置",
-            width=58,
+            text="重置筛选",
+            width=74,
             command=self._reset_filters,
             **button_style("secondary", compact=True),
         )
@@ -241,19 +249,24 @@ class ProxyNodePicker(ctk.CTkFrame):
             self._scope_bar,
             text="全选匹配",
             width=84,
-            command=lambda: self._set_matching_checked(True),
+            command=self._set_matching_checked,
             **button_style("secondary", compact=True),
         )
         match_button.grid(row=0, column=1, sticky="e", padx=(8, 6))
         clear_button = ctk.CTkButton(
             self._scope_bar,
-            text="清空匹配",
+            text="清空勾选",
             width=84,
-            command=lambda: self._set_matching_checked(False),
+            command=self._clear_checked,
+            state="disabled",
             **button_style("secondary", compact=True),
         )
         clear_button.grid(row=0, column=2, sticky="e")
         self._batch_buttons = [match_button, clear_button]
+        self._scope_test_button = ctk.CTkButton(
+            self._scope_bar, text="快测勾选", width=86, state="disabled",
+            command=self._test_scope, **button_style("primary", compact=True),
+        )
 
         self._summary_label = ctk.CTkLabel(
             self,
@@ -330,7 +343,9 @@ class ProxyNodePicker(ctk.CTkFrame):
     def _apply_responsive_layout(self) -> None:
         width = self._logical_layout_width()
         filter_columns, scope_stacked = _proxy_node_picker_layout(width)
-        state = (filter_columns, scope_stacked)
+        if self._scope_test_visible and width < 520:
+            scope_stacked = True
+        state = (filter_columns, scope_stacked, self._scope_test_visible, width < 284)
         if state == self._responsive_state:
             return
         self._responsive_state = state
@@ -350,21 +365,21 @@ class ProxyNodePicker(ctk.CTkFrame):
                 pady=(0 if index < filter_columns else 5, 0),
             )
 
-        match_button, clear_button = self._batch_buttons
-        if scope_stacked:
-            self._scope_bar.grid_columnconfigure(0, weight=1)
-            self._scope_bar.grid_columnconfigure(1, weight=1)
-            self._scope_bar.grid_columnconfigure(2, weight=0)
-            self._scope_label.grid(row=0, column=0, columnspan=2, sticky="ew")
-            match_button.grid(row=1, column=0, sticky="ew", padx=(0, 4), pady=(5, 0))
-            clear_button.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(5, 0))
+        buttons = list(self._batch_buttons)
+        if self._scope_test_visible:
+            buttons.append(self._scope_test_button)
         else:
-            self._scope_bar.grid_columnconfigure(0, weight=1)
-            self._scope_bar.grid_columnconfigure(1, weight=0)
-            self._scope_bar.grid_columnconfigure(2, weight=0)
-            self._scope_label.grid(row=0, column=0, columnspan=1, sticky="ew")
-            match_button.grid(row=0, column=1, sticky="e", padx=(8, 6), pady=0)
-            clear_button.grid(row=0, column=2, sticky="e", pady=0)
+            self._scope_test_button.grid_forget()
+        columns = min(2, len(buttons)) if width < 284 else len(buttons)
+        for column in range(4):
+            stretch = column < columns if scope_stacked else column == 0
+            self._scope_bar.grid_columnconfigure(column, weight=int(stretch), uniform="scope" if stretch else "")
+        self._scope_label.grid(row=0, column=0, columnspan=columns if scope_stacked else 1, sticky="ew")
+        for index, button in enumerate(buttons):
+            column = index % columns if scope_stacked else index + 1
+            button.grid(row=1 + index // columns if scope_stacked else 0, column=column,
+                        columnspan=columns if index >= columns else 1, sticky="ew",
+                        padx=(6 if column else 0, 0), pady=(5 if scope_stacked else 0, 0))
 
     def set_nodes(self, nodes, latency_results=None, selected_key: str = "", quality_results=None, *, prefer_quality=None):
         previous_key = self._selected_key
@@ -462,6 +477,8 @@ class ProxyNodePicker(ctk.CTkFrame):
                     pass
         self._set_visible_rows_enabled(self._enabled)
         self._update_page_controls()
+        if self.__dict__.get("_scope_test_button") is not None:
+            self._update_scope_label()
 
     def selected_key(self) -> str:
         return self._selected_key
@@ -551,6 +568,12 @@ class ProxyNodePicker(ctk.CTkFrame):
                 return True
         return False
 
+    def _clear_search(self, _event=None):
+        if self._node_action_is_current() and self._search_entry.get():
+            self._search_entry.delete(0, "end")
+            self._render_nodes()
+            return "break"
+
     def _reset_filters(self):
         self._page_index = 0
         try:
@@ -581,6 +604,10 @@ class ProxyNodePicker(ctk.CTkFrame):
     def _page_nodes(self, matches):
         """Bound native widgets only; all selection/testing APIs keep matches."""
         filters = self._page_filter_state()
+        # Match sets are replaced on refresh. A scope query can refill the
+        # cache before the toolbar has been redrawn.
+        if self.__dict__.get("_scope_test_button") is not None:
+            self._page_match_snapshot = self._matching_keys()
         if filters != self.__dict__.get("_page_filter_snapshot"):
             self._page_index = 0
             self._page_filter_snapshot = filters
@@ -1498,7 +1525,7 @@ class ProxyNodePicker(ctk.CTkFrame):
         else:
             for key in keys:
                 self._checked_keys.discard(key)
-        self._sync_visible_checkboxes(keys)
+        self._sync_visible_checkboxes()
         self._update_scope_label()
         self._update_summary_label()
         self._update_group_headers()
@@ -1509,34 +1536,49 @@ class ProxyNodePicker(ctk.CTkFrame):
         should_check = not group_keys or any(key not in self._checked_keys for key in group_keys)
         self._set_group_checked(group_keys, should_check, scope=scope)
 
-    def _set_matching_checked(self, checked: bool):
+    def _matching_keys(self):
+        return self._node_scope_keys if self._filter_match_keys is None else self._filter_match_keys
+
+    def _scope_action_is_current(self):
+        # A pending search or an expired latency result can change both the
+        # targets and the meaning of the toggle. Refresh before accepting it.
+        if self._page_filter_state() == self._page_filter_snapshot:
+            self.filtered_items()
+            keys = self._matching_keys()
+            if keys is self._page_match_snapshot or keys == self._page_match_snapshot:
+                return True
+        self._render_nodes()
+        return False
+
+    def _set_matching_checked(self, checked: bool | None = None):
         if not self._node_action_is_current():
             return
-        keys = [self._node_key(item) for item in self.filtered_items()]
-        if checked:
-            self._checked_keys.update(keys)
+        if checked is None:
+            if self._scope_action_is_current():
+                self._toggle_group_checked(self._page_match_snapshot)
         else:
-            for key in keys:
-                self._checked_keys.discard(key)
-        self._sync_visible_checkboxes(keys)
-        self._update_scope_label()
-        self._update_summary_label()
-        self._update_group_headers()
-        self._emit_scope_change()
+            keys = [self._node_key(item) for item in self.filtered_items()]
+            self._set_group_checked(keys, checked)
 
-    def _sync_visible_checkboxes(self, keys=None):
+    def _clear_checked(self):
+        self._set_group_checked(tuple(self._checked_keys), False)
+
+    def _test_scope(self):
+        if not self._node_action_is_current() or not self._on_test_scope:
+            return
+        if not self._scope_action_is_current():
+            return
+        if self._checked_keys or (self._has_active_filters() and self._page_match_snapshot):
+            self._on_test_scope()
+
+    def _sync_visible_checkboxes(self):
         # Selection is already updated synchronously in _checked_keys. Only
         # expensive Tk traces/paint are batched; test scope remains complete.
         self._cancel_checkbox_sync()
         # Paint top-to-bottom, while retaining work from an interrupted earlier
         # selection rather than updating only the most recently changed group.
-        targets = dict.fromkeys([*self._visible_checkboxes, *(keys or ())])
         pending = []
-        for key in targets:
-            entry = self._visible_checkboxes.get(key)
-            if not entry:
-                continue
-            _checkbox, variable = entry
+        for key, (_checkbox, variable) in tuple(self._visible_checkboxes.items()):
             try:
                 if bool(variable.get()) != (key in self._checked_keys):
                     pending.append(key)
@@ -1633,7 +1675,26 @@ class ProxyNodePicker(ctk.CTkFrame):
         if not self._scope_label:
             return
         color = COLORS["accent"] if self._checked_keys else COLORS["warning"] if self._has_active_filters() else COLORS["muted_soft"]
-        self._scope_label.configure(text=self.batch_scope_label(), text_color=color)
+        label = self.batch_scope_label()
+        if self.__dict__.get("_scope_test_button") is not None:
+            filtered = self._has_active_filters()
+            checked = self._checked_keys
+            keys = self._matching_keys() if filtered else self._node_scope_keys
+            hidden = len(checked - keys) if filtered else 0
+            if hidden:
+                label += f" · 筛选外 {hidden} 个"
+            match_button, clear_button = self._batch_buttons
+            all_checked = bool(keys and keys <= checked)
+            match_button.configure(text="取消匹配项" if all_checked and hidden else "全选匹配",
+                                   state="normal" if self._enabled and keys and (not all_checked or hidden) else "disabled")
+            clear_button.configure(state="normal" if self._enabled and checked else "disabled")
+            show = bool(self._on_test_scope and (filtered or checked))
+            self._scope_test_button.configure(text="快测勾选" if checked else "快测筛选",
+                                              state="normal" if self._enabled and show and (checked or keys) else "disabled")
+            if self._scope_test_visible != show:
+                self._scope_test_visible = show
+                self._apply_responsive_layout()
+        self._scope_label.configure(text=label, text_color=color)
 
     def _update_summary_label(self, match_count: int | None = None, visible_count: int | None = None):
         if not self._summary_label:
@@ -1654,19 +1715,27 @@ class ProxyNodePicker(ctk.CTkFrame):
         cached_quality_count = int(self._summary_counts.get("cached_quality") or 0)
         checked_count = len(self._checked_keys)
         completed = total - pending_count
-        parts = [f"测速完成 {completed}/{total}"]
-        if self._summary_counts.get("multi_server"):
+        parts = []
+        if not total:
+            parts.append("暂无节点")
+        elif not measured_count:
+            parts.append(f"{total} 个节点尚未测速")
+            if not checked_count and match_count == total and self.__dict__.get("_on_test_scope"):
+                parts.append("勾选节点后可单独快测")
+        elif completed:
+            parts.append(f"测速完成 {completed}/{total}")
+        if completed and self._summary_counts.get("multi_server"):
             # Nodes with outstanding probes belong only in 待补测, even when
             # one of the other hosts already supplied a usable latency.
             mixed = self._summary_counts.get("mixed", 0)
             parts.append(f"全部可连 {completed - unreachable_count - mixed}")
             if mixed:
                 parts.append(f"部分可连 {mixed}")
-        else:
+        elif completed:
             parts.append(f"可连 {ok_count}")
         if unreachable_count:
             parts.append(f"不可连 {unreachable_count}")
-        if pending_count:
+        if pending_count and measured_count:
             pending = f"待补测 {pending_count}"
             if cancelled_count or incomplete_count or expired_count:
                 reasons = (("未测", total - measured_count), ("已取消", cancelled_count),
@@ -1692,7 +1761,11 @@ class ProxyNodePicker(ctk.CTkFrame):
 
     def _group_header_text(self, region: str, total: int, ok_count: int, high_count: int, checked: int) -> str:
         reachable = "至少一台可连" if self._summary_counts.get("multi_server") else "可连"
-        return f"{region or '其他'} · 全组 {total} 个 · {reachable} {ok_count} · 高质 {high_count} · 勾选 {checked}"
+        parts = [region or "其他", f"全组 {total} 个"]
+        parts.extend(f"{name} {count}" for name, count in (
+            (reachable, ok_count), ("高质", high_count), ("勾选", checked),
+        ) if count)
+        return " · ".join(parts)
 
     def _update_group_headers(self):
         alive_headers = []
@@ -1786,6 +1859,7 @@ class ProxyNodePicker(ctk.CTkFrame):
             matches.append(item)
         self._filter_cache_key = cache_key
         self._filter_cache_nodes = tuple(matches)
+        self._filter_match_keys = {self._node_key(item) for item in matches} if len(matches) < len(self._nodes) else None
         return matches
 
     def _empty_message(self, total: int, quality_count: int) -> str:

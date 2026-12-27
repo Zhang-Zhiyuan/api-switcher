@@ -514,6 +514,226 @@ def test_session_bulk_selection_updates_rendered_checks_without_rebuilding_cards
     assert toggles == [True, False]
 
 
+def _searchable_sessions():
+    """Model a drawn tab without opening a window, a real session or SSH."""
+    from dataclasses import replace
+
+    tab = object.__new__(SessionMigrationTab)
+    child = _codex_record("worker", thread="worker-id", child=True, source="gpu")
+    main = replace(_codex_record("Paper Notes", source="gpu", related=(child,)),
+                   project_path=r"C:\Work\TPAMI", summary="记忆迁移")
+    other = _codex_record("other", source="gpu")
+    tab._records = _selectable_records([other, child, main])
+    tab._provider_filter = "codex"
+    tab._refresh_in_progress = False
+    tab._record_render_generation = 0
+    tab._record_render_after_id = None
+    tab._record_checks = {}
+    tab._selected_keys = set()
+    tab._stats_label = _ConfigRecorder()
+    tab._search_terms = ()
+    tab._review_selection = False
+    tab._review_button = _ConfigRecorder()
+    tab._visible_limit = tab.MAX_VISIBLE_RECORDS
+    tab.refresh = lambda: pytest.fail("search must not rescan the SSH source")
+    tab._render_records = tab._update_stats_label
+    tab._schedule_deferred_render = tab._update_stats_label
+    entry = SimpleNamespace(text="")
+    entry.get = lambda: entry.text
+    entry.delete = lambda *_args: setattr(entry, "text", "")
+    entry.insert = lambda _index, value: setattr(entry, "text", value)
+    tab._search_entry = entry
+    return tab, main, other
+
+
+@pytest.mark.parametrize("query", ["pAper", "  notes   C:/work/tpami  ", "worker-ID", "记忆", "sessions/PAPER"])
+def test_session_search_includes_unpainted_rows_and_returns_worker_owner(query):
+    tab, main, _ = _searchable_sessions()
+    tab._search_entry.text = query
+    tab._search_after_id = "before-click"
+    cancelled = []
+    tab.after_cancel = cancelled.append
+    tab._select_visible()  # Click before the deferred search runs.
+    assert cancelled == ["before-click"]
+    assert tab._selection_snapshot() == {main.key}
+    assert tab._matching_records() == [main]
+    assert "匹配 1 条" in tab._stats_label.configurations[-1]["text"]
+    assert tab._codex_groups_snapshot({main.key})[main.key] == (main.codex_auxiliary[0].key,)
+
+
+def test_session_review_includes_hidden_choices_restores_search_and_does_not_change_selection():
+    tab, main, other = _searchable_sessions()
+    tab._search_entry.text = "paper"
+    tab._select_visible()
+    tab._search_entry.text = "other"
+    tab._select_visible()
+    assert tab._selection_snapshot() == {main.key, other.key}
+    assert "搜索外另有 1 条已选" in tab._stats_label.configurations[-1]["text"]
+    tab._toggle_review()
+    assert tab._matching_records() == [other, main]
+    assert tab._search_entry.get() == ""
+    tab._toggle_selected(main.key, False)
+    assert tab._matching_records() == [other]
+    tab._toggle_review()
+    assert tab._search_entry.get() == "other"
+    assert tab._selection_snapshot() == {other.key}
+    tab._search_entry.text = "no-such-term"
+    tab._select_visible()
+    assert tab._selection_snapshot() == {other.key}
+    tab._reset_search()
+    assert tab._matching_records() == [other, main]
+    tab._clear_selection()
+    assert tab._selection_snapshot() == set()
+
+
+@pytest.mark.parametrize("transfer", [False, True])
+@pytest.mark.parametrize("timing", ["applied", "pending", "before-key-release"])
+def test_session_hidden_selection_warns_in_export_and_transfer_before_writing(monkeypatch, transfer, timing):
+    tab, main, other = _searchable_sessions()
+    tab._selected_keys = {main.key, other.key}
+    tab._search_entry.text = "paper"
+    if timing == "applied":
+        tab._apply_search()
+    elif timing == "pending":
+        tab._search_after_id = "search"
+        tab.after_cancel = lambda timer: None
+    tab.winfo_toplevel = lambda: "top"
+    tab._current_source_ssh_name = lambda: "gpu"
+    tab._current_target_ssh_name = lambda: ""
+    dialog = {}
+    monkeypatch.setattr("ui.tabs.session_migration_tab.filedialog.asksaveasfilename",
+                        lambda **kwargs: dialog.update(kwargs))
+    monkeypatch.setattr("ui.tabs.session_migration_tab.ConfirmDialog",
+                        lambda _top, **kwargs: dialog.update(kwargs))
+    if transfer:
+        tab._transfer_selected_to_target()
+        assert "搜索外的 1 条" in dialog["message"]
+    else:
+        tab._export_selected()
+        assert "搜索外 1 条" in dialog["title"]
+    assert not getattr(tab, "_search_after_id", None)
+
+
+@pytest.mark.parametrize("change", ["source", "type"])
+def test_scope_change_while_scrolling_does_not_leave_stale_cards(monkeypatch, change):
+    tab, main, _ = _searchable_sessions()
+    tab._search_entry.text = "paper"
+    tab._select_visible()
+    tab._toggle_review()
+    tab._search_entry.text = "other"
+    assert tab._selected_keys == {main.key}
+    tab._search_after_id = "pending"
+    tab.after_cancel = lambda timer: None
+    tab._refresh_generation = 0
+    tab._record_checks[main.key] = object()
+    tab._cancel_inactive_clear = tab._cancel_deferred_render = tab._refresh_location_options = lambda: None
+    tab._current_source_ssh_name = lambda: "demo"
+    tab._schedule_initial_refresh = lambda: None
+    tab.refresh = SessionMigrationTab.refresh.__get__(tab)
+    removed = []
+    tab._cards_frame = SimpleNamespace(winfo_children=lambda: [SimpleNamespace(destroy=lambda: removed.append(True))])
+    monkeypatch.setattr("ui.tabs.session_migration_tab.is_active_tab", lambda _: True)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.recent_user_scroll", lambda *args, **kwargs: True)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.font", lambda *_args: None)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.ctk.CTkLabel",
+                        lambda *args, **kwargs: SimpleNamespace(pack=lambda **kw: None))
+    monkeypatch.setattr("ui.tabs.session_migration_tab.threading.Thread", _ControlledThread)
+    if change == "source":
+        tab._on_source_location_change("SSH: demo")
+    else:
+        tab._on_filter_change("Claude Code")
+    assert not tab._selected_keys and not tab._records and not tab._review_selection
+    assert tab._search_entry.get() == "paper" and tab._search_after_id is None
+    assert removed == [True] and not tab._record_checks
+    assert tab._refresh_in_progress and not tab._selection_snapshot()
+
+
+@pytest.mark.parametrize("loading", [False, True])
+def test_session_switching_tabs_keeps_loading_and_retry_placeholders(monkeypatch, loading):
+    tab, _, _ = _searchable_sessions()
+    # During a manual refresh the last scan is still cached. Repainting
+    # it on resume would replace the loading message with stale rows.
+    tab._refresh_in_progress = loading
+    if not loading:
+        tab._records = []
+    tab._inactive_clear_after_id = None
+    tab._deferred_render_pending = False
+    queued = []
+    tab.after = lambda delay, callback: queued.append(callback)
+    monkeypatch.setattr("ui.tabs.session_migration_tab.is_active_tab", lambda _: False)
+    removed = []
+    tab._cards_frame = SimpleNamespace(winfo_children=lambda: [SimpleNamespace(destroy=lambda: removed.append(True))])
+    tab._schedule_inactive_clear()
+    for callback in queued:
+        callback()
+    assert not removed and not tab._deferred_render_pending
+
+
+def test_refresh_reapplies_search_when_renamed_records_reuse_the_same_keys():
+    from dataclasses import replace
+
+    tab, main, other = _searchable_sessions()
+    # Match a term that doesn't occur in either of the old filenames.
+    tab._search_entry.text = "记忆迁移"
+    tab._apply_search()
+    assert tab._matching_records() == [main]
+    tab._refresh_generation = 5
+    tab.winfo_exists = lambda: True
+    tab._finish_refresh(5, {"error": None, "records": [
+        replace(main, summary="edited"), replace(other, summary="记忆迁移"),
+    ]})
+    tab._select_visible()
+    assert tab._selection_snapshot() == {other.key}
+
+
+def test_session_show_more_appends_filtered_rows_without_touching_earlier_checks():
+    tab, _, other = _searchable_sessions()
+    tab._records.extend(_codex_record(f"other-{i}") for i in range(20))
+    tab._search_entry.text = "other"
+    tab._apply_search()
+    tab._toggle_selected(other.key, True)
+    check = tab._record_checks[other.key] = object()
+    tab._render_records = lambda: pytest.fail("show more must preserve the existing cards")
+    batches = []
+    tab._schedule_record_batch = lambda *args, **kwargs: batches.append((args, kwargs))
+    footer = SimpleNamespace(alive=True)
+    footer.winfo_exists = lambda: footer.alive
+    footer.destroy = lambda: setattr(footer, "alive", False)
+    generation = tab._record_render_generation
+    tab._show_more_records(footer, generation - 1)
+    assert not batches and footer.alive
+    tab._show_more_records(footer, generation)
+    tab._show_more_records(footer, generation)
+    assert len(batches) == 1 and not footer.alive
+    (rows, _, start), options = batches[0]
+    assert start == tab.MAX_VISIBLE_RECORDS
+    assert len(rows) == start + tab.VISIBLE_RECORDS_STEP
+    assert options["total_count"] == 21 and all("other" in record.title for record in rows)
+    assert tab._record_checks[other.key] is check and tab._selected_keys == {other.key}
+
+
+def test_session_show_more_during_pending_search_draws_only_new_first_page(monkeypatch):
+    tab, main, other = _searchable_sessions()
+    tab._records.extend(_codex_record(f"other-{i}") for i in range(20))
+    tab._selected_keys = {other.key}
+    tab._search_entry.text = "paper"
+    tab._search_after_id = "pending"
+    cancelled = []
+    tab.after_cancel = cancelled.append
+    tab._render_records = SessionMigrationTab._render_records.__get__(tab)
+    footer = SimpleNamespace(alive=True)
+    footer.destroy = lambda: setattr(footer, "alive", False)
+    footer.winfo_exists = lambda: footer.alive
+    tab._cards_frame = SimpleNamespace(winfo_children=lambda: [footer])
+    monkeypatch.setattr("ui.tabs.session_migration_tab.is_active_tab", lambda _: True)
+    batches = []
+    tab._schedule_record_batch = lambda rows, generation, start, **kwargs: batches.append((rows, start))
+    tab._show_more_records(footer, tab._record_render_generation)
+    assert cancelled == ["pending"] and not footer.alive
+    assert batches == [([main], 0)] and tab._visible_limit == tab.MAX_VISIBLE_RECORDS
+    assert tab._selection_snapshot() == {other.key}
+
+
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 def test_session_operation_locks_scope_preserves_progress_and_coalesces_refresh(provider):
     tab = object.__new__(SessionMigrationTab)
@@ -530,11 +750,15 @@ def test_session_operation_locks_scope_preserves_progress_and_coalesces_refresh(
     tab._codex_auxiliary_checkbox = _ConfigRecorder()
     tab._select_visible_button = _ConfigRecorder()
     tab._clear_selection_button = _ConfigRecorder()
+    tab._search_entry = _ConfigRecorder()
+    tab._clear_search_button = _ConfigRecorder()
+    tab._review_button = _ConfigRecorder()
     tab._record_checks = {"selected": _ConfigRecorder()}
     combos = [tab._source_location_combo, tab._target_location_combo, tab._filter_combo]
     controls = [
         *tab._header_action_buttons, tab._compact_export_checkbox, tab._select_visible_button,
-        tab._clear_selection_button, *tab._record_checks.values(),
+        tab._clear_selection_button, tab._search_entry, tab._clear_search_button, tab._review_button,
+        *tab._record_checks.values(),
     ]
     scheduled = []
     tab._schedule_initial_refresh = lambda: scheduled.append(True)
@@ -563,7 +787,7 @@ def test_session_operation_locks_scope_preserves_progress_and_coalesces_refresh(
 
 
 def test_session_migration_layout_breakpoints_keep_actions_reachable():
-    assert _session_migration_layout(SESSION_MIGRATION_WIDE_MIN_WIDTH) == ("wide", 5)
+    assert _session_migration_layout(SESSION_MIGRATION_WIDE_MIN_WIDTH) == ("wide", 3)
     assert _session_migration_layout(SESSION_MIGRATION_WIDE_MIN_WIDTH - 1) == ("compact", 3)
     assert _session_migration_layout(SESSION_MIGRATION_THREE_ACTION_COLUMNS_MIN_WIDTH) == ("compact", 3)
     assert _session_migration_layout(SESSION_MIGRATION_THREE_ACTION_COLUMNS_MIN_WIDTH - 1) == ("compact", 2)

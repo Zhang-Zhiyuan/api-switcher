@@ -149,7 +149,7 @@ class ClaudeTab(ProfileTabRendering, ctk.CTkScrollableFrame):
         ).pack(anchor="w")
         account_subtitle = ctk.CTkLabel(
             self._account_title,
-            text="保存 Claude Code 登录快照；可单独导出登录包到另一台电脑使用（密码可选），切换后新终端生效",
+            text="本机保存登录快照，换电脑用登录包（密码可选）。切换后请打开新终端。",
             text_color=COLORS["muted"],
             font=font(12),
             anchor="w",
@@ -171,7 +171,7 @@ class ClaudeTab(ProfileTabRendering, ctk.CTkScrollableFrame):
         self._account_actions.pack(side="right")
         self._account_import_button = ctk.CTkButton(
             self._account_actions,
-            text="导入当前账号",
+            text="保存本机登录",
             width=126,
             command=self._import_current_account,
             **button_style("secondary"),
@@ -512,6 +512,12 @@ class ClaudeTab(ProfileTabRendering, ctk.CTkScrollableFrame):
         stored_account = account_runtime.get("stored_active")
 
         if self._runtime_label:
+            # Preferences in settings.json also exist for official accounts.
+            official_mode = (
+                not active and not account_runtime.get("api_override_active")
+                and runtime.get("provider", "anthropic") == "anthropic"
+                and account_runtime.get("has_credentials")
+            )
             if active:
                 text = (
                     f"API 当前写入: {active} | "
@@ -519,6 +525,9 @@ class ClaudeTab(ProfileTabRendering, ctk.CTkScrollableFrame):
                     f"{runtime.get('auth_identity')}"
                 )
                 color = COLORS["success"]
+            elif official_mode:
+                text = f"本机官方账号 · {active_account or '尚未保存快照'}"
+                color = COLORS["muted"]
             elif runtime.get("has_settings") or runtime.get("has_config"):
                 text = (
                     "API 当前写入: 未匹配到已保存 API 配置 | "
@@ -530,7 +539,7 @@ class ClaudeTab(ProfileTabRendering, ctk.CTkScrollableFrame):
                 text = "API 当前写入: 未发现 settings/config"
                 color = COLORS["muted"]
 
-            if stored_active and stored_active != active:
+            if stored_active and stored_active != active and not official_mode:
                 text = f"{text} | API 记录: {stored_active}"
             configure_if_changed(self._runtime_label, text=text, text_color=color)
 
@@ -543,8 +552,8 @@ class ClaudeTab(ProfileTabRendering, ctk.CTkScrollableFrame):
                     account_text = "官方账号当前未生效: 已有登录凭据，但当前被 API 配置覆盖"
                     account_color = COLORS["warning"]
                 else:
-                    account_text = f"官方账号当前未匹配已保存快照 | {account_runtime.get('identity')}"
-                    account_color = COLORS["warning"]
+                    account_text = f"本机登录 · {account_runtime.get('identity')} | 点击“保存本机登录”添加到账号列表"
+                    account_color = COLORS["muted"]
             elif stored_account:
                 account_text = f"官方账号最近记录: {stored_account} | 当前磁盘未发现可用登录凭据"
                 account_color = COLORS["warning"]
@@ -873,13 +882,17 @@ class ClaudeTab(ProfileTabRendering, ctk.CTkScrollableFrame):
             show_toast(self.winfo_toplevel(), "未找到当前 Claude 第三方 API 配置", is_error=True)
 
     def _import_current_account(self):
-        profile = profile_manager.import_current_claude_account()
+        try:
+            profile = profile_manager.import_current_claude_account()
+        except (OSError, ValueError, RuntimeError):
+            show_toast(self.winfo_toplevel(), "无法保存 Claude 登录状态，请检查凭据文件和系统凭据存储", is_error=True)
+            return
         if profile:
             if profile_manager.get_current_claude_account_name() == profile.name:
                 profile_manager.set_active_claude_account(profile.name)
-                message = f"已导入当前 Claude 官方账号: {profile.name}"
+                message = f"已保存当前 Claude 官方账号 · {profile.name}"
             else:
-                message = f"已导入 Claude 官方账号: {profile.name}；点击切换后启用"
+                message = f"已保存 Claude 官方账号 · {profile.name}。点击“切换账号”后启用"
             show_toast(self.winfo_toplevel(), message)
             self.refresh()
             self._refresh_shell_state()

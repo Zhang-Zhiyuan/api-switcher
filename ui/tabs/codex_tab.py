@@ -147,7 +147,7 @@ class CodexTab(ProfileTabRendering, ctk.CTkScrollableFrame):
         ).pack(anchor="w")
         account_subtitle = ctk.CTkLabel(
             self._account_title,
-            text="保存并迁移 Codex ChatGPT 登录（密码可选）；切换前退出 Codex / VS Code，完成后重开；多机长期使用请分别登录",
+            text="本机保存登录快照，换电脑用登录包（密码可选）。切换前退出 Codex 和 VS Code，完成后重开。多机长期使用请分别登录。",
             text_color=COLORS["muted"],
             font=font(12),
             anchor="w",
@@ -169,7 +169,7 @@ class CodexTab(ProfileTabRendering, ctk.CTkScrollableFrame):
         self._account_actions.pack(side="right")
         self._account_import_button = ctk.CTkButton(
             self._account_actions,
-            text="导入当前账号",
+            text="保存本机登录",
             width=126,
             command=self._import_current_account,
             **button_style("secondary"),
@@ -507,8 +507,16 @@ class CodexTab(ProfileTabRendering, ctk.CTkScrollableFrame):
         stored_active = runtime.get("stored_active")
         active_account = account_runtime.get("profile_name")
         stored_account = account_runtime.get("stored_active")
+        store = account_runtime.get("credentials_store")
 
         if self._runtime_label:
+            # Official logins also create config.toml and auth.json. Neither
+            # file, nor a previously selected API, implies an unmatched API.
+            official_mode = (
+                not active and not account_runtime.get("api_override_active")
+                and runtime.get("provider", "openai") == "openai"
+                and (account_runtime.get("has_official_auth") or store in {"auto", "keyring"})
+            )
             if active:
                 text = (
                     f"API 当前写入: {active} | "
@@ -516,6 +524,16 @@ class CodexTab(ProfileTabRendering, ctk.CTkScrollableFrame):
                     f"{runtime.get('auth_mode')}:{runtime.get('auth_identity')}"
                 )
                 color = COLORS["success"]
+            elif official_mode:
+                if store in {"auto", "keyring"}:
+                    text = f"凭据存储为 {store}，请运行 codex login status 核对登录状态"
+                    color = COLORS["muted"]
+                elif account_runtime.get("login_hint"):
+                    text = f"官方账号 · {active_account or '本机'} | {account_runtime['login_hint']}"
+                    color = COLORS["warning"]
+                else:
+                    text = f"本机官方账号 · {active_account or '尚未保存快照'} | 服务端登录未验证"
+                    color = COLORS["muted"]
             elif runtime.get("has_config") or runtime.get("has_auth"):
                 text = (
                     "API 当前写入: 未匹配到已保存 API 配置 | "
@@ -527,12 +545,11 @@ class CodexTab(ProfileTabRendering, ctk.CTkScrollableFrame):
                 text = "API 当前写入: 未发现 config/auth"
                 color = COLORS["muted"]
 
-            if stored_active and stored_active != active:
+            if stored_active and stored_active != active and not official_mode:
                 text = f"{text} | API 记录: {stored_active}"
             configure_if_changed(self._runtime_label, text=text, text_color=color)
 
         if self._account_runtime_label:
-            store = account_runtime.get("credentials_store")
             if store in {"auto", "keyring"}:
                 account_text = f"官方账号使用 {store}，无法静态确认登录。请运行 codex login status 核对"
                 account_color = COLORS["muted"]
@@ -548,8 +565,8 @@ class CodexTab(ProfileTabRendering, ctk.CTkScrollableFrame):
                     account_text = "官方账号当前未生效: 已有 ChatGPT 登录，但当前被 API 配置覆盖"
                     account_color = COLORS["warning"]
                 else:
-                    account_text = f"官方账号当前未匹配已保存快照 | {account_runtime.get('identity')}"
-                    account_color = COLORS["warning"]
+                    account_text = f"本机登录 · {account_runtime.get('identity')} | 点击“保存本机登录”添加到账号列表"
+                    account_color = COLORS["muted"]
             elif stored_account:
                 account_text = f"官方账号最近记录: {stored_account} | 当前 auth.json 未发现可用 ChatGPT 登录"
                 account_color = COLORS["warning"]
@@ -892,16 +909,16 @@ class CodexTab(ProfileTabRendering, ctk.CTkScrollableFrame):
         except (OSError, ValueError, RuntimeError) as exc:
             show_toast(
                 self.winfo_toplevel(),
-                f"无法导入 Codex 登录状态: {exc}",
+                f"无法保存 Codex 登录状态: {exc}",
                 is_error=True,
             )
             return
         if profile:
             if profile_manager.get_current_codex_account_name() == profile.name:
                 profile_manager.set_active_codex_account(profile.name)
-                message = f"已导入当前 Codex 官方账号: {profile.name}"
+                message = f"已保存当前 Codex 官方账号 · {profile.name}"
             else:
-                message = f"已导入 Codex 官方账号: {profile.name}；点击切换后启用"
+                message = f"已保存 Codex 官方账号 · {profile.name}。点击“切换账号”后启用"
             show_toast(self.winfo_toplevel(), message)
             self.refresh()
             self._refresh_shell_state()

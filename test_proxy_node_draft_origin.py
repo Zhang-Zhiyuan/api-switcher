@@ -213,6 +213,23 @@ def test_file_import_identical_to_programmatic_yaml_is_still_manual(setup, monke
     assert not s.saves
 
 
+@pytest.mark.parametrize("manual", [False, True])
+def test_invalid_file_keeps_previous_node_and_does_not_echo_contents(setup, monkeypatch, manual):
+    s = setup
+    if manual:
+        s.editor.value = "manual draft"
+    original = s.actual_input()
+    previous_summary = s.summaries[-1]
+    monkeypatch.setattr(s.module.filedialog, "askopenfilename", lambda **_kwargs: "synthetic.yaml")
+    monkeypatch.setattr(s.module.remote_proxy, "read_proxy_node_text_file", lambda _: "invalid-input")
+    monkeypatch.setattr(s.tab, "winfo_toplevel", lambda: None)
+    load_file = s.tab._load_node_file if s.win else s.tab._load_proxy_node_file
+    load_file()
+    assert s.actual_input() == original and s.summaries[-1] == previous_summary
+    assert "保留原配置" in s.messages[-1] and "invalid-input" not in s.messages[-1]
+    assert not s.saves
+
+
 @pytest.mark.parametrize("new", [False, True])
 def test_lazy_editor_selection_origin_clears_old_summary_on_context_change(setup, new):
     s = setup

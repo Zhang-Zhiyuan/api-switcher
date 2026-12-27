@@ -18,7 +18,8 @@ from ui.dialogs.confirm_dialog import ConfirmDialog
 from ui.feedback import infer_feedback_severity, safe_feedback_text
 from ui.proxy_lifecycle import PROXY_MAINTENANCE_NOTICE
 from ui.proxy_node_draft import (
-    discard_generated_node, forget_generated_node, has_manual_node_draft, remember_generated_node,
+    bind_node_draft_editor, discard_generated_node, forget_generated_node, has_manual_node_draft,
+    manual_priority, remember_generated_node, replace_editor_text, subscription_ready_message,
     switch_node_draft_source,
 )
 from ui.tabs.tab_visibility import is_active_tab
@@ -117,7 +118,6 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._manual_hot_update_button = None
         self._use_node_button = None
         self._hot_update_node_button = None
-        self._latency_button = None
         self._latency_all_button = None
         self._latency_missing_button = None
         self._stability_button = None
@@ -606,15 +606,6 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             font=font(11, "bold"),
             anchor="e",
         ).pack(anchor="e", pady=(0, 4))
-        self._latency_button = ctk.CTkButton(
-            node_actions,
-            text="快测勾选/筛选",
-            width=118,
-            command=self._measure_subscription_latencies,
-            state="disabled",
-            **button_style("secondary", compact=True),
-        )
-        self._latency_button.pack(anchor="e", pady=(0, 6))
         self._latency_all_button = ctk.CTkButton(
             node_actions,
             text="快测全部节点",
@@ -715,7 +706,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         self._subscription_action_hint_label.pack(anchor="e", pady=(8, 0))
         self._node_tools_toggle = wrap_action_group(
             node_actions, hint=self._subscription_action_hint_label,
-            advanced=(self._latency_button, self._stability_button, self._quality_button,
+            advanced=(self._stability_button, self._quality_button,
                       self._quality_settings_button, self._subscription_action_hint_label),
         )
         self._selected_label = ctk.CTkLabel(
@@ -1034,8 +1025,9 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             pass
         self._subscription_picker = ProxyNodePicker(
             self._subscription_picker_host,
-            on_select=lambda _item: self._use_selected_subscription_node(show_message=False),
+            on_select=lambda _item: self._use_selected_subscription_node(show_message=False, preserve_manual=True),
             on_scope_change=self._refresh_subscription_action_hint,
+            on_test_scope=self._measure_subscription_latencies,
             on_group_quality=self._measure_subscription_qualities,
         )
         self._subscription_picker.pack(fill="both", expand=True)
@@ -1069,6 +1061,11 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             **textbox_style(monospace=True),
         )
         self._node_text.pack(fill="both", expand=True)
+        bind_node_draft_editor(
+            self, self._node_text, self._use_node_button,
+            self._set_selected_summary, "待启动节点",
+            lambda: self._subscription_picker, self._current_subscription_profile_id,
+        )
         if not self._initial_refresh_after_id and not self._saved_subscription_loaded:
             self._initial_refresh_after_id = self.after(420, self.refresh)
 
@@ -1300,7 +1297,6 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             self._fetch_button,
             getattr(self, "_import_subscription_file_button", None),
             getattr(self, "_manual_hot_update_button", None),
-            self._latency_button,
             getattr(self, "_latency_all_button", None),
             getattr(self, "_latency_missing_button", None),
             getattr(self, "_stability_button", None),
@@ -1334,7 +1330,6 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                 if button in (
                     self._use_node_button,
                     self._hot_update_node_button,
-                    self._latency_button,
                     getattr(self, "_latency_all_button", None),
                     getattr(self, "_latency_missing_button", None),
                     getattr(self, "_stability_button", None),
@@ -3183,8 +3178,6 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
             self._use_node_button.configure(state="normal" if options and not self._busy else "disabled")
         if self._hot_update_node_button:
             self._hot_update_node_button.configure(state="normal" if options and not self._busy else "disabled")
-        if self._latency_button:
-            self._latency_button.configure(state="normal" if options and not self._busy else "disabled")
         if getattr(self, "_latency_all_button", None):
             self._latency_all_button.configure(state="normal" if options and not self._busy else "disabled")
         if getattr(self, "_latency_missing_button", None):
@@ -3452,15 +3445,10 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     f"本机缓存: 已保存 {len(result.nodes)} 个节点", result,
                 ))
                 selected = self._subscription_picker.selected_item() if self._subscription_picker else None
-                if selected:
-                    message = f"订阅已保存到本机缓存；识别到 {len(result.nodes)} 个节点，已填入当前选择。"
-                    severity = "success"
-                else:
-                    message = (
-                        f"订阅已保存到本机缓存；识别到 {len(result.nodes)} 个节点。"
-                        "没有可自动选择的非香港节点；香港节点仍可手动选择。"
-                    )
-                    severity = "warning"
+                message, severity = subscription_ready_message(
+                    len(result.nodes), selected=selected,
+                    manual=has_manual_node_draft(self, self.__dict__.get("_node_text")),
+                )
                 if proxy_warning:
                     message = f"{proxy_warning}；{message}"
                     severity = "warning"
@@ -3599,7 +3587,13 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     "success",
                 )
                 selected = self._subscription_picker.selected_item() if self._subscription_picker else None
-                if selected and remote_proxy.proxy_subscription_node_is_hong_kong(selected):
+                if has_manual_node_draft(self, self.__dict__.get("_node_text")):
+                    message = (
+                        f"已从 {Path(path).name} 导入 {len(result.nodes)} 个节点并保存到本机缓存；"
+                        f"已保留手工配置，未替换待用节点。{LOCAL_YAML_NODE_ONLY_NOTICE}"
+                    )
+                    severity = "info"
+                elif selected and remote_proxy.proxy_subscription_node_is_hong_kong(selected):
                     message = (
                         f"已从 {Path(path).name} 导入 {len(result.nodes)} 个节点并保存到本机缓存；"
                         f"已恢复此前手动选择的香港节点，自动选优仍不会使用香港。{LOCAL_YAML_NODE_ONLY_NOTICE}"
@@ -4262,6 +4256,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     "验证使用隔离临时 mihomo，未改动系统代理或当前运行节点。"
                 )
                 severity = "warning" if save_error or group_errors else "success"
+                if has_manual_node_draft(self, self.__dict__.get("_node_text")):
+                    message += " " + manual_priority("待启动节点")
                 if save_error:
                     message += f" 测速结果缓存失败: {save_error}"
                 self._set_status(message, severity)
@@ -4563,7 +4559,8 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         expected_origin=None,
     ):
         if preserve_manual and has_manual_node_draft(self, self.__dict__.get("_node_text")):
-            self._set_selected_summary("待启动节点: 手工配置已保留（优先于订阅选择）", "warning")
+            forget_generated_node(self)
+            self._set_selected_summary(manual_priority("待启动节点"), "warning")
             return
         if not self.__dict__.get("_subscription_picker"):
             if preserve_manual:
@@ -4597,9 +4594,7 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
                     selection_save_error = str(exc)
             else:
                 selection_save_error = "当前页面未绑定订阅分组，选择未写入其他分组"
-        if self._node_text:
-            self._node_text.delete("1.0", "end")
-            self._node_text.insert("1.0", node_text)
+        replace_editor_text(self, self._node_text, node_text, manual=False)
         remember_generated_node(self, node_text, profile_id or self._current_subscription_profile_id())
         node_summary = remote_proxy.describe_proxy_node(item.node)
         severity = "warning" if selection_save_error else "success"
@@ -4794,17 +4789,17 @@ class LocalProxyTab(ctk.CTkScrollableFrame):
         except Exception as e:
             show_toast(self.winfo_toplevel(), f"读取代理文件失败: {e}", is_error=True)
             return
-        if self._node_text:
-            self._node_text.delete("1.0", "end")
-            self._node_text.insert("1.0", content.strip())
-            forget_generated_node(self)
         try:
             node_summary = remote_proxy.describe_proxy_node(remote_proxy.parse_proxy_node(content))
-            self._set_selected_summary(f"待启动节点: {node_summary}", "success")
-            self._set_status(f"已载入代理文件: {Path(path).name}；将使用节点 {node_summary}", "success")
-        except Exception as e:
-            self._set_selected_summary("待启动节点: 文件内容暂未识别", "warning")
-            self._set_status(f"已载入代理文件: {Path(path).name}；暂未识别到可用节点: {e}", "warning")
+        except Exception:
+            message = "未识别到可用节点，已保留原配置。请检查文件内容或粘贴单个 Clash 节点。"
+            self._set_status(message, "warning")
+            show_toast(self.winfo_toplevel(), message, severity="warning")
+            return
+        replace_editor_text(self, self._node_text, content.strip(), manual=True)
+        forget_generated_node(self)
+        self._set_selected_summary(f"待启动节点 · 手工配置 · {node_summary}", "success")
+        self._set_status(f"已载入代理文件: {Path(path).name}；将使用节点 {node_summary}", "success")
 
     def _run_local_task(
         self,

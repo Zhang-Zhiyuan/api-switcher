@@ -91,8 +91,25 @@ def test_known_strict_privacy_conflict_stops_all_pending_scopes_before_apply(edi
     dialog._apply()
     assert not applied and not dialog._busy
     assert "未应用" in dialog._status.cget("text") and "Win 合成" in dialog._status.cget("text")
-    dialog._switch_scope("Win 合成")
+    assert dialog._scope == dialog._scope_combo.get() == "Win 合成"
     assert "无法应用：直连目标" in dialog._preview.get("1.0", "end")
+
+
+def test_copy_preview_checks_all_pending_destinations_and_excludes_clean_source(editor_factory):
+    source = proxy_routing.normalize_routes({
+        "builtin_sites": {"youtube": True}, "service_route_modes": {"youtube": "direct", "custom:own": "default"},
+        "custom_targets": [{"id": "own", "value": "youtube.com"}],
+    })
+    dialog, applied = editor_factory({"来源": source, "目标 A": {"_authority_missing": True},
+                                      "目标 B": {"strict_privacy": True}})
+    dialog._copy_to_scopes(["目标 A", "目标 B"])
+    text = dialog._preview.get("1.0", "end")
+    assert text.startswith("将应用到 目标 A、目标 B")
+    assert "[目标 A] 本机尚无此服务器" in text
+    assert "[目标 B] 无法应用：直连目标" in text
+    assert text.count("youtube.com：覆盖") == 2
+    assert "[来源]" not in text and dialog._scope == "来源"
+    assert not applied
 
 
 @pytest.mark.parametrize("geometry,scale", [("1040x760", 1.0), ("720x680", 1.0), ("860x720", 1.25)])

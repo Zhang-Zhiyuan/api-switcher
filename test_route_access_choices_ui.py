@@ -92,6 +92,59 @@ def test_always_on_targets_and_reserved_subscription_labels(editor):
     assert not saved
 
 
+def test_unassigned_and_explicitly_disabled_site_are_distinct_in_draft_and_preview(editor):
+    from ui.dialogs.service_routes_dialog import UNASSIGNED_SITE
+    _root, dialog, saved = editor
+    row = dialog._rows["google"]
+    assert row["profile"].get() == UNASSIGNED_SITE
+    assert RESUME_ROUTE not in row["profile"].cget("values")
+    dialog._select_profile("google", ORIGINAL_RULES)
+    dialog._select_profile("google", ORIGINAL_RULES)
+    assert row["profile"].get() == ORIGINAL_RULES
+    assert dialog._row_changed("google")
+    assert len(dialog._changes) == 1
+    assert UNASSIGNED_SITE in dialog._changes[0]["before"]
+    assert "智能方案不会启用" in dialog._changes[0]["after"]
+    dialog._catalog[1]["network_type"] = "datacenter"
+    dialog._suggest_tagged_routes()
+    assert dialog._drafts[dialog._scope]["builtin_sites"]["google"] is False
+    dialog._reset()
+    assert row["profile"].get() == UNASSIGNED_SITE
+    assert not dialog._pending_scopes() and not saved
+
+
+@pytest.mark.parametrize("operation", [bulk.DISABLE, bulk.ENABLE, bulk.TAGGED])
+def test_skipped_batch_does_not_protect_unconfigured_ai_from_later_recommendation(editor, operation):
+    from core.route_presets import plan_route_preset
+    _root, dialog, saved = editor
+    scope = dialog._scope
+    dialog._accept_bulk_edit(scope, ["google_ai", "youtube"], operation)
+    assert "google_ai" not in dialog._manually_edited[scope]
+    dialog._catalog[0]["network_type"] = "residential"
+    plan = plan_route_preset(dialog._drafts[scope], dialog._catalog, protected_services=dialog._manually_edited[scope])
+    assert "google_ai" in plan["changed_services"] and not saved
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_reversing_switches_restores_eligibility_for_unbound_sites(editor, batch):
+    _root, dialog, saved = editor
+    scope = dialog._scope
+    for prefs in (dialog._originals[scope], dialog._drafts[scope]):
+        prefs["builtin_sites"]["google"] = True
+    dialog._render()
+    for operation in (bulk.DISABLE, bulk.ENABLE):
+        if batch:
+            dialog._accept_bulk_edit(scope, ["google"], operation)
+        else:
+            dialog._select_profile("google", operation)
+    assert not dialog._pending_scopes()
+    assert "google" not in dialog._manually_edited[scope]
+    dialog._catalog[1]["network_type"] = "datacenter"
+    dialog._suggest_tagged_routes()
+    assert dialog._drafts[scope]["service_profile_bindings"]["google"] == "dc"
+    assert not saved
+
+
 @pytest.mark.parametrize("operation", [bulk.SET_ROUTE, bulk.FOLLOW, bulk.DIRECT, bulk.TAGGED])
 def test_batch_explicit_choices_enable_only_selected_sites_and_keep_input(operation):
     before = proxy_routing.normalize_routes({"builtin_sites": {"youtube": False, "google": False}})

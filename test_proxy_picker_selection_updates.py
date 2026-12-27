@@ -108,11 +108,19 @@ def test_hidden_selection_is_not_repainted(picker):
 
 def test_empty_result_summary_omits_unused_counters_but_identifies_pending_nodes(picker):
     picker._summary_label = Control()
+    picker._on_test_scope = lambda: None
     picker._summary_counts = {}
     picker._render_plan_pending = False
     picker._last_match_count = len(picker._nodes)
     picker._update_summary_label()
-    assert picker._summary_label.updates[-1]["text"] == "测速完成 0/300  ·  可连 0  ·  待补测 300"
+    assert picker._summary_label.updates[-1]["text"] == "300 个节点尚未测速  ·  勾选节点后可单独快测"
+    assert picker._group_header_text("日本", 10, 0, 0, 0) == "日本 · 全组 10 个"
+    picker._summary_counts = {"measured": 300, "pending": 0, "unreachable": 300}
+    picker._update_summary_label()
+    assert "不可连 300" in picker._summary_label.updates[-1]["text"]
+    picker._summary_counts = {"measured": 1, "pending": 300, "expired": 1}
+    picker._update_summary_label()
+    assert picker._summary_label.updates[-1]["text"] == "待补测 300（未测 299、已过期 1）"
 
 
 def test_summary_keeps_cancelled_incomplete_expired_and_loading_feedback(picker):

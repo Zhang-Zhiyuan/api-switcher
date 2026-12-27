@@ -42,7 +42,10 @@ def open_preset(editor, tk_root):
 
 
 def review(child, root):
-    child._preview_tab.invoke()
+    if child._view == "setup":
+        child._accept_button.invoke()
+    else:
+        child._show_view("preview")
     if not child._show_changes:
         child._change_details_button.invoke()
     root.update()
@@ -124,7 +127,7 @@ def test_unchanged_preview_refresh_avoids_repainting_and_repacking_sources(edito
     _, child, _ = open_preset(editor, tk_root)
     tk_root.update()
     calls = []
-    widgets = [child._status, child._accept_button, child._back_button, child._setup_tab, child._preview_tab,
+    widgets = [child._status, child._accept_button, child._back_button, child._setup_tab,
                child._description, child._ai_hint, *child._source_combos.values(),
                *(row[1] for row in child._source_rows.values()),
                *(widget for pair in child._preview_rows.values() for widget in pair)]

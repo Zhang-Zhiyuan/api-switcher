@@ -63,6 +63,23 @@ def test_changing_displayed_route_preserves_scratch_pool_until_source_changes(bu
     assert not bulk.applied
 
 
+@pytest.mark.parametrize("choice", [ui.ENABLE, ui.DISABLE])
+def test_always_on_batch_is_disabled_and_mixed_confirmation_counts_only_supported_rows(bulk, choice):
+    dialog = bulk.dialog
+    dialog._select_group("ai")
+    dialog._select_route(choice)
+    assert dialog._apply_button.cget("state") == "disabled"
+    assert "不适用" in dialog._status.cget("text")
+    dialog._commit()
+    assert not bulk.applied
+    dialog._vars["youtube"].set(True)
+    dialog._changed()
+    assert "确认 1 项" in dialog._apply_button.cget("text")
+    assert "跳过 3 项" in dialog._status.cget("text")
+    dialog._apply_button.invoke()
+    assert bulk.applied[0][0] == (["youtube"], choice)
+
+
 def test_filtered_initial_selection_is_explicit_and_intersected_with_current_targets(tk_root):
     calls = []
     dialog = ui.RouteBulkDialog(tk_root, rows=proxy_routing.route_rows({}), catalog=fixtures._catalog(),

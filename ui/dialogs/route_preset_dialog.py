@@ -37,6 +37,7 @@ class RoutePresetDialog(RestoreGrabDialog):
         self._plan = None
         self._view = "setup"
         self._reviewed_choices = None
+        self._adjustment_base = None
         self._last_choices = None
         self._accept_error = False
         self._options, self._source_combos, self._source_rows = {}, {}, {}
@@ -50,7 +51,7 @@ class RoutePresetDialog(RestoreGrabDialog):
         self._counts = (0, 0, 0)
         self._auto_ack = ctk.BooleanVar(value=False)
         self.protocol("WM_DELETE_WINDOW", self.destroy)
-        self.bind("<Escape>", lambda _event: self.destroy())
+        self.bind("<Escape>", lambda _event: self._back())
 
         # Reserve navigation/actions before the scrollable body. Neither long
         # subscription names nor validation errors may push actions off screen.
@@ -64,7 +65,7 @@ class RoutePresetDialog(RestoreGrabDialog):
         actions.grid_columnconfigure((0, 1), weight=1, uniform="preset-actions")
         self._back_button = ctk.CTkButton(actions, text="取消", command=self._back, **button_style("secondary"))
         self._back_button.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        self._accept_button = ctk.CTkButton(actions, text="使用方案", command=self._primary_action,
+        self._accept_button = ctk.CTkButton(actions, text="写入草稿", command=self._primary_action,
                                            state="disabled", **button_style("accent"))
         self._accept_button.grid(row=0, column=1, sticky="ew")
         header = ctk.CTkFrame(self, fg_color="transparent")
@@ -75,8 +76,6 @@ class RoutePresetDialog(RestoreGrabDialog):
         self._heading.pack(side="left")
         self._setup_tab = ctk.CTkButton(title_row, text="调整方案", command=lambda: self._show_view("setup"),
                                        **button_style("secondary", compact=True))
-        self._preview_tab = ctk.CTkButton(title_row, text="返回方案", command=lambda: self._show_view("preview"),
-                                         **button_style("secondary", compact=True))
         scope_label = ctk.CTkLabel(header, text=safe_feedback_text(scope), font=font(11),
                                    text_color=COLORS["muted"], anchor="w", justify="left")
         scope_label.pack(fill="x", pady=(4, 0))
@@ -355,33 +354,40 @@ class RoutePresetDialog(RestoreGrabDialog):
             if self._plan is None:
                 return
         if view != self._view:
+            if view == "setup":
+                # A change callback may run after its widget has changed. Only
+                # the reviewed choices are a safe rollback point.
+                self._adjustment_base = self._reviewed_choices
+                self._reviewed_choices = None
+                self._auto_ack.set(False)
             self._pages[self._view].pack_forget()
             self._view = view
             self._pages[view].pack(fill="x")
             self._body._parent_canvas.yview_moveto(0)
         if view == "preview":
-            self._reviewed_choices = copy.deepcopy(self._choices())
+            self._reviewed_choices = self._choices()
+            self._adjustment_base = None
         self._update_actions()
 
     def _update_actions(self):
         changes, kept, missing = self._counts
         preview = self._view == "preview"
         _configure_changed(self._heading, text="推荐分流" if preview else "调整方案")
-        for tab, visible in ((self._setup_tab, preview), (self._preview_tab, not preview)):
-            if visible and not tab.winfo_manager():
-                tab.pack(side="right")
-            elif not visible:
-                tab.pack_forget()
-        _configure_changed(self._preview_tab, state="normal" if self._plan is not None else "disabled")
-        _configure_changed(self._back_button, text=("取消" if changes else "关闭") if preview else "返回方案")
+        if preview and not self._setup_tab.winfo_manager():
+            self._setup_tab.pack(side="right")
+        elif not preview:
+            self._setup_tab.pack_forget()
+        back = "取消" if changes else "关闭"
+        if not preview:
+            back = "放弃调整" if self._adjustment_base is not None else "取消"
+        _configure_changed(self._back_button, text=back)
         if self._plan is None:
             text, state, status = "先调整方案", "disabled", "无法生成预设；请查看上方原因。"
-            _configure_changed(self._back_button, text="取消")
         elif self._accept_error:
             text, state, status = "请重新打开预设", "disabled", "未写入草稿；请查看上方提示。"
         else:
             state = "normal" if not preview or changes else "disabled"
-            text = ("使用方案" if changes else "先处理订阅问题" if missing else "无需修改") if preview else "查看调整结果"
+            text = ("写入草稿" if changes else "先处理订阅问题" if missing else "无需修改") if preview else "查看调整结果"
             status = " · ".join(f"{count} 项{label}" for count, label in
                                 ((changes, "修改"), (kept, "保留"), (missing, "待处理")) if count) or "无需修改"
             if not changes and not missing:
@@ -390,7 +396,8 @@ class RoutePresetDialog(RestoreGrabDialog):
                 else:
                     status += "\n已符合预设；关闭的目标仍保留。"
             else:
-                status += "\n返回编辑器后保存并应用，才会切换线路。"
+                status += ("\n返回编辑器后保存并应用，才会切换线路。" if preview else
+                           "\n查看结果后再决定是否写入草稿。")
             if preview and self._needs_auto_ack() and not self._auto_ack.get():
                 text, state = "先确认 AI 切换范围", "disabled"
                 status = "AI 自动候选未锁定国家；请核对上方提示并确认，或返回设置使用固定节点。"
@@ -410,6 +417,7 @@ class RoutePresetDialog(RestoreGrabDialog):
         self._last_choices = copy.deepcopy(choices)
         self._accept_error = False
         self._error_detail.pack_forget()
+        _configure_changed(self._error_detail, text="")
         preset_id = choices["preset_id"]
         _configure_changed(self._description, text=ROUTE_PRESETS[preset_id]["description"])
         ai_hint = ("固定筛选后的推荐节点，失效不自动换节点；要故障切换，可在编辑器自选候选。\n"
@@ -531,10 +539,22 @@ class RoutePresetDialog(RestoreGrabDialog):
         self._update_actions()
 
     def _back(self):
-        if self._view == "setup" and self._plan is not None:
-            self._show_view("preview")
-        else:
+        previous = self._adjustment_base
+        if self._view != "setup" or previous is None:
             self.destroy()
+            return
+        self._adjustment_base = None
+        self._scheme.set(ROUTE_PRESETS[previous["preset_id"]]["label"])
+        self._ai_strategy.set(AI_NODE_STRATEGIES[previous["ai_strategy"]])
+        self._replace.set(previous["replace_existing"])
+        for key, source_id in previous["sources"].items():
+            combo = self._source_combos[key]
+            # CTk ignores set() on a disabled source from a single-source preset.
+            _configure_changed(combo, state="readonly")
+            combo.set(next(label for label, value in self._options[key].items() if value == source_id))
+        self._auto_ack.set(False)
+        self._refresh()
+        self._show_view("preview")
 
     def _primary_action(self):
         if self._view == "setup":
