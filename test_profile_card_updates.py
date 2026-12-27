@@ -129,6 +129,20 @@ def test_failed_action_rebuild_retries_even_when_reverting_to_original(surface, 
     assert card._actions_signature is not None
 
 
+def test_action_rebuild_preserves_flat_row_order_without_empty_frames(surface):
+    card = profile_card.ProfileCard(surface, "sample", ["summary"])
+    card.pack(fill="x")
+    title, info = card._title_area, card._info_frame
+    assert card.pack_slaves() == [title, info]
+    for action in ("on_test", "on_switch", "on_export"):
+        card.update_content("sample", ["summary"], **{action: lambda _: None})
+        toolbar = card._btn_frame
+        assert card.pack_slaves() == [title, toolbar, info]
+        card.update_content("sample", ["summary"])
+        assert not toolbar.winfo_exists() and card._btn_frame is None
+        assert card.pack_slaves() == [title, info]
+
+
 @pytest.mark.parametrize("scaling", [1.0, 1.5, 2.5])
 def test_updated_actions_stay_inside_card_at_different_scaling(surface, scaling):
     ctk.set_widget_scaling(scaling)

@@ -53,7 +53,7 @@ def main():
     from tools.ui_visual_audit import audit_run_directory, audit_run_id
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scenario", choices=("profiles", "nodes", "routes"), default="profiles")
+    parser.add_argument("--scenario", choices=("profiles", "nodes", "routes", "sessions"), default="profiles")
     parser.add_argument("--count", type=int, default=20)
     parser.add_argument("--width", type=int, default=1040, help="Window width in logical pixels")
     parser.add_argument("--long-names", action="store_true", help="Exercise wrapping with long synthetic node names")
@@ -69,8 +69,9 @@ def main():
     args = parser.parse_args()
     if args.latency_updates and args.scenario != "nodes":
         parser.error("--latency-updates requires --scenario nodes")
-    if not 1 <= args.count <= 1000:
-        parser.error("count must be between 1 and 1000")
+    max_count = 10000 if args.scenario == "sessions" else 1000
+    if not 1 <= args.count <= max_count:
+        parser.error(f"count must be between 1 and {max_count}")
     if not 320 <= args.width <= 2000:
         parser.error("width must be between 320 and 2000")
     if not 0 <= args.scroll_history <= 100:
@@ -189,6 +190,53 @@ def main():
         phases = [("open", opening, ready), ("unchanged_refresh", refresh, ready),
                   ("single_edit", change, ready), ("refresh_burst", burst, ready),
                   ("tab_return", switch_tabs, ready)]
+    elif args.scenario == "sessions":
+        from core import session_migration as sm
+        from ui.tabs import session_migration_tab as sessions
+
+        records = [
+            sm.SessionRecord(f"codex:{i}", "codex", f"item-{i}", f"审阅项目 {i}", f"分组 {i % 10}",
+                             Path("synthetic"), f"sessions/rollout-{i}.jsonl", size_bytes=4096 + i,
+                             project_path=f"C:/demo/work-{i % 10}")
+            for i in range(args.count)
+        ]
+        sessions.profile_manager = SimpleNamespace(list_ssh_profiles=lambda: [])
+        sm.list_sessions = lambda *a, **kw: list(records)
+        sessions.is_active_tab = lambda _: True
+
+        def opening():
+            tab = target["widget"] = sessions.SessionMigrationTab(root)
+            tab.pack(fill="both", expand=True)
+            tab.refresh()
+
+        def ready():
+            tab = target["widget"]
+            return bool(tab._records) and not tab._refresh_in_progress and tab._record_render_after_id is None
+
+        def select():
+            tab = target["widget"]
+            key = records[0].key
+            check = tab._record_checks[key]
+            for _ in range(5):
+                check.toggle()
+                assert key in tab._selected_keys
+                check.toggle()
+                assert key not in tab._selected_keys
+
+        def search(query):
+            tab = target["widget"]
+            tab._search_entry.delete(0, "end")
+            tab._search_entry.insert(0, query)
+            tab._apply_search()
+
+        def show_more():
+            tab = target["widget"]
+            if len(records) > tab._visible_limit:
+                tab._show_more_records(tab._cards_frame.pack_slaves()[-1], tab._record_render_generation)
+
+        phases = [("open", opening, ready), ("ten_selections", select, ready),
+                  ("search", lambda: search("work-0"), ready), ("clear", lambda: search(""), ready),
+                  ("unchanged_refresh", lambda: target["widget"].refresh(), ready), ("show_more", show_more, ready)]
     elif args.scenario == "nodes":
         from core.remote_proxy import ProxySubscriptionNode
         from ui.widgets.proxy_node_picker import ProxyNodePicker
@@ -350,6 +398,9 @@ def main():
             elif args.scenario == "nodes":
                 assert len(widget.filtered_items()) == args.count, "filtered node count mismatch"
                 assert len(widget.checked_items()) == args.count, "checked node count mismatch"
+            elif args.scenario == "sessions":
+                assert not widget._selected_keys and len(widget._records) == args.count
+                assert list(widget._record_checks) == [r.key for r in records[:widget._visible_limit]]
 
         progress = {}
         if lifecycle["started_at"] is not None:

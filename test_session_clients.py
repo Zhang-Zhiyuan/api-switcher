@@ -1,13 +1,17 @@
 """Isolated text fixtures and mixed-tool package checks."""
 import hashlib
 import json
+import os
 import zipfile
+from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 from core import session_clients as clients
 from core import session_migration as migration
+from core import session_transcripts as transcripts
 
 
 def _save(path, text):
@@ -190,6 +194,109 @@ def test_old_flat_cursor_transcripts_and_malformed_lines(tmp_path, sample):
         handle.write('{"role":"assistant"')
     with pytest.raises(ValueError):
         migration.export_sessions(tmp_path / "sample.asxsession", [record.key], client_homes=sample)
+
+
+@pytest.mark.parametrize("provider", ["cursor", "copilot", "cline", "roo"])
+def test_refresh_reuses_only_complete_summaries_and_export_always_reads(sample, monkeypatch, provider):
+    reads = []
+    original = transcripts._read
+
+    def tracked(home, path, **kwargs):
+        reads.append(path)
+        return original(home, path, **kwargs)
+
+    monkeypatch.setattr(transcripts, "_read", tracked)
+    [record] = migration.list_sessions(provider, client_homes=sample)
+    assert migration.list_sessions(provider, client_homes=sample) == [record]
+    path = record.source_path
+    assert reads == [path]
+    assert "末条答复" in clients.payload(record, sample).decode()
+    assert reads == [path, path]
+    previous = path.stat()
+    before, after = "末条答复", "最新回复"
+    if path.suffix == ".json":
+        before, after = json.dumps(before), json.dumps(after)
+    _save(path, path.read_text(encoding="utf-8").replace(before, after))
+    assert path.stat().st_size == previous.st_size
+    os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+    [updated] = migration.list_sessions(provider, client_homes=sample)
+    assert len(reads) == 3 and "最新回复" in clients.payload(updated, sample).decode()
+
+
+def test_export_reads_last_reply_even_when_summary_stamp_is_reused(tmp_path, sample, monkeypatch):
+    summaries = OrderedDict()
+    monkeypatch.setattr(transcripts, "_SUMMARIES", summaries)
+    [record] = migration.list_sessions("cline", client_homes=sample)
+    path = record.source_path
+    text = path.read_text(encoding="utf-8")
+    _save(path, text.replace(json.dumps("末条答复"), json.dumps("最新回复")))
+    assert path.stat().st_size == record.size_bytes
+    # Model an equal-size rewrite on a filesystem with coarse timestamps.
+    # Preserve all validation on the export path.
+    [key] = summaries
+    summaries[key] = transcripts._export_source_stamp(path.lstat()), record
+    assert migration.list_sessions("cline", client_homes=sample)[0] is record
+    package = tmp_path / "latest.asxsession"
+    migration.export_sessions(package, [record.key], client_homes=sample)
+    migration.import_sessions(package)
+    archive = clients.archive_root() / "cline/cline-demo.json"
+    assert json.loads(archive.read_bytes())["messages"][-1]["text"] == "最新回复"
+
+
+def test_cold_json_read_is_bounded_by_actual_file_size(sample, monkeypatch):
+    opened = transcripts._open_validated_local_source
+    requests = []
+
+    @contextmanager
+    def observe(path, root, info):
+        with opened(path, root, info) as stream:
+            read = stream.read
+
+            def tracked(size):
+                requests.append(size)
+                return read(size)
+
+            monkeypatch.setattr(stream, "read", tracked)
+            yield stream
+
+    monkeypatch.setattr(transcripts, "_open_validated_local_source", observe)
+    [record] = migration.list_sessions("cline", client_homes=sample)
+    assert requests == [record.size_bytes + 1]
+
+
+def test_invalid_or_partial_views_are_not_cached(tmp_path, monkeypatch):
+    home = tmp_path / "cursor"
+    path = home / "projects/repo/agent-transcripts/demo.jsonl"
+    _save(path, _lines({"role": "user", "content": "题目"}) + _lines({"role": "assistant", "content": "X" * 300}))
+    monkeypatch.setattr(transcripts, "_PREVIEW", 80)
+    monkeypatch.setattr(transcripts, "_SUMMARIES", OrderedDict())
+    [partial] = transcripts.discover("cursor", home)
+    assert partial.message_count == 0 and not transcripts._SUMMARIES
+    _save(path, "{")
+    assert not transcripts.discover("cursor", home) and not transcripts._SUMMARIES
+    _save(path, _lines({"role": "user", "content": "已写完"}))
+    [complete] = transcripts.discover("cursor", home)
+    assert complete.title == "已写完" and len(transcripts._SUMMARIES) == 1
+
+
+def test_summary_cache_is_bounded_per_source_and_revalidates_paths(tmp_path, sample, monkeypatch):
+    monkeypatch.setattr(transcripts, "_SUMMARIES", OrderedDict())
+    monkeypatch.setattr(transcripts, "_SUMMARY_LIMIT", 2)
+    first = sample["cline"]
+    second = tmp_path / "other"
+    _save(second / "tasks/demo/api_conversation_history.json", json.dumps([{"role": "user", "content": "B"}]))
+    [a] = transcripts.discover("cline", first)
+    [b] = transcripts.discover("cline", second)
+    [c] = transcripts.discover("roo", first)
+    assert a.title == c.title != b.title and c.provider == "roo"
+    assert len(transcripts._SUMMARIES) == 2
+    assert transcripts.discover("roo", first) == [c]
+
+    def blocked(*_):
+        raise ValueError("unsafe")
+
+    monkeypatch.setattr(transcripts, "_validate_local_source_file", blocked)
+    assert not transcripts.discover("roo", first)
 
 
 @pytest.mark.parametrize("provider", ["cline", "roo"])

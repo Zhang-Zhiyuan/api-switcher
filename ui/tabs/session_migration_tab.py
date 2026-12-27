@@ -3,9 +3,11 @@ from __future__ import annotations
 import logging
 import tempfile
 import threading
+from collections import OrderedDict
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import TclError, filedialog
 
 import customtkinter as ctk
 
@@ -14,7 +16,7 @@ from core.lazy_imports import LazyModule
 from ui.dialogs.confirm_dialog import ConfirmDialog
 from ui.tabs.tab_visibility import is_active_tab
 from ui.theme import (
-    COLORS, bind_wraplength, button_style, card_frame_kwargs, combo_style, font, input_style,
+    COLORS, bind_wraplength, button_style, card_frame_kwargs, combo_style, configure_if_changed, font, input_style,
     recent_user_scroll, scroll_idle_remaining_ms,
 )
 from ui.widgets.empty_state import EmptyState
@@ -67,7 +69,7 @@ def _selectable_records(records):
     return [record for record in records if record.key not in included]
 
 
-def _session_matches(record, terms: tuple[str, ...]) -> bool:
+def _search_text(record) -> str:
     # Filter only metadata already scanned. A worker ID should lead to its
     # conversation, never a second selectable card or another SSH request.
     fields = ("title", "summary", "project_path", "project_key", "session_id", "relative_path", "codex_main_id")
@@ -76,8 +78,7 @@ def _session_matches(record, terms: tuple[str, ...]) -> bool:
     if spec:
         values.append(spec.name)
     values.extend(item.session_id for item in _grouped_children(record))
-    text = "\n".join(map(str, values)).casefold().replace("\\", "/")
-    return all(term in text for term in terms)
+    return "\n".join(map(str, values)).casefold().replace("\\", "/")
 
 
 def _session_size(record) -> int:
@@ -86,36 +87,60 @@ def _session_size(record) -> int:
     )
 
 
+class _SessionIndex:
+    """Per-scan metadata. Selection changes touch only the selected records."""
+
+    def __init__(self, records):
+        self.records = records
+        self.sizes = {}
+        self.copies = {}
+        self.main_copies = {}
+        self.child_count = 0
+        self.search = {}
+        for root in records:
+            self.sizes[root.key] = _session_size(root)
+            self.child_count += _nonnegative_int(getattr(root, "codex_child_count", 0))
+            self.search[root.key] = _search_text(root)
+            for item in getattr(root, "codex_auxiliary", ()):
+                if item.codex_is_copy:
+                    self.copies[item.key] = (root.key, item.session_id or item.key)
+                    if not item.codex_is_child:
+                        self.main_copies[item.key] = root.key
+        self.keys = set(self.sizes)
+        self.session_count = len(self.keys.difference(self.copies))
+        self.total_size = sum(self.sizes.values())
+
+    def matches(self, terms):
+        return {key for key, text in self.search.items() if all(term in text for term in terms)}
+
+    def summary(self, selected_keys):
+        selected = self.keys & selected_keys
+        count = len(selected)
+        if self.copies and selected:
+            # A selected main copy can stand in for its root; otherwise group
+            # copies of each worker by the worker's own thread ID.
+            roots = selected.union(self.main_copies[k] for k in selected if k in self.main_copies)
+            conversations = set()
+            for key in selected:
+                if key in self.copies:
+                    root, thread = self.copies[key]
+                    conversations.add(root if root in roots else (root, thread))
+                else:
+                    conversations.add(key)
+            count = len(conversations)
+        return {
+            "visible_keys": self.keys,
+            "session_count": self.session_count,
+            "selected_count": count,
+            "child_count": self.child_count,
+            "copy_count": len(self.copies),
+            "total_size": self.total_size,
+            "selected_size": sum(self.sizes[key] for key in selected),
+        }
+
+
 def _session_record_summary(records, selected_keys: set[str]) -> dict:
-    sizes = {record.key: _session_size(record) for record in records}
-    visible_keys = set(sizes)
-    selected = visible_keys & selected_keys
-    copies = {
-        item.key: (root.key, item.session_id or item.key)
-        for root in records for item in getattr(root, "codex_auxiliary", ()) if item.codex_is_copy
-    }
-    # A main-thread copy can stand in for its root. Without either, group
-    # worker copies by their own thread IDs.
-    selected_roots = selected.union(
-        root.key for root in records for item in getattr(root, "codex_auxiliary", ())
-        if item.codex_is_copy and not item.codex_is_child and item.key in selected
-    )
-    conversations = set()
-    for key in selected:
-        if key in copies:
-            root_key, thread = copies[key]
-            conversations.add(root_key if root_key in selected_roots else (root_key, thread))
-        else:
-            conversations.add(key)
-    return {
-        "visible_keys": visible_keys,
-        "session_count": len(visible_keys.difference(copies)),
-        "selected_count": len(conversations),
-        "child_count": sum(_nonnegative_int(getattr(item, "codex_child_count", 0)) for item in records),
-        "copy_count": len(copies),
-        "total_size": sum(sizes.values()),
-        "selected_size": sum(sizes[key] for key in selected),
-    }
+    return _SessionIndex(records).summary(selected_keys)
 
 
 def _session_badge(record) -> str:
@@ -140,15 +165,17 @@ def _export_skipped_hint(result) -> str:
 
 
 class SessionMigrationTab(ctk.CTkScrollableFrame):
-    """Tab for exporting and importing Claude Code / Codex local sessions."""
+    """Local and SSH session migration."""
 
     RENDER_BATCH_SIZE = 1
-    RENDER_BATCH_DELAY_MS = 90
-    INITIAL_REFRESH_DELAY_MS = 900
-    SCROLL_IDLE_RENDER_MS = 850
+    RENDER_BATCH_DELAY_MS = 44
+    REUSE_BATCH_DELAY_MS = 8
+    INITIAL_REFRESH_DELAY_MS = 250
+    SCROLL_IDLE_RENDER_MS = 180
     SCROLL_RETRY_RENDER_MS = 260
     MAX_VISIBLE_RECORDS = 3
     VISIBLE_RECORDS_STEP = 12
+    RETAINED_CARDS = MAX_VISIBLE_RECORDS + VISIBLE_RECORDS_STEP
 
     FILTER_OPTIONS = {
         "全部": "all",
@@ -169,8 +196,11 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._provider_filter = "all"
         self._client_homes: dict[str, Path] = {}
         self._records: list[session_migration.SessionRecord] = []
+        self._index = None
         self._selected_keys: set[str] = set()
         self._record_checks: dict[str, ctk.CTkCheckBox] = {}
+        self._parked_cards = OrderedDict()
+        self._trim_after_id = None
         self._refresh_generation = 0
         self._refresh_in_progress = False
         self._refresh_requested = False
@@ -185,6 +215,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._visible_limit = self.MAX_VISIBLE_RECORDS
         self._responsive_layout_after_id = None
         self._responsive_layout_state = None
+        self._last_layout_width = None
         self._header = None
         self._title_area = None
         self._header_actions = None
@@ -219,6 +250,11 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._cancel_initial_refresh()
         self._cancel_inactive_clear()
         self._cancel_responsive_layout()
+        if self._trim_after_id is not None:
+            with suppress(TclError):
+                self.after_cancel(self._trim_after_id)
+            self._trim_after_id = None
+        self._parked_cards.clear()
         super().destroy()
 
     def _resolve_ui_dispatch(self):
@@ -291,8 +327,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             (self._export_button, selected),
             (self._transfer_button, selected and not same and not local_only),
         ):
-            button.configure(state="normal" if available and not busy else "disabled")
-        self._transfer_button.configure(text=(
+            configure_if_changed(button, state="normal" if available and not busy else "disabled")
+        configure_if_changed(self._transfer_button, text=(
             "请用迁移包" if local_only else "迁移需不同目标" if same and selected else "迁移到目标"
         ))
 
@@ -644,12 +680,17 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             scaling = float(self._get_widget_scaling())
         except (AttributeError, TypeError, ValueError):
             scaling = 1.0
+        self._last_layout_width = (width, scaling)
         if scaling > 0:
             width = round(width / scaling)
         return max(1, width)
 
     def _schedule_responsive_layout(self, _event=None, delay_ms: int = 20) -> None:
         if getattr(self, "_destroyed", False) or self._responsive_layout_after_id is not None:
+            return
+        # Moving the canvas also sends Configure events. Only width or DPI
+        # changes can affect the header; explicit tool changes bypass this guard.
+        if _event is not None and self._last_layout_width == (_event.width, self._get_widget_scaling()):
             return
 
         def apply_layout():
@@ -806,9 +847,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                     key: self._client_homes.get(key) or session_clients.home(key) for key in session_clients.LOCAL
                 }
             source_label = self._endpoint_label(source_ssh_name)
-            self._record_checks = {}
-            for widget in self._cards_frame.winfo_children():
-                widget.destroy()
+            self._park_record_cards()
 
             if self._stats_label:
                 self._stats_label.configure(text=f"正在读取{source_label}会话...")
@@ -825,8 +864,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
         def worker():
             try:
+                records = session_migration.list_sessions(provider_filter, ssh_name=source_ssh_name, **scan_options)
                 payload = {
-                    "records": session_migration.list_sessions(provider_filter, ssh_name=source_ssh_name, **scan_options),
+                    "records": records,
+                    "index": _SessionIndex(_selectable_records(records)),
                     "error": None,
                 }
             except Exception as exc:
@@ -870,11 +911,12 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             if unavailable:
                 show_toast(self.winfo_toplevel(), "部分工具未能读取，请单独检查 " + "、".join(unavailable),
                            severity="warning")
-            self._records = _selectable_records(payload["records"])
+            self._index = payload.get("index") or _SessionIndex(_selectable_records(payload["records"]))
+            self._records = self._index.records
             self._search_keys = None
             # A refresh may have grouped a former orphan under its newly
             # discovered parent. Drop stale checks even when painting is deferred.
-            self._selected_keys.intersection_update(record.key for record in self._records)
+            self._selected_keys.intersection_update(self._index.keys)
             self._render_records()
         except Exception:
             logger.exception("Failed to finish session migration refresh")
@@ -883,11 +925,11 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         """Replace the loading placeholder when no refresh worker can start."""
 
         self._records = []
+        self._index = None
+        self._search_keys = None
         self._selected_keys.clear()
         self._sync_selection_actions()
-        self._record_checks = {}
-        for widget in self._cards_frame.winfo_children():
-            widget.destroy()
+        self._park_record_cards()
         if self._stats_label:
             self._stats_label.configure(text="会话读取任务启动失败")
         EmptyState(
@@ -906,7 +948,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
     def _cancel_search(self):
         timer = getattr(self, "_search_after_id", None)
         if timer is not None:
-            self.after_cancel(timer)
+            with suppress(TclError):
+                self.after_cancel(timer)
             self._search_after_id = None
 
     def _schedule_search(self, _event=None):
@@ -947,13 +990,19 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                 self._search_entry.insert(0, self._before_review)
         self._apply_search(force=True)
 
+    def _record_index(self):
+        index = self.__dict__.get("_index")
+        if index is None or index.records is not self._records:
+            index = self._index = _SessionIndex(self._records)
+        return index
+
     def _query_keys(self):
         # Records are immutable within one scan. Reuse the same match set for
         # painting, bulk selection, the counter and the final confirmation.
         if not getattr(self, "_search_terms", ()):
             return None
         if self._search_keys is None:
-            self._search_keys = {record.key for record in self._records if _session_matches(record, self._search_terms)}
+            self._search_keys = self._record_index().matches(self._search_terms)
         return self._search_keys
 
     def _matching_records(self):
@@ -966,6 +1015,39 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         matches = self._query_keys()
         return 0 if matches is None else len(keys - matches)
 
+    def _park_record_cards(self):
+        """Hide stale rows now, recycle unchanged cards, retire excess widgets gradually."""
+        self._record_checks = {}
+        frame = self._cards_frame
+        # Refresh and search start at the top. Keep those rows most recent.
+        for widget in reversed(getattr(frame, "pack_slaves", frame.winfo_children)()):
+            row = getattr(widget, "_session_row", None)
+            if row is None:  # Loading, footer or empty state
+                widget.destroy()
+                continue
+            widget.pack_forget()
+            self._parked_cards[row[0]] = widget
+        self._schedule_trim()
+
+    def _schedule_trim(self):
+        parked = self.__dict__.get("_parked_cards")
+        if not parked or len(parked) <= self.RETAINED_CARDS or self._trim_after_id is not None or self._destroyed:
+            return
+
+        def trim():
+            self._trim_after_id = None
+            if self._destroyed or len(parked) <= self.RETAINED_CARDS:
+                return
+            if not self._record_render_after_id and not recent_user_scroll(self):
+                _, card = parked.popitem(last=False)
+                with suppress(TclError):
+                    card.destroy()
+            self._schedule_trim()
+
+        busy = self._record_render_after_id or recent_user_scroll(self)
+        with suppress(TclError):
+            self._trim_after_id = self.after(120 if busy else 16, trim)
+
     def _render_records(self):
         if not self._cards_frame:
             return
@@ -975,9 +1057,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         self._cancel_record_render()
         self._record_render_generation += 1
         generation = self._record_render_generation
-        self._record_checks = {}
-        for widget in self._cards_frame.winfo_children():
-            widget.destroy()
+        self._park_record_cards()
         records = self._matching_records()
         self._update_stats_label(matched=len(records))
 
@@ -1017,7 +1097,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
         visible_limit = max(self.MAX_VISIBLE_RECORDS, int(self._visible_limit or self.MAX_VISIBLE_RECORDS))
         visible_records = records[:visible_limit]
-        self._schedule_record_batch(visible_records, generation, 0, total_count=len(records), delay_ms=45)
+        self._schedule_record_batch(visible_records, generation, 0, total_count=len(records), delay_ms=8)
 
     def _schedule_record_batch(
         self,
@@ -1030,15 +1110,25 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         if self._record_render_after_id:
             return
 
+        def after_layout():
+            self._record_render_after_id = None
+            if generation == self._record_render_generation and not self._destroyed:
+                # Repacking an existing row needs far less paint time than
+                # creating native windows for the next page.
+                reused = records[start].key in self._parked_cards
+                delay = self.REUSE_BATCH_DELAY_MS if reused else self.RENDER_BATCH_DELAY_MS
+                self._schedule_record_batch(records, generation, start, total_count, delay)
+
         def run():
             self._record_render_after_id = None
             self._render_record_batch(records, generation, start, total_count=total_count)
 
         try:
-            self._record_render_after_id = self.after(
-                self.RENDER_BATCH_DELAY_MS if delay_ms is None else max(1, int(delay_ms)),
-                run,
-            )
+            # Let Tk finish the previous row's geometry before scheduling the next.
+            if delay_ms is None:
+                self._record_render_after_id = self.after_idle(after_layout)
+            else:
+                self._record_render_after_id = self.after(max(1, int(delay_ms)), run)
         except Exception:
             self._record_render_after_id = None
             # A failed timer cannot defer the very same row again.
@@ -1048,8 +1138,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         if not self._stats_label or getattr(self, "_session_operation_in_progress", False):
             return
         self._sync_selection_actions()
-        records = list(self._records if records is None else records)
-        summary = _session_record_summary(records, self._selected_keys)
+        summary = (self._record_index().summary(self._selected_keys) if records is None
+                   else _session_record_summary(records, self._selected_keys))
         children = summary["child_count"]
         copies = summary["copy_count"]
         copy_state = "另列" if self._show_codex_auxiliary() else "已隐藏"
@@ -1057,7 +1147,9 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         prefix = "仅看已选  |  " if getattr(self, "_review_selection", False) else ""
         hidden = 0
         if getattr(self, "_search_terms", ()):
-            matched = len(self._matching_records()) if matched is None else matched
+            if matched is None:
+                matches = self._query_keys()
+                matched = len(matches & self._selected_keys) if self._review_selection else len(matches)
             prefix += f"匹配 {matched} 条  |  "
             hidden = self._hidden_selection_count(self._selected_keys)
             if hidden:
@@ -1110,7 +1202,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             pass
         self._inactive_clear_after_id = None
 
-    def _schedule_inactive_clear(self, delay_ms: int = 160):
+    def _schedule_inactive_clear(self, delay_ms: int = 800):
         if self._inactive_clear_after_id or getattr(self, "_destroyed", False):
             return
 
@@ -1123,15 +1215,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             # scan while a new one runs would expose stale rows on resume.
             if frame is None or self._refresh_in_progress or not self._records:
                 return
-            children = list(frame.winfo_children())
-            self._record_checks = {}
-            if not children:
+            # Preserve a small finished page and its scroll position on tab switches.
+            if len(self._record_checks) <= self.RETAINED_CARDS:
                 return
-            for child in children:
-                try:
-                    child.destroy()
-                except Exception:
-                    pass
+            self._park_record_cards()
             self._deferred_render_pending = True
 
         try:
@@ -1247,36 +1334,69 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         )
 
     def _add_record_card(self, record: session_migration.SessionRecord):
+        selected = record.key in self._selected_keys
+        state = "disabled" if self._session_operation_in_progress else "normal"
+        info = self._record_card_info(record)
+        badge = _session_badge(record)
+        badge_color = COLORS["primary"] if record.provider == "claude" else COLORS["accent"]
+        cached = self._parked_cards.pop(record.key, None)
+        if cached is not None:
+            # A hidden row may have lost a child window. Only publish its
+            # callback after the entire row has been updated and remapped.
+            with suppress(TclError):
+                if all(widget.winfo_exists() for widget in cached._session_row[1:]):
+                    _, check, title_label, badge_label, info_label = cached._session_row
+                    configure_if_changed(title_label, text=record.title)
+                    configure_if_changed(badge_label, text=badge, fg_color=badge_color)
+                    configure_if_changed(info_label, text=info)
+                    configure_if_changed(check, state=state)
+                    if bool(check.get()) != selected:
+                        if selected:
+                            check.select()
+                        else:
+                            check.deselect()
+                    cached.pack(fill="x", pady=5)
+                    self._record_checks[record.key] = check
+                    return
+            with suppress(TclError):
+                cached.destroy()
+            if self._destroyed:
+                return
         card = ctk.CTkFrame(self._cards_frame, **card_frame_kwargs())
         card.pack(fill="x", pady=5)
+        card.grid_columnconfigure(1, weight=1)
+        key = record.key
 
-        top = ctk.CTkFrame(card, fg_color="transparent")
-        top.pack(fill="x", padx=14, pady=(12, 4))
-        selected_var = ctk.BooleanVar(value=record.key in self._selected_keys)
+        def toggle():
+            if self._record_checks.get(key) is check:
+                self._toggle_selected(key, bool(check.get()))
+
         check = ctk.CTkCheckBox(
-            top,
+            card,
             text="",
             width=20,
             checkbox_width=18,
             checkbox_height=18,
-            variable=selected_var,
-            state="disabled" if self._session_operation_in_progress else "normal",
-            command=lambda key=record.key, var=selected_var: self._toggle_selected(key, var.get()),
+            state=state,
+            command=toggle,
         )
-        check.pack(side="left", padx=(0, 6))
+        if selected:
+            check.select()
+        check.grid(row=0, column=0, padx=(14, 6), pady=(12, 4))
         self._record_checks[record.key] = check
-        ctk.CTkLabel(
-            top,
-            text=_session_badge(record),
-            fg_color=COLORS["primary"] if record.provider == "claude" else COLORS["accent"],
+        badge_label = ctk.CTkLabel(
+            card,
+            text=badge,
+            fg_color=badge_color,
             corner_radius=4,
             text_color=COLORS["text"],
             font=font(11, "bold"),
             padx=7,
             pady=1,
-        ).pack(side="right", padx=(8, 0))
+        )
+        badge_label.grid(row=0, column=2, padx=(8, 14), pady=(12, 4))
         title_label = ctk.CTkLabel(
-            top,
+            card,
             text=record.title,
             text_color=COLORS["text"],
             font=font(15, "bold"),
@@ -1284,10 +1404,20 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             justify="left",
             wraplength=780,
         )
-        title_label.pack(side="left", fill="x", expand=True)
+        title_label.grid(row=0, column=1, sticky="ew", pady=(12, 4))
+        info_label = ctk.CTkLabel(
+            card, text=info, text_color=COLORS["muted"], font=font(12),
+            anchor="w", justify="left", wraplength=900,
+        )
+        info_label.grid(row=1, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 10))
+        # Grid stretches both columns to the available space. Measure the
+        # title itself, as the provider badge varies in width.
+        bind_wraplength(title_label, title_label, padding=4, min_width=120, max_width=1040)
+        bind_wraplength(card, info_label, padding=32, max_width=1100)
+        # Keep only presentation widgets, never a previous scan's raw Codex previews.
+        card._session_row = (key, check, title_label, badge_label, info_label)
 
-        info_frame = ctk.CTkFrame(card, fg_color="transparent")
-        info_frame.pack(fill="x", padx=14, pady=(0, 10))
+    def _record_card_info(self, record):
         # Worker previews read only their header. Even for a main thread the
         # scanner samples the beginning, so a count here is never a total.
         preview = f"  |  预览消息 {record.message_count} 条" if record.message_count else ""
@@ -1311,16 +1441,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         if record.summary and record.summary != record.title:
             info_lines.append(f"摘要: {record.summary}")
 
-        info_label = ctk.CTkLabel(
-            info_frame,
-            text="\n".join(info_lines),
-            text_color=COLORS["muted"],
-            font=font(12),
-            anchor="w",
-            justify="left",
-            wraplength=900,
-        )
-        info_label.pack(fill="x")
+        return "\n".join(info_lines)
 
     def _show_codex_auxiliary(self) -> bool:
         option = getattr(self, "_codex_auxiliary_var", None)
@@ -1398,6 +1519,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         if clear_selection:
             self._selected_keys.clear()
         self._records = []
+        self._index = None
         self._search_keys = None
         if clear_selection and getattr(self, "_review_selection", False):
             self._toggle_review()
@@ -1413,12 +1535,12 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         keys = set(self._selected_keys)
         records = getattr(self, "_records", None)
         if records is not None:
-            keys.intersection_update(record.key for record in records)
+            keys.intersection_update(self._record_index().keys)
         return keys
 
     def _selected_session_count(self, keys: set[str]) -> int:
         records = getattr(self, "_records", None)
-        return _session_record_summary(records, keys)["selected_count"] if records is not None else len(keys)
+        return self._record_index().summary(keys)["selected_count"] if records is not None else len(keys)
 
     def _codex_groups_snapshot(self, keys: set[str]) -> dict[str, tuple[str, ...]]:
         records = getattr(self, "_records", ())

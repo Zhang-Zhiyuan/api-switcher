@@ -110,13 +110,8 @@ class ProfileCard(ctk.CTkFrame):
         self._btn_frame = None
         self._info_labels = []
 
-        # Header row
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=14, pady=(12, 4))
-
-        title_area = ctk.CTkFrame(header, fg_color="transparent")
-        self._title_area = title_area
-        title_area.pack(side="left", fill="x", expand=True)
+        title_area = self._title_area = ctk.CTkFrame(self, fg_color="transparent")
+        title_area.pack(fill="x", padx=14, pady=(12, 4))
 
         indicator = ctk.CTkLabel(
             title_area,
@@ -154,7 +149,6 @@ class ProfileCard(ctk.CTkFrame):
             active_tag.pack(side="left", padx=(8, 0))
             self._active_tag = active_tag
 
-        self._actions_row = ctk.CTkFrame(self, fg_color="transparent")
         self._sync_actions(switch_label)
 
         # Info lines
@@ -209,9 +203,8 @@ class ProfileCard(ctk.CTkFrame):
             pack = {"fill": "x", "padx": 14, "pady": (0, 8)}
             if hasattr(self, "_info_frame"):
                 pack["before"] = self._info_frame
-            self._actions_row.pack(**pack)
-            btn_frame = self._btn_frame = ctk.CTkFrame(self._actions_row, fg_color="transparent")
-            btn_frame.pack(fill="x")
+            btn_frame = self._btn_frame = ctk.CTkFrame(self, fg_color="transparent")
+            btn_frame.pack(**pack)
             action_buttons = []
             for action, text, width, kind in actions:
                 button = ctk.CTkButton(
@@ -225,8 +218,6 @@ class ProfileCard(ctk.CTkFrame):
                 action_buttons.append(button)
                 self._action_buttons[action] = button
             _bind_profile_card_action_grid(btn_frame, action_buttons)
-        else:
-            self._actions_row.pack_forget()
         if hasattr(self, "_info_frame"):
             self._info_frame.pack_configure(pady=(0 if actions else 2, 12))
         self._actions_signature = signature

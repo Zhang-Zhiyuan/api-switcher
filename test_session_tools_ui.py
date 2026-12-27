@@ -1,6 +1,8 @@
 """Native CustomTkinter checks. No real client data or API credentials."""
 import time
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import customtkinter as ctk
 import pytest
@@ -45,6 +47,104 @@ def migration_page(top, monkeypatch):
     return page
 
 
+def _wait_for_cards(top, page):
+    deadline = time.monotonic() + 4
+    while page._record_render_after_id or page._trim_after_id or page._deferred_render_after_id:
+        assert time.monotonic() < deadline
+        settle(top)
+
+
+def test_reused_session_card_restores_selection_and_latest_metadata(top, migration_page):
+    page = migration_page
+    first = SessionRecord("codex:a", "codex", "a", "Alpha", "", Path("a"), "a")
+    other = replace(first, key="codex:b", session_id="b", title="Beta")
+    page._records = [first, other]
+    page._render_records()
+    _wait_for_cards(top, page)
+    check = page._record_checks[first.key]
+    check.toggle()
+    page._search_entry.insert(0, "Beta")
+    page._apply_search()
+    _wait_for_cards(top, page)
+    assert list(page._record_checks) == [other.key]
+    assert not check.master.winfo_manager()
+    check.toggle()  # A late event from a hidden widget cannot deselect the row.
+    assert page._selection_snapshot() == {first.key}
+    page._reset_search()
+    _wait_for_cards(top, page)
+    assert page._record_checks[first.key] is check and check.get()
+    updated = replace(first, title="Renamed", summary="new preview", size_bytes=8192)
+    page._finish_refresh(page._refresh_generation, {"records": [updated], "error": None})
+    _wait_for_cards(top, page)
+    assert page._record_checks[first.key] is check and check.get()
+    assert check.master._session_row[2].cget("text") == "Renamed"
+    assert "new preview" in check.master._session_row[4].cget("text")
+    assert page._record_index().summary(page._selected_keys)["selected_size"] == 8192
+    page._search_entry.insert(0, "Alpha")
+    page._apply_search()
+    assert not page._matching_records()
+
+
+def test_damaged_hidden_card_is_rebuilt_without_losing_later_rows(top, migration_page):
+    page = migration_page
+    page._records = [SessionRecord("codex:" + k, "codex", k, k, "", Path(k), k) for k in "abc"]
+    page._render_records()
+    _wait_for_cards(top, page)
+    first = page._record_checks["codex:a"]
+    first.toggle()
+    page._search_entry.insert(0, "absent")
+    page._apply_search()
+    first.destroy()
+    page._reset_search()
+    _wait_for_cards(top, page)
+    assert list(page._record_checks) == [r.key for r in page._records]
+    assert page._record_checks["codex:a"].get() and not first.master.winfo_exists()
+    page._record_checks["codex:a"].toggle()
+    assert not page._selected_keys
+
+
+def test_session_card_pool_trims_and_survives_interrupted_render(top, migration_page):
+    page = migration_page
+    page.RETAINED_CARDS = 2
+    page._records = [SessionRecord("codex:" + k, "codex", k, k, "", Path(k), k) for k in "abc"]
+    page._render_records()
+    page._suspend_background_work()
+    page._resume_background_work()
+    _wait_for_cards(top, page)
+    assert len(page._record_checks) == 3
+    previous = dict(page._record_checks)
+    page._render_records()
+    _wait_for_cards(top, page)
+    assert page._record_checks == previous
+    old = page._record_checks["codex:c"]
+    page._search_entry.insert(0, "absent")
+    page._apply_search()
+    _wait_for_cards(top, page)
+    assert not page._record_checks and len(page._parked_cards) == 2
+    assert not old.winfo_exists()
+    page._reset_search()
+    _wait_for_cards(top, page)
+    assert list(page._record_checks) == [r.key for r in page._records]
+    assert not page._parked_cards
+
+
+def test_long_session_title_and_details_fit_after_narrowing(top, migration_page):
+    page = migration_page
+    record = SessionRecord("codex:a", "codex", "a", "检查长标题与窗口缩放" * 8, "preview " * 24,
+                           Path("a"), "folder/" * 24)
+    page._records = [record]
+    page._render_records()
+    _wait_for_cards(top, page)
+    row = page._record_checks[record.key].master._session_row
+    for width in (610, 960):
+        top.geometry(f"{width}x695+30+30")
+        settle(top)
+        for label in (row[2], row[4]):
+            assert 1 < label.winfo_reqwidth() <= label.winfo_width() + 2
+        page._schedule_responsive_layout(SimpleNamespace(width=page.winfo_width()))
+        assert page._responsive_layout_after_id is None
+
+
 def test_local_only_tool_scope_and_ssh_reset(top, monkeypatch, tmp_path, migration_page):
     page = migration_page
     assert len(page._filter_combo.cget("values")) == 1 + len(session_clients.CLIENTS)
@@ -61,8 +161,9 @@ def test_local_only_tool_scope_and_ssh_reset(top, monkeypatch, tmp_path, migrati
     assert not page._options_row.winfo_manager()
     assert "归档" in page._client_mode.cget("text") and "指定目录" in page._client_mode.cget("text")
     record = SessionRecord("zcode:test", "zcode", "one", "示例", "", Path("sample"), "test")
-    assert sessions._session_matches(record, ("zcode",)) and sessions._session_badge(record) == "ZCode"
     page._records = [record]
+    assert page._record_index().matches(("zcode",)) == {record.key}
+    assert sessions._session_badge(record) == "ZCode"
     page._render_records()
     page._select_visible_button.invoke()
     assert page._export_button.cget("state") == "normal"

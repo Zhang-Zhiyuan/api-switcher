@@ -546,6 +546,28 @@ def _searchable_sessions():
     return tab, main, other
 
 
+def test_selection_and_search_reuse_the_scan_index(monkeypatch):
+    from ui.tabs import session_migration_tab as sessions
+
+    tab, main, other = _searchable_sessions()
+    tab._update_stats_label()
+    index = tab._record_index()
+
+    def no_rescan(_record):
+        pytest.fail("selection or search rebuilt the scan index")
+
+    monkeypatch.setattr(sessions, "_session_size", no_rescan)
+    monkeypatch.setattr(sessions, "_search_text", no_rescan)
+    tab._toggle_selected(other.key, True)
+    tab._search_entry.text = "worker-ID"
+    tab._apply_search()
+    tab._toggle_selected(main.key, True)
+    assert tab._matching_records() == [main]
+    assert tab._record_index() is index
+    assert tab._hidden_selection_count(tab._selection_snapshot()) == 1
+    assert tab._selected_session_count(tab._selection_snapshot()) == 2
+
+
 @pytest.mark.parametrize("query", ["pAper", "  notes   C:/work/tpami  ", "worker-ID", "记忆", "sessions/PAPER"])
 def test_session_search_includes_unpainted_rows_and_returns_worker_owner(query):
     tab, main, _ = _searchable_sessions()

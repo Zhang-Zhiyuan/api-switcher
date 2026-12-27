@@ -1,5 +1,5 @@
 """Incremental profile cards. Only presentation data is retained, never auth files."""
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import asdict
 import json
 import logging
@@ -61,30 +61,28 @@ class ProfileCardList:
 
     def _reconcile(self, desired, *, update_card=None):
         children = list(self.frame.pack_slaves())
-        self.rows = {key: row for key, row in self.rows.items() if row[1] in children}
+        packed = set(children)
+        self.rows = {key: row for key, row in self.rows.items() if row[1] in packed}
         signatures = {key: signature for key, signature, _item, _create in desired}
         keep = {row[1] for key, row in self.rows.items()
                 if key in signatures and (signatures[key] == row[0] or (key is not None and update_card is not None))}
         # Remove bottom-up to avoid repeatedly shifting every following native
         # window. Include unpacked widgets left behind by a failed factory.
-        packed = set(children)
         obsolete = ([child for child in reversed(children) if child not in keep]
                     + [child for child in self.frame.winfo_children() if child not in packed])
         operations = deque(("remove", child) for child in obsolete)
         order = [child for child in children if child in keep]
         self.rows = {key: row for key, row in self.rows.items() if row[1] in keep}
         by_widget = {row[1]: key for key, row in self.rows.items()}
-        planned = [by_widget[child] for child in order]
+        # Each key is placed once. Only the order of the unplaced cards matters.
+        remaining = OrderedDict.fromkeys(by_widget[child] for child in order)
         for index, entry in enumerate(desired):
             key, signature, item, _create = entry
             if key in self.rows and signature != self.rows[key][0]:
                 operations.append(("update", (key, signature, item, update_card)))
-            if index < len(planned) and planned[index] == key:
-                continue
-            operations.append(("place", (index, entry)))
-            if key in planned:
-                planned.remove(key)
-            planned.insert(index, key)
+            if not remaining or next(iter(remaining)) != key:
+                operations.append(("place", (index, entry)))
+            remaining.pop(key, None)
         if operations:
             self._schedule(operations, order, self._generation)
         else:
@@ -131,7 +129,7 @@ class ProfileCardList:
                 index, (key, signature, item, create) = data
                 row = self.rows.get(key)
                 card = row[1] if row else create(item)
-                if card in order:
+                if row:
                     order.remove(card)
                 pack = {"fill": "x", "pady": 5}
                 if index < len(order):

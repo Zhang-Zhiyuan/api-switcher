@@ -6,6 +6,7 @@ import json
 import os
 import re
 import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,6 +21,9 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,180}")
 _HASH = re.compile(r"[0-9a-f]{32}")
 _PREVIEW = 256 * 1024
 _INDEX_LOCK = threading.Lock()
+_SUMMARY_LIMIT = 2048
+_SUMMARY_LOCK = threading.Lock()
+_SUMMARIES: OrderedDict[tuple, tuple[tuple, SessionRecord]] = OrderedDict()
 
 
 def _cwd_hash(cwd):
@@ -27,16 +31,20 @@ def _cwd_hash(cwd):
     return hashlib.md5(cwd.encode(), usedforsecurity=False).hexdigest()
 
 
-def _read(home, path, *, preview=False, limit=MAX_CLIENT_BYTES):
-    info = _validate_local_source_file(path, home)
+def _read(home, path, *, preview=False, limit=MAX_CLIENT_BYTES, info=None):
+    if info is None:
+        info = _validate_local_source_file(path, home)
     if info.st_size > limit or info.st_nlink > 1:
         raise ValueError("会话文件过大或有多个硬链接")
+    partial = preview and info.st_size > _PREVIEW
     with _open_validated_local_source(path, home, info) as handle:
-        data = handle.read(min(_PREVIEW, limit) if preview else limit + 1)
-    if preview and len(data) < info.st_size:
-        data = data.rpartition(b"\n")[0]
-    elif len(data) != info.st_size or _export_source_stamp(info) != _export_source_stamp(path.lstat()):
+        # Avoid allocating the entire 64 MiB limit for every small JSON file.
+        expected = _PREVIEW if partial else info.st_size
+        data = handle.read(expected if partial else expected + 1)
+    if len(data) != expected or _export_source_stamp(info) != _export_source_stamp(path.lstat()):
         raise SessionSourceChangedError("会话正在写入，请稍后重试。")
+    if partial:
+        data = data.rpartition(b"\n")[0]
     return data.decode("utf-8-sig"), info
 
 
@@ -218,12 +226,28 @@ def _parse(provider, session_id, text, is_array):
 
 def discover(provider: str, home: Path):
     records = []
+    scope = (provider, str(Path.home()), str(home.absolute()))
     for path, sid, project in _sources(provider, home):
         if not _ID.fullmatch(sid):
             continue
         try:
             array = path.suffix == ".json"
-            raw, info = _read(home, path, preview=not array)
+            info = _validate_local_source_file(path, home)
+            if info.st_nlink > 1 or info.st_size > MAX_CLIENT_BYTES:
+                continue
+            # Kimi also depends on state.json and the work-directory registry.
+            # Never cache partial JSONL previews, errors or full message bodies.
+            cacheable = provider != "kimi" and (array or info.st_size <= _PREVIEW)
+            if cacheable:
+                key = (*scope, str(path))
+                stamp = _export_source_stamp(info)
+                with _SUMMARY_LOCK:
+                    cached = _SUMMARIES.get(key)
+                    if cached is not None and cached[0] == stamp:
+                        _SUMMARIES.move_to_end(key)
+                        records.append(cached[1])
+                        continue
+            raw, info = _read(home, path, preview=not array, info=info)
             try:
                 messages, cwd = _parse(provider, sid, raw, array)
             except ValueError:
@@ -235,12 +259,19 @@ def discover(provider: str, home: Path):
             title = next((m["text"] for m in messages if m["role"] == "user"), messages[0]["text"])
             if provider == "kimi":
                 title = _custom_title(home, path) or title
-            records.append(SessionRecord(
+            record = SessionRecord(
                 f"{provider}:{relative}", provider, sid, " ".join(title[:160].split())[:90],
                 f"{CLIENTS[provider].name} · {CLIENTS[provider].mode}", path, relative,
                 project_path=project or cwd, updated_at=datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
                 size_bytes=info.st_size, message_count=len(messages) if array or info.st_size <= _PREVIEW else 0,
-            ))
+            )
+            records.append(record)
+            if cacheable and len(record.project_path) <= 4096:
+                with _SUMMARY_LOCK:
+                    _SUMMARIES[key] = stamp, record
+                    _SUMMARIES.move_to_end(key)
+                    while len(_SUMMARIES) > _SUMMARY_LIMIT:
+                        _SUMMARIES.popitem(last=False)
         except (ValueError, OSError, RecursionError, OverflowError):
             continue
     return records
