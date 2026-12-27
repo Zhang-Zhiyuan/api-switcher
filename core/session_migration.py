@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import posixpath
@@ -48,7 +49,7 @@ LOCAL_SESSION_CACHE_MAX_ENTRIES = 32
 _LOCAL_SESSION_CACHE_LOCK = threading.RLock()
 _LOCAL_SESSION_CACHE: OrderedDict[
     tuple[str, str, str],
-    tuple[tuple, tuple[Any, ...]],
+    tuple[tuple, tuple[SessionRecord, ...], dict[tuple, _CodexThread | SessionRecord]],
 ] = OrderedDict()
 
 
@@ -117,6 +118,7 @@ class _CodexThread:
     session_id: str
     mtime: float
     base_id: str = ""
+    summary_follows_title: bool = False
 
 
 @dataclass(frozen=True)
@@ -192,42 +194,40 @@ def _session_file_signature(path: Path, root: Path, provider: str):
             relative = path.relative_to(root)
         except ValueError:
             relative = path
-        return (provider, str(relative).replace("\\", "/"), int(info.st_size), int(info.st_mtime_ns))
+        return (provider, str(relative).replace("\\", "/"), _export_source_stamp(info))
     except OSError:
         return None
 
 
-def _local_session_signature(provider: str, claude_home: Path, codex_home: Path) -> tuple:
+def _local_codex_sources(codex_home):
+    home = _absolute_lexical_path(codex_home)
+    for path, info in _iter_validated_local_files(home / "sessions", metadata_only=True):
+        if path.name.endswith(codex_history.ROLLOUT_SUFFIXES):
+            relative = path.relative_to(home).as_posix()
+            yield ("codex", relative, _export_source_stamp(info)), (path, info)
+
+
+def _local_session_snapshot(provider: str, claude_home: Path, codex_home: Path):
     provider = str(provider or "all").lower()
     parts = []
+    claude_sources = {}
+    codex_sources = {}
     if provider in {"all", "claude"}:
         projects_dir = Path(claude_home) / "projects"
         if _local_directory_is_safe(projects_dir):
             for path in sorted(_iter_local_claude_session_files(projects_dir)):
-                try:
-                    _validate_local_source_file(path, projects_dir)
-                except (OSError, ValueError):
-                    continue
                 signature = _session_file_signature(path, claude_home, "claude")
                 if signature is not None:
                     parts.append(signature)
+                    claude_sources[signature] = path
     if provider in {"all", "codex"}:
         codex_home = Path(codex_home)
         index_signature = _session_file_signature(codex_home / "session_index.jsonl", codex_home, "codex-index")
         if index_signature is not None:
             parts.append(index_signature)
-        sessions_dir = codex_home / "sessions"
-        if _local_directory_is_safe(sessions_dir):
-            for path in sorted(path for path in _iter_local_files(sessions_dir)
-                               if path.name.endswith(codex_history.ROLLOUT_SUFFIXES)):
-                try:
-                    _validate_local_source_file(path, sessions_dir)
-                except (OSError, ValueError):
-                    continue
-                signature = _session_file_signature(path, codex_home, "codex")
-                if signature is not None:
-                    parts.append(signature)
-    return tuple(parts)
+        codex_sources.update(_local_codex_sources(codex_home))
+        parts.extend(sorted(codex_sources))
+    return tuple(parts), claude_sources, codex_sources
 
 
 def _session_view(records, include_codex_auxiliary: bool) -> list[SessionRecord]:
@@ -253,23 +253,27 @@ def list_sessions(
     claude_home = claude_home or default_claude_home()
     codex_home = codex_home or default_codex_home()
     cache_key = _local_session_cache_key(provider, claude_home, codex_home)
-    signature = _local_session_signature(provider, claude_home, codex_home)
+    signature, claude_sources, codex_sources = _local_session_snapshot(provider, claude_home, codex_home)
     with _LOCAL_SESSION_CACHE_LOCK:
         cached = _LOCAL_SESSION_CACHE.get(cache_key)
-        if cached and cached[0] == signature:
+        previous = cached[2] if cached else {}
+        # A failed preview may simply be a file locked by a writer. Retry it
+        # even when the directory and file timestamps have not changed.
+        if cached and cached[0] == signature and len(previous) == len(claude_sources) + len(codex_sources):
             _LOCAL_SESSION_CACHE.move_to_end(cache_key)
             return _session_view(cached[1], include_codex_auxiliary)
 
     records: list[SessionRecord] = []
+    previews = {}
     if provider in {"all", "claude"}:
-        records.extend(_list_claude_sessions(claude_home))
+        records.extend(_list_claude_sessions(claude_home, claude_sources, previous, previews))
     if provider in {"all", "codex"}:
-        records.extend(_list_codex_sessions(codex_home))
+        records.extend(_list_codex_sessions(codex_home, sources=codex_sources, previous=previous, previews=previews))
 
     records = sorted(records, key=lambda item: item.updated_at or item.created_at, reverse=True)
     with _LOCAL_SESSION_CACHE_LOCK:
         _LOCAL_SESSION_CACHE.pop(cache_key, None)
-        _LOCAL_SESSION_CACHE[cache_key] = (signature, tuple(records))
+        _LOCAL_SESSION_CACHE[cache_key] = (signature, tuple(records), previews)
         while len(_LOCAL_SESSION_CACHE) > LOCAL_SESSION_CACHE_MAX_ENTRIES:
             _LOCAL_SESSION_CACHE.popitem(last=False)
     return _session_view(records, include_codex_auxiliary)
@@ -2371,36 +2375,47 @@ def _entry_has_main_file(entry: dict[str, Any]) -> bool:
     return isinstance(files, list) and any(isinstance(item, dict) and item.get("main") for item in files)
 
 
-def _list_claude_sessions(claude_home: Path) -> list[SessionRecord]:
+def _list_claude_sessions(claude_home: Path, sources, previous, previews) -> list[SessionRecord]:
     projects_dir = claude_home / "projects"
     if not _local_directory_is_safe(projects_dir):
         return []
 
     records: list[SessionRecord] = []
-    for path in _iter_local_claude_session_files(projects_dir):
+    for stamp, path in sources.items():
         try:
-            _validate_local_source_file(path, projects_dir)
-            records.append(_parse_claude_session(path, claude_home))
+            record = previous.get(stamp)
+            if record is None:
+                _validate_local_source_file(path, projects_dir)
+                record = _parse_claude_session(path, claude_home)
+            previews[stamp] = record
+            records.append(record)
         except Exception:
             continue
     return records
 
 
-def _list_codex_sessions(codex_home: Path) -> list[SessionRecord]:
+def _list_codex_sessions(codex_home: Path, *, sources=None, previous=None, previews=None) -> list[SessionRecord]:
     sessions_dir = codex_home / "sessions"
     if not _local_directory_is_safe(sessions_dir):
         return []
 
     index = _read_codex_index(codex_home)
     threads: list[_CodexThread] = []
-    for path in (item for item in _iter_local_files(sessions_dir)
-                 if item.name.endswith(codex_history.ROLLOUT_SUFFIXES)):
+    items = sources.items() if sources is not None else _local_codex_sources(codex_home)
+    for stamp, (path, info) in items:
         try:
-            info = _validate_local_source_file(path, sessions_dir)
-            with _open_validated_local_source(path, sessions_dir, info) as source:
-                threads.append(_read_codex_thread(
-                    source, path, _relative_to_home(path, codex_home), info, index,
-                ))
+            # Cache the ungrouped preview, never a prior title override or
+            # worker assignment. Either may change independently of the file.
+            thread = previous.get(stamp) if previous is not None else None
+            if thread is None:
+                # Metadata scans do not open files. Recheck the complete path
+                # immediately before reading, including each parent directory.
+                info = _validate_local_source_file(path, sessions_dir)
+                with _open_validated_local_source(path, sessions_dir, info) as source:
+                    thread = _read_codex_thread(source, path, stamp[1], info, {})
+            if previews is not None and _export_source_stamp(info) == stamp[2]:
+                previews[stamp] = thread
+            threads.append(_apply_codex_index(thread, index))
         except Exception:
             continue
     return _group_codex_threads(threads)
@@ -2456,10 +2471,21 @@ def _list_remote_codex_sessions(sftp, codex_home: str, ssh_name: str) -> list[Se
     sessions_dir = posixpath.join(codex_home, "sessions")
     index = _read_remote_codex_index(sftp, codex_home)
     threads: list[_CodexThread] = []
-    for path, attr in _remote_walk_files(
-        sftp, sessions_dir, suffix=codex_history.ROLLOUT_SUFFIXES, limit=MAX_REMOTE_SESSION_FILES,
-    ):
+    # Directory order is arbitrary. Keep only a bounded set of recent
+    # candidates in memory and avoid opening older files over SSH.
+    candidates = _remote_walk_files(
+        sftp, sessions_dir, suffix=codex_history.ROLLOUT_SUFFIXES, names_only=True,
+        limit=MAX_REMOTE_SESSION_FILES * 20 + 1,
+    )
+    recent = heapq.nlargest(
+        MAX_REMOTE_SESSION_FILES, candidates,
+        key=lambda pair: (getattr(pair[1], "st_mtime", None) or 0, pair[0]),
+    )
+    for path, listed in recent:
         try:
+            attr = _remote_lstat(sftp, path, fallback_attr=listed)
+            if not _remote_attr_is_file(attr) or _remote_attr_is_link(attr):
+                continue
             with sftp.open(path, "rb") as source:
                 threads.append(_read_codex_thread(
                     source, path, _remote_relative_to_home(path, codex_home), attr, index, ssh_name,
@@ -2575,6 +2601,20 @@ def _read_codex_thread(source, path, relative_path, attr, index, ssh_name="", ca
         return thread
 
 
+def _apply_codex_index(thread, index):
+    record = thread.record
+    indexed = index.get(record.session_id)
+    if not indexed:
+        return thread
+    title = _clean_text(str(indexed.get("thread_name") or ""))
+    if not title or _is_context_message(title):
+        title = record.title
+    return replace(thread, record=replace(
+        record, title=title, summary=title if thread.summary_follows_title else record.summary,
+        updated_at=max(str(indexed.get("updated_at") or ""), record.updated_at),
+    ))
+
+
 def _parse_codex_thread(
     source, path: Path | str, relative_path: str, attr, index: dict[str, dict[str, Any]], ssh_name: str = "",
 ) -> _CodexThread:
@@ -2619,10 +2659,6 @@ def _parse_codex_thread(
                     summary = _clean_text(text)
 
     session_id = thread_id or _posix_stem(relative_path.removesuffix(".zst"))
-    indexed = index.get(session_id, {})
-    indexed_title = _clean_text(str(indexed.get("thread_name") or ""))
-    if indexed_title and not _is_context_message(indexed_title):
-        title = indexed_title
     title = title or _title_from_summary(summary, f"Codex {session_id[:8]}")
     record = SessionRecord(
         key=(f"ssh:{ssh_name}:" if ssh_name else "") + f"codex:{relative_path}",
@@ -2634,7 +2670,7 @@ def _parse_codex_thread(
         relative_path=relative_path,
         project_path=project_path,
         created_at=created_at,
-        updated_at=max(str(indexed.get("updated_at") or ""), updated_at),
+        updated_at=updated_at,
         size_bytes=int(getattr(attr, "st_size", 0) or 0),
         message_count=message_count,
         model=model,
@@ -2644,7 +2680,9 @@ def _parse_codex_thread(
         codex_segmented=segmented,
         codex_header_digest=digest,
     )
-    return _CodexThread(record, thread_id, parent_id, root_id, float(getattr(attr, "st_mtime", 0) or 0), base_id)
+    thread = _CodexThread(record, thread_id, parent_id, root_id, float(getattr(attr, "st_mtime", 0) or 0),
+                          base_id, summary_follows_title=not summary)
+    return _apply_codex_index(thread, index)
 
 
 def _group_codex_threads(threads: list[_CodexThread]) -> list[SessionRecord]:
@@ -3304,6 +3342,11 @@ def _iter_local_claude_session_files(projects_root: Path):
 
 
 def _iter_local_files(root: Path):
+    for path, _ in _iter_validated_local_files(root):
+        yield path
+
+
+def _iter_validated_local_files(root: Path, *, metadata_only=False):
     root = _absolute_lexical_path(root)
     if not _local_directory_is_safe(root):
         return
@@ -3327,8 +3370,14 @@ def _iter_local_files(root: Path):
                     continue
                 path = current_dir / filename
                 try:
-                    _validate_local_source_file(path, root)
-                    yield path
+                    if metadata_only:
+                        # Parent directories have already been checked by the
+                        # walker. A cache hit only needs this leaf's identity.
+                        info = path.lstat()
+                        if stat.S_ISREG(info.st_mode) and not _path_is_link_or_reparse(path, info):
+                            yield path, info
+                    else:
+                        yield path, _validate_local_source_file(path, root)
                 except (OSError, ValueError):
                     continue
     except OSError:
@@ -4012,7 +4061,20 @@ def _read_remote_codex_index(sftp, codex_home: str) -> dict[str, dict[str, Any]]
     index_attr = _remote_lstat(sftp, index_path)
     if index_attr is None or _remote_attr_is_link(index_attr) or not _remote_attr_is_file(index_attr):
         return {}
-    return _parse_codex_index_text(_remote_read_text(sftp, index_path, missing_ok=True))
+    # Names are appended and the last complete record for an ID wins. Read
+    # one extra byte so a record starting exactly at the cutoff is retained.
+    size = int(getattr(index_attr, "st_size", 0) or 0)
+    if size <= MAX_REMOTE_PARSE_BYTES:
+        return _parse_codex_index_text(_remote_read_text(
+            sftp, index_path, missing_ok=True, max_bytes=MAX_REMOTE_PARSE_BYTES,
+        ))
+    try:
+        with sftp.open(index_path, "rb") as source:
+            source.seek(size - MAX_REMOTE_PARSE_BYTES - 1)
+            tail = source.read(MAX_REMOTE_PARSE_BYTES + 1)
+        return _parse_codex_index_text(tail.partition(b"\n")[2].decode("utf-8", errors="replace"))
+    except (AttributeError, OSError, EOFError, ValueError):
+        return {}
 
 
 def _parse_codex_index_text(text: str) -> dict[str, dict[str, Any]]:

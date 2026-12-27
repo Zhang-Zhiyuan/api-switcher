@@ -474,37 +474,42 @@ def import_account_login(
                             "登录包比本机同一账号的凭据更旧，已保留本机较新的完整登录状态，避免退回失效 token。")
                 if chosen_profile is not None:
                     return AccountImportResult(profile_type, chosen_profile.name, False, warnings)
-        # An unrelated live account cannot overwrite this exact snapshot when
-        # switching later. Re-importing it must be idempotent, including parallel
-        # import attempts. Same-identity/different-token bundles still require
-        # separate snapshots so preserve-current cannot erase the imported pair.
-        matches = (profile_manager._codex_account_matches_auth if profile_type == "codex"
-                   else profile_manager._claude_account_matches_credentials)
+        # Preserve-current rewrites just one card, preferring the active one.
+        # Use its exact selection rules, including legacy identity fallbacks.
+        # Other complete copies of the incoming pair are safe to reuse, even
+        # when the destination has another login for the same account.
+        preserve_target = None
+        if current is not None and current != credentials:
+            if profile_type == "codex":
+                preserved = profile_manager._normalize_codex_official_auth(current_raw)
+                preserve_target = profile_manager._pick_codex_account_import_name(
+                    profile_manager._codex_account_identity_from_auth(preserved), auth=preserved,
+                )
+            else:
+                preserved = current_raw
+                preserve_target = profile_manager._pick_claude_account_import_name(
+                    profile_manager._claude_account_identity_from_credentials(preserved), credentials=preserved,
+                )
         for profile in existing:
+            if profile.name == preserve_target:
+                continue
             try:
                 saved = _saved_credentials(profile_type, profile)
             except (OSError, ValueError):
                 continue
-            # Use preserve-current's own identity matcher here. Its legacy
-            # display-name fallback is broader than _same_login; absence of
-            # strong IDs must not be mistaken for proof of different accounts.
-            if saved == credentials and (current is None or current == credentials or not matches(profile, current_raw)):
+            if saved == credentials:
                 return AccountImportResult(profile_type, profile.name, False, warnings)
         accounts = []
         names = {item.name for item in existing}
-        if current is not None and current != credentials:
-            if not any(matches(profile, current_raw) for profile in existing):
-                # The switcher preserves live tokens before activating a saved
-                # account. Put a destination snapshot FIRST, so that preserving
-                # same-identity live tokens cannot overwrite the imported one.
-                preserved_name = _account_name(
-                    profile_manager._account_preferred_name_from_json(current_raw, f"{profile_type}-login"),
-                    f"{profile_type}-本机账号",
-                )
-                preserved = (profile_manager._normalize_codex_official_auth(current_raw)
-                             if profile_type == "codex" else current_raw)
-                safety_profile = _new_profile(profile_type, preserved_name, preserved, names)
-                accounts.append((safety_profile, preserved))
+        if preserve_target is not None and preserve_target not in names:
+            # Put the destination snapshot first so an unsaved live login
+            # cannot overwrite the imported card during its first activation.
+            preserved_name = _account_name(
+                profile_manager._account_preferred_name_from_json(current_raw, f"{profile_type}-login"),
+                f"{profile_type}-本机账号",
+            )
+            safety_profile = _new_profile(profile_type, preserved_name, preserved, names)
+            accounts.append((safety_profile, preserved))
         profile = _new_profile(profile_type, name, credentials, names)
         accounts.append((profile, credentials))
         _save_new_accounts(profile_type, accounts)

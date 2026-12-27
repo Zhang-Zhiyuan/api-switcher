@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
+from core.env_validation import validate_codex_env_key
 from core.url_validation import normalize_claude_base_url, validate_api_base_url
 
 
@@ -128,6 +130,8 @@ _JSON_URL_OPTION_KEYS = {"baseurl", "endpoint", "apiurl", "apiendpoint"}
 _JSON_TOKEN_OPTION_KEYS = {"apikey", "authtoken", "token", "bearertoken"}
 _JSON_ENV_OPTION_KEYS = {"envkey", "keyenv"}
 _JSON_MODEL_OPTION_KEYS = {"model", "defaultmodel"}
+_PROVIDER_ENV_REF_RE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}", re.IGNORECASE)
+_NON_CONNECTION_KEYS = {"model", "models", "metadata", "examples", "profiles", "variants", "documentation"}
 _PROVIDER_ENV_KEYS = {
     "deepseek": "DEEPSEEK_API_KEY",
     "kimi": "MOONSHOT_API_KEY",
@@ -177,7 +181,10 @@ _PROVIDER_KEY_HINTS = (
 )
 
 _NON_API_URL_HOST_HINTS = (
+    "code.claude.com",
+    "developers.openai.com",
     "docs.anthropic.com",
+    "docs.claude.com",
     "docs.openai.com",
     "github.com",
     "githubusercontent.com",
@@ -247,10 +254,10 @@ def _compact_name(value: object) -> str:
 def _json_scalar(value: object, aliases: set[str]) -> tuple[str, str]:
     """Return the first matching scalar from a provider object, breadth-first."""
 
-    pending = [value]
+    pending = deque([value])
     visited: set[int] = set()
     while pending:
-        current = pending.pop(0)
+        current = pending.popleft()
         if id(current) in visited:
             continue
         visited.add(id(current))
@@ -261,7 +268,10 @@ def _json_scalar(value: object, aliases: set[str]) -> tuple[str, str]:
                     cleaned = _clean_value(item)
                     if cleaned:
                         return cleaned, compact
-            pending.extend(item for item in current.values() if isinstance(item, (dict, list)))
+                # Per-model overrides and examples do not belong to the
+                # provider's connection, even when its own key is missing.
+                if compact not in _NON_CONNECTION_KEYS and isinstance(item, (dict, list)):
+                    pending.append(item)
         elif isinstance(current, list):
             pending.extend(item for item in current if isinstance(item, (dict, list)))
     return "", ""
@@ -595,11 +605,23 @@ def _provider_pair_values(
     endpoint, _ = _json_scalar(config, _JSON_URL_OPTION_KEYS)
     token, token_option = _json_scalar(config, _JSON_TOKEN_OPTION_KEYS)
     env_key, _ = _json_scalar(config, _JSON_ENV_OPTION_KEYS)
+    reference = _PROVIDER_ENV_REF_RE.fullmatch(token)
+    if reference:
+        if env_key and env_key.upper() != reference[1].upper():
+            raise ValueError("供应商的密钥引用与 env_key 不一致，请只复制同一份配置")
+        env_key = reference[1]
+        token = ""
+    elif token.casefold().startswith(("{env:", "{file:")):
+        raise ValueError("无法解析密钥引用，请同时复制密钥变量及其值")
     referenced_key = ""
     if not token and env_key:
         referenced_key = env_key.upper()
+        try:
+            validate_codex_env_key(referenced_key)
+        except ValueError:
+            raise ValueError("供应商引用的变量不是专用密钥变量，请指定 API Key 变量名") from None
         token = _clean_value(explicit_env_values.get(referenced_key))
-        if not token:
+        if not token or token.casefold().startswith(("{env:", "{file:")):
             raise ValueError("所选供应商指定的密钥环境变量没有值；请同时复制该变量，不会使用其他供应商的密钥")
     if not token:
         raise ValueError("所选供应商缺少 API Key/Auth Token；请复制完整的供应商配置及其密钥环境变量")
@@ -613,9 +635,17 @@ def _provider_pair_values(
     retained = {"PROFILE_NAME", "API_NAME", "MODEL_PROVIDER", *_GENERIC_MODEL_KEYS, *model_keys}
     scoped_values = {key: value for key, value in values.items() if key in retained}
     _add_structured_json_values(scoped_values, {"provider": {label: config}})
+    if reference:
+        # Structured aliases may contain the OpenCode placeholder. Replace
+        # only credential fields and never query the process environment.
+        for key in (*_CODEX_TOKEN_KEYS, *_CLAUDE_TOKEN_KEYS, *_PROVIDER_ENV_KEYS.values()):
+            if scoped_values.get(key) == reference[0]:
+                scoped_values[key] = token
+        if client == "codex":
+            scoped_values["CODEX_ENV_KEY"] = referenced_key
     scoped_values["BASEURL"] = endpoint
     scoped_values["APIKEY"] = token
-    if referenced_key:
+    if not token_option and referenced_key in (*_CODEX_TOKEN_KEYS, *_CLAUDE_TOKEN_KEYS):
         scoped_values[referenced_key] = token
     elif token_option in {"authtoken", "bearertoken", "token"}:
         scoped_values["AUTH_TOKEN"] = token
@@ -629,6 +659,20 @@ def _clean_setx_value(value: object) -> str:
     return re.sub(r"\s+/m\s*$", "", cleaned, flags=re.IGNORECASE).strip()
 
 
+_CLIENT_CONNECTION_KEYS = frozenset(
+    key for key in (*_CLAUDE_URL_KEYS, *_CODEX_URL_KEYS, *_CLAUDE_TOKEN_KEYS, *_CODEX_TOKEN_KEYS)
+    if key.startswith(("ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_"))
+)
+
+
+def _remember_assignment(values: dict[str, str], key: str, value: str) -> None:
+    """Never let a later partial snippet replace half of a credential pair."""
+    name = key.upper()
+    if name in _CLIENT_CONNECTION_KEYS and name in values and values[name] != value:
+        raise ValueError("同一 API 地址或密钥变量出现不同的值，请只粘贴一组完整配置")
+    values[name] = value
+
+
 def _explicit_json_env_values(parsed: object, values: dict[str, str]) -> None:
     pending = [(parsed, True)]
     while pending:
@@ -636,7 +680,10 @@ def _explicit_json_env_values(parsed: object, values: dict[str, str]) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
                 if is_env and isinstance(item, (str, int, float, bool)):
-                    values.setdefault(str(key).upper(), _clean_value(item))
+                    name = str(key).upper()
+                    # Named provider references keep the first explicit value.
+                    if name in _CLIENT_CONNECTION_KEYS or name not in values:
+                        _remember_assignment(values, name, _clean_value(item))
                 if isinstance(item, (dict, list)):
                     pending.append((item, _compact_name(key) == "env"))
         elif isinstance(value, list):
@@ -645,18 +692,10 @@ def _explicit_json_env_values(parsed: object, values: dict[str, str]) -> None:
 
 def _extract_values(text: str, *, explicit_env_values: dict[str, str] | None = None) -> dict[str, str]:
     values: dict[str, str] = {}
-    for match in _ASSIGNMENT_RE.finditer(text):
-        values[match.group(1).upper()] = _clean_value(match.group(2))
-    for match in _SETX_EQUALS_RE.finditer(text):
-        values[match.group(1).upper()] = _clean_setx_value(match.group(2))
-    for match in _SETX_RE.finditer(text):
-        values[match.group(1).upper()] = _clean_setx_value(match.group(2))
-    for match in _CMD_SET_QUOTED_RE.finditer(text):
-        values[match.group(1).upper()] = _clean_value(match.group(2))
-    for match in _POWERSHELL_SET_RE.finditer(text):
-        values[match.group(1).upper()] = _clean_value(match.group(2))
-    for match in _FISH_SET_RE.finditer(text):
-        values[match.group(1).upper()] = _clean_value(match.group(2))
+    for pattern in (_ASSIGNMENT_RE, _SETX_EQUALS_RE, _SETX_RE, _CMD_SET_QUOTED_RE, _POWERSHELL_SET_RE, _FISH_SET_RE):
+        clean = _clean_setx_value if pattern in (_SETX_EQUALS_RE, _SETX_RE) else _clean_value
+        for match in pattern.finditer(text):
+            _remember_assignment(values, match.group(1), clean(match.group(2)))
     if explicit_env_values is not None:
         explicit_env_values.update(values)
     for pattern in (_CLI_OPTION_RE, _INLINE_OPTION_RE):
@@ -690,11 +729,11 @@ def _extract_values(text: str, *, explicit_env_values: dict[str, str] | None = N
         try:
             parsed = json.loads(candidate)
             flattened = _flatten_json(parsed)
-            if explicit_env_values is not None:
-                _explicit_json_env_values(parsed, explicit_env_values)
             _add_structured_json_values(values, parsed)
         except (TypeError, ValueError, RecursionError):
             continue
+        if explicit_env_values is not None:
+            _explicit_json_env_values(parsed, explicit_env_values)
         for key, value in flattened.items():
             values.setdefault(key, value)
 
@@ -785,7 +824,8 @@ def _sniff_endpoint(text: str, values: dict[str, str], explicit: str, profile_ty
     excluded = {
         url
         for key, value in values.items()
-        if key in protected_keys or key.endswith(("_API_KEY", "_AUTH_TOKEN"))
+        if key in protected_keys or key.endswith(("_API_KEY", "_AUTH_TOKEN", "$SCHEMA"))
+        or _compact_name(key) in {"documentation", "documentationurl", "docsurl", "helpurl", "schemaurl"}
         for url in _url_candidates(value)
     }
     candidates = [
@@ -949,8 +989,6 @@ def _profile_type_hints(values: dict[str, str]) -> set[str]:
 def _codex_env_key(values: dict[str, str], token_key: str, provider_id: str) -> tuple[str, str]:
     """Resolve a safe, credential-shaped env key without leaking JSON aliases."""
 
-    from core.env_validation import validate_codex_env_key
-
     explicit, explicit_key = _pick_value(
         values,
         ("CODEX_ENV_KEY", "OPENAI_ENV_KEY", "ENV_KEY", "ENVKEY"),
@@ -1033,6 +1071,32 @@ def _pick_vendor_token(values: dict[str, str], keys: list[str], endpoint: str) -
     return _clean_value(values[key]), key
 
 
+def _scope_client_aliases(values: dict[str, str], target: str) -> dict[str, str]:
+    """Prefer a complete client-specific pair when its aliases disagree."""
+    claude = target == "claude"
+    prefixes = ("ANTHROPIC_", "CLAUDE_") if claude else ("OPENAI_", "CODEX_")
+    url_keys = _CLAUDE_URL_KEYS if claude else _CODEX_URL_KEYS
+    token_keys = _CLAUDE_TOKEN_KEYS if claude else _CODEX_TOKEN_KEYS
+    urls = {key: values[key] for key in url_keys if values.get(key)}
+    tokens = {key: values[key] for key in token_keys if key.startswith(prefixes) and values.get(key)}
+    # A single endpoint plus a single key may use different aliases.
+    if len(set(urls.values())) <= 1 and len(set(tokens.values())) <= 1:
+        return values
+    complete = [
+        prefix for prefix in prefixes
+        if any(k.startswith(prefix) for k in urls) and any(k.startswith(prefix) for k in tokens)
+    ]
+    if len(complete) != 1:
+        raise ValueError("检测到多组 API 地址或密钥，无法确定配对，请只复制目标配置")
+    chosen = complete[0]
+    if len({url for key, url in urls.items() if key.startswith(chosen)}) > 1:
+        raise ValueError("检测到同一客户端的多个 API 地址，请只复制目标配置")
+    if any(not _normalize_url(url, profile_type=target, inferred=False)
+           for key, url in urls.items() if key.startswith(chosen)):
+        raise ValueError("所选配置的 API 地址无效，请只复制目标配置")
+    return {key: value for key, value in values.items() if not key.startswith(prefixes) or key.startswith(chosen)}
+
+
 def _pick_value(values: dict[str, str], keys: tuple[str, ...]) -> tuple[str, str]:
     for key in keys:
         value = _clean_value(values.get(key))
@@ -1084,6 +1148,8 @@ def parse_api_config_text(text: str, profile_type: str | None = None) -> ParsedA
             raise ValueError("同时检测到 Claude 和 Codex 配置；请在对应 API 编辑器中粘贴解析")
         target_type = next(iter(type_hints), "claude")
 
+    if selected_provider is None:
+        values = _scope_client_aliases(values, target_type)
     url_keys = _CLAUDE_URL_KEYS if target_type == "claude" else _CODEX_URL_KEYS
     if selected_provider is not None and not _normalize_url(
         values["BASEURL"], profile_type=target_type, inferred=False,

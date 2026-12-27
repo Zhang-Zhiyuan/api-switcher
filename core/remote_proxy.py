@@ -934,11 +934,9 @@ def fetch_proxy_subscription(
     )
     fetched_at = _now_iso()
     if persist:
-        # Compare the previous document outside the state lock. At commit we
-        # recheck its revision and use the *latest* measurements for those keys.
-        renames = {} if download_trace.not_modified else _cached_latency_renames(initial_profile, saved_path, nodes)
-        with _PROXY_SUBSCRIPTION_STATE_LOCK:
-            state = _normalize_proxy_subscription_state(load_proxy_subscription_state())
+        with _subscription_commit_state(
+            initial_profile, saved_path, nodes, not_modified=download_trace.not_modified,
+        ) as (state, renames):
             profiles = state.setdefault("profiles", {})
             if _subscription_download_identity(profiles.get(target_id)) != initial_identity:
                 raise RuntimeError("订阅已修改、删除或被更新，本次下载结果已丢弃，请重新拉取")
@@ -1088,9 +1086,7 @@ def _save_local_proxy_subscription_profile(
         item for item in (load_proxy_subscription_state().get("profiles") or {}).values()
         if item.get("source_path") == source_text and not item.get("url")
     ), None)
-    renames = _cached_latency_renames(previous, saved_path, nodes)
-    with _PROXY_SUBSCRIPTION_STATE_LOCK:
-        state = _normalize_proxy_subscription_state(load_proxy_subscription_state())
+    with _subscription_commit_state(previous, saved_path, nodes) as (state, renames):
         profiles = state.setdefault("profiles", {})
         existing_id = clean_id
         if existing_id not in profiles:
@@ -1769,9 +1765,34 @@ def restore_proxy_subscription_selected_node(
         return True
 
 
-def _cached_latency_renames(profile, saved_path, nodes):
+@contextmanager
+def _subscription_commit_state(previous, saved_path, nodes, *, not_modified=False):
+    """Yield the locked state and renames for the same cache revision."""
+    # A quick test can finish for the first time while a subscription is
+    # downloading. Check the current results before taking the fast path.
+    new_keys = {proxy_subscription_node_key(item) for item in nodes} if previous and not not_modified else None
+    with _PROXY_SUBSCRIPTION_STATE_LOCK:
+        state = _normalize_proxy_subscription_state(load_proxy_subscription_state())
+        profile = state["profiles"].get(previous["id"]) if previous else None
+        if (new_keys is None or not profile or profile["node_latencies"].keys() <= new_keys
+                or _subscription_download_identity(profile) != _subscription_download_identity(previous)):
+            yield state, {}
+            return
+
+    # Read and compare the old document outside the lock. Include every
+    # removed key so results saved during that comparison can also move.
+    renames = _cached_latency_renames(profile, saved_path, nodes, new_keys)
+    with _PROXY_SUBSCRIPTION_STATE_LOCK:
+        state = _normalize_proxy_subscription_state(load_proxy_subscription_state())
+        current = state["profiles"].get(previous["id"])
+        if _subscription_download_identity(current) != _subscription_download_identity(previous):
+            renames = {}
+        yield state, renames
+
+
+def _cached_latency_renames(profile, saved_path, nodes, new_keys):
     """Never let a missing, external or unreadable old cache block a valid refresh."""
-    if not profile or not profile.get("node_latencies") or not profile.get("saved_path"):
+    if not profile.get("saved_path"):
         return {}
     revision = profile.get("source_revision")
     if not revision or profile.get("cache_source_revision", revision) != revision:
@@ -1779,26 +1800,24 @@ def _cached_latency_renames(profile, saved_path, nodes):
     old_path = Path(profile["saved_path"])
     if old_path not in (saved_path.with_suffix(".yaml"), saved_path.with_suffix(".txt")):
         return {}
-    results = profile["node_latencies"]
-    new_keys = {proxy_subscription_node_key(item) for item in nodes}
-    if results.keys() <= new_keys:
-        return {}
     try:
         if old_path.is_symlink():
             return {}
         charset = str(profile.get("charset") or "utf-8-sig")
         signature = _proxy_subscription_nodes_signature(old_path, charset)
         previous = _load_cached_proxy_subscription_nodes(old_path, charset, signature)
-        return _renamed_latency_keys(previous, nodes, new_keys, results)
+        return _renamed_latency_keys(previous, nodes, new_keys)
     except (OSError, ValueError, RuntimeError, TypeError, OverflowError, yaml.YAMLError):
         return {}
 
 
-def _renamed_latency_keys(previous, current, new_keys, results):
+def _renamed_latency_keys(previous, current, new_keys, results=None):
     """Only map a one-to-one rename. Count even aliases that have no measurement."""
     before_keys = [proxy_subscription_node_key(item) for item in previous]
     old_keys = set(before_keys)
-    removed = (old_keys - new_keys) & results.keys()
+    removed = old_keys - new_keys
+    if results is not None:
+        removed.intersection_update(results)
     added = new_keys - old_keys
     if not removed or not added:
         return {}
