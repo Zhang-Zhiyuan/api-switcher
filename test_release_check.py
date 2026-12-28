@@ -88,6 +88,7 @@ def test_release_check_pytest_env_stops_git_parent_discovery(monkeypatch, tmp_pa
     )
     monkeypatch.delenv(release_check.PYTEST_ISOLATION_ROOT_ENV, raising=False)
     inherited_names = {
+        "CODEX_SQLITE_HOME",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",

@@ -893,6 +893,84 @@ def test_session_migration_refresh_thread_start_failure_replaces_loading_state(m
     assert errors == ["thread unavailable"]
 
 
+@pytest.mark.parametrize("action", [
+    "confirm", "cancel", "changed", "stale", "remote", "mixed", "original",
+    "single", "partial", "removed", "reparse",
+])
+def test_codex_multi_project_choice_is_bound_to_the_preview(monkeypatch, tmp_path, action):
+    from ui.dialogs import codex_project_paths_dialog
+    from ui.tabs import session_migration_tab as ui
+
+    _ControlledThread.instances.clear()
+    monkeypatch.setattr(ui.threading, "Thread", _ControlledThread)
+    monkeypatch.setattr(ui, "is_active_tab", lambda _: True)
+    rows = (("sessions/one.jsonl", "one", "same", "/old/A"),
+            ("sessions/two.jsonl", "two", "same", "/old/B"))
+    if action in {"single", "partial"}:
+        rows = rows[:1]
+    providers = {"codex": len(rows)}
+    if action == "mixed":
+        providers["claude"] = 1
+    summary = SimpleNamespace(session_count=sum(providers.values()), file_count=5, total_bytes=80,
+                              providers=providers, project_paths=[r[3] for r in rows],
+                              invalid_group_count=int(action == "partial"),
+                              codex_conversations=rows, content_mode="full")
+    monkeypatch.setattr(ui.session_migration, "inspect_package", lambda *a, **kw: summary)
+    dialogs, imported, choices, errors = [], [], [], []
+    monkeypatch.setattr(ui, "ConfirmDialog", lambda _, **kw: dialogs.append(kw))
+    monkeypatch.setattr(ui, "show_toast", lambda _, text, **kw: errors.append(text))
+    monkeypatch.setattr(ui.session_migration, "import_sessions", lambda _, **kw: imported.append(kw))
+    tab = object.__new__(SessionMigrationTab)
+    top = _CriticalTop()
+    tab.winfo_toplevel = lambda: top
+    tab.winfo_exists = lambda: True
+    tab._stats_label = None
+    tab._package_stamp = lambda _: 1
+    tab._current_target_ssh_name = lambda: "gpu" if action == "remote" else ""
+    tab._run_on_ui_thread = lambda fn: fn() or True
+    tab._show_import_result = lambda _: None
+    targets = {row[0]: str(tmp_path / row[1]) for row in rows}
+    for _, sid, _, _ in rows:
+        (tmp_path / sid).mkdir()
+
+    def choose(parent, entries, source):
+        choices.append((parent, entries, source))
+        if action == "changed":
+            tab._current_target_ssh_name = lambda: "gpu"
+        return None if action == "cancel" else targets
+
+    monkeypatch.setattr(codex_project_paths_dialog, "choose_codex_project_paths", choose)
+    tab._confirm_package_import("package", tab._current_target_ssh_name(), None if action == "original" else str(tmp_path))
+    _ControlledThread.instances[0].target()
+    assert not imported
+    if action in {"remote", "mixed", "original", "single"}:
+        assert not choices and len(dialogs) == 1
+        return
+    assert choices == [(top, rows, str(tmp_path))]
+    if action in {"cancel", "changed"}:
+        assert not dialogs and not tab._session_operation_in_progress
+        return
+    [dialog] = dialogs
+    for number, (key, sid, _, _) in enumerate(rows, 1):
+        assert f"{number}  [{sid}]  same　→　{targets[key]}" in dialog["message"]
+    if action == "partial":
+        assert "另有 1 组" in dialog["message"]
+    if action == "stale":
+        tab._package_stamp = lambda _: 2
+    dialog["on_confirm"]()
+    if action == "removed":
+        (tmp_path / "two").rmdir()
+    elif action == "reparse":
+        monkeypatch.setattr(codex_project_paths_dialog, "_local_directory_is_safe", lambda path: path.name != "two")
+    _ControlledThread.instances[-1].target()
+    if action == "stale":
+        assert not imported and "迁移包已变化" in errors[-1]
+    elif action in {"removed", "reparse"}:
+        assert not imported and "项目目录已失效" in errors[-1] and not tab._session_operation_in_progress
+    else:
+        assert imported == [{"overwrite": False, "target_project_path": None, "codex_project_paths": targets}]
+
+
 @pytest.mark.parametrize("target", ["", "gpu"])
 @pytest.mark.parametrize("project", [None, "/new/project"])
 @pytest.mark.parametrize("missing", [0, 2])

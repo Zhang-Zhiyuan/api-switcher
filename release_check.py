@@ -38,6 +38,7 @@ PYTEST_ISOLATION_ROOT_ENV = "API_SWITCHER_RELEASE_TEST_ROOT"
 # pytest has installed its test doubles.
 PYTEST_REMOVED_ENV_NAMES = frozenset(
     {
+        "CODEX_SQLITE_HOME",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
         "OPENAI_MODEL",

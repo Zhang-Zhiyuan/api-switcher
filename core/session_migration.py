@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from core.atomic_io import replace_with_retry, temp_path_for
-from core import codex_history, profile_manager, remote_config, session_archives, session_clients
+from core import codex_history, codex_local_history, profile_manager, remote_config, session_archives, session_clients
 from core.ssh_manager import ssh_manager
 
 
@@ -157,6 +157,8 @@ class SessionImportResult:
     revision_count: int = 0
     identical_archive_count: int = 0
     existing_client_count: int = 0
+    indexed_codex_count: int = 0
+    pending_codex_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -177,6 +179,7 @@ class SessionPackageSummary:
     revision_count: int = 0
     identical_archive_count: int = 0
     existing_client_count: int = 0
+    codex_conversations: tuple[tuple[str, str, str, str], ...] = ()
 
 
 def default_claude_home() -> Path:
@@ -1420,12 +1423,15 @@ def _package_conversations(bundle, manifest):
         yield session, entries
 
 
-def _existing_codex_root_matches(home, path, sftp, session) -> bool:
+def _existing_codex_root_matches(home, path, sftp, session, *, project=None) -> bool:
     """Do not attach workers to an unrelated file occupying the same path."""
     expected = _codex_id(session.get("session_id"))
     try:
         with _open_codex_import_file(home, path, sftp) as source:
-            return bool(expected) and _codex_thread_id(_codex_header(source)) == expected
+            meta = _codex_header(source)
+            if project and (not isinstance(meta.get("cwd"), str) or Path(meta["cwd"]) != Path(project)):
+                return False
+            return bool(expected) and _codex_thread_id(meta) == expected
     except (OSError, ValueError):
         return False
 
@@ -1451,7 +1457,7 @@ def _restore_rollout_mtime(path, timestamp, *, sftp=None):
         pass  # Some SFTP servers do not allow SETSTAT.
 
 
-def _package_histories(bundle, manifest, links=None):
+def _package_histories(bundle, manifest, links=None, projects=None):
     """Use only validated members of this package, never unrelated destination files."""
     sources = {}
     entries = {}
@@ -1483,6 +1489,8 @@ def _package_histories(bundle, manifest, links=None):
                 if links is not None and header:
                     meta = header["payload"]
                     links[info.filename] = (_codex_thread_id(meta), *_codex_relationship(meta))
+                    if projects is not None and isinstance(meta.get("cwd"), str) and len(meta["cwd"]) <= 32767:
+                        projects[info.filename] = meta["cwd"]
                 scanned += handle.tell()
                 # Preview reads have a separate bound. An oversized member is
                 # skipped by the import budget, not a fatal error for other files.
@@ -1527,6 +1535,7 @@ class _PreparedBundle:
         self.files = {}
         self.recovered = set()
         self.links = {}
+        self.projects = {}
 
     def getinfo(self, name):
         if name in self.files:
@@ -1639,7 +1648,8 @@ def _prepared_package(input_path, recover_incomplete, *, remap=False, remote=Fal
         bundle = _PreparedBundle(original)
         bundle.staging = Path(tmp)
         remaining = MAX_PACKAGE_TOTAL_BYTES
-        for number, (info, history, limit) in enumerate(_package_histories(original, manifest, bundle.links)):
+        histories = _package_histories(original, manifest, bundle.links, bundle.projects)
+        for number, (info, history, limit) in enumerate(histories):
             if history.missing:
                 if not recover_incomplete:
                     raise codex_history.HistoryError(
@@ -1737,6 +1747,8 @@ def _restore_codex_page_prefix(staged, size, session, home, destination, sftp, l
     head = codex_history.read_header(staged, MAX_REWRITE_JSONL_LINE_BYTES)
     if not head or head["payload"].get("history_mode") != "paginated" or codex_history.depends_on_history(head):
         return None
+    native_root = sftp is None and codex_local_history.standalone(head, ids[0])
+    parent = head["payload"].get("forked_from_id")
     staged.seek(0)
     with tempfile.SpooledTemporaryFile(max_size=EXPORT_SPOOL_MAX_MEMORY_BYTES) as restored:
         # Avoid one SFTP request per JSONL record. Compare in lockstep so that
@@ -1750,7 +1762,12 @@ def _restore_codex_page_prefix(staged, size, session, home, destination, sftp, l
             if (max(len(old), len(new)) > MAX_REWRITE_JSONL_LINE_BYTES
                     or not old.endswith(b"\n") or not new.endswith(b"\n")):
                 return None
-            if old != new and _codex_json_record(old) != _codex_json_record(new):
+            if old == new:
+                continue
+            if native_root:
+                if not codex_local_history.native_equivalent(new, old, ids[0], parent):
+                    return None
+            elif _codex_json_record(old) != _codex_json_record(new):
                 return None
         written = size + _copy_binary_stream(staged, restored, limit - size)
         restored.seek(0)
@@ -1762,7 +1779,7 @@ def _restore_codex_page_prefix(staged, size, session, home, destination, sftp, l
 
 
 def _extend_codex_main(bundle, info, session, home, destination, project_path, limit, *, sftp=None,
-                       still_current=None):
+                       still_current=None, source_project_path=None):
     """Return new size, zero for identical content, or None when unsafe to extend."""
     if info.filename in bundle.recovered or info.file_size > limit:
         return None
@@ -1782,7 +1799,7 @@ def _extend_codex_main(bundle, info, session, home, destination, project_path, l
             with bundle.open(info) as source:
                 if project_path:
                     written = _copy_rewritten_jsonl_stream(
-                        source, staged, project_path, max_output_bytes=limit,
+                        source, staged, project_path, max_output_bytes=limit, source_project_path=source_project_path,
                     )
                 else:
                     written = _copy_binary_stream(source, staged, info.file_size)
@@ -1992,6 +2009,71 @@ def _restore_client_group(base, group, disposition, *, kimi_project=""):
     return len(created), amount
 
 
+def _codex_conversation(bundle, session, file_entries) -> tuple[str, str, str, str]:
+    """Use the validated logical main, including for legacy exports with separate workers."""
+    main = file_entries[0][1]["archive_path"]
+    return (
+        session["relative_path"],
+        _codex_id(session.get("session_id")) or bundle.links.get(main, ("",))[0],
+        _codex_id(session.get("title")),
+        _codex_id(session.get("project_path")) or bundle.projects.get(main, ""),
+    )
+
+
+def _codex_target_directory(value: str | Path) -> Path:
+    text = str(value).strip() if isinstance(value, (str, Path)) else ""
+    path = Path(text)
+    if (not path.is_absolute() or path.drive.startswith("\\\\") or ".." in path.parts
+            or any(ord(ch) < 32 for ch in text)):
+        raise ValueError("Codex 项目目录必须使用本机绝对路径")
+    if os.name == "nt" and any(
+        not _safe_portable_path_component(part) or any(c in part for c in '<>:"|?*')
+        for part in path.parts[1:] if part != ".."
+    ):
+        raise ValueError("Codex 项目目录包含无效的路径名称")
+    try:
+        target = path.resolve()
+        if target != path:
+            raise ValueError("Codex 项目目录已重定向，请选择真实目录")
+        existing = target
+        while not existing.exists() and existing != existing.parent:
+            existing = existing.parent
+        if not existing.is_dir():
+            raise ValueError("Codex 项目路径必须指向目录")
+        return target
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("无法解析 Codex 项目目录") from exc
+
+
+def _codex_project_targets(bundle, plan, paths) -> dict[str, tuple[str, str]]:
+    """Resolve every assignment before publishing any files. A worker inherits its root's target."""
+    if paths is None:
+        return {}
+    if not plan.conversations or any(str(s["provider"]).lower() != "codex" for s, _ in plan.conversations):
+        raise ValueError("按对话指定项目目录仅支持纯 Codex 迁移包")
+    if not isinstance(paths, dict) or set(paths) != {s["relative_path"] for s, _ in plan.conversations}:
+        raise ValueError("请为迁移包中的每条 Codex 主对话各指定一个项目目录")
+    targets = {}
+    threads = {}
+    for session, entries in plan.conversations:
+        relative, session_id, _, source = _codex_conversation(bundle, session, entries)
+        target = _codex_target_directory(paths[relative])
+        if session_id and not _codex_id(session.get("session_id")):
+            # Keep the in-memory manifest consistent with the preview for index repair and extension.
+            session["session_id"] = session_id
+        identifiers = {session_id}
+        for _, entry in entries:
+            identifiers.add(bundle.links.get(entry["archive_path"], ("",))[0])
+            ids = codex_history.rollout_ids(PurePosixPath(entry["relative_path"]).name)
+            if ids:
+                identifiers.add(ids[0])
+        for key in identifiers:
+            if key and threads.setdefault(key.casefold(), target) != target:
+                raise ValueError("同一个 Codex 线程不能指定不同的项目目录")
+        targets[relative] = (str(target), source)
+    return targets
+
+
 def import_sessions(
     input_path: str | Path,
     claude_home: Path | None = None,
@@ -2002,8 +2084,11 @@ def import_sessions(
     recover_incomplete: bool = False,
     extend_codex: bool = False,
     client_homes: dict[str, Path] | None = None,
+    codex_project_paths: dict[str, str | Path] | None = None,
 ) -> SessionImportResult:
     """Restore native sessions or publish individual files in the local archive."""
+    if codex_project_paths is not None and target_project_path is not None:
+        raise ValueError("按对话指定项目目录不能与统一项目目录同时使用")
     if extend_codex and overwrite:
         raise ValueError("补齐 Codex 对话不能与强制覆盖同时使用")
     extended = conflicts = 0
@@ -2021,9 +2106,12 @@ def import_sessions(
 
     recovered = set()
     target_rollouts = _CodexRollouts(codex_home, None)
+    fresh_roots, extensions = {}, set()
+    indexed = pending = 0
     archive_count = revision_count = identical_archives = existing_clients = 0
     kimi_target = target_project_text
     with _prepared_package(input_path, recover_incomplete, remap=bool(target_project_text)) as (bundle, plan):
+        targets = _codex_project_targets(bundle, plan, codex_project_paths)
         clients = _client_import_plan(bundle, plan, target_project_text, client_homes, stage=True)
         skipped_invalid = plan.invalid_entries
         for session, file_entries in plan.conversations:
@@ -2048,6 +2136,7 @@ def import_sessions(
                     existing_clients += int(disposition in {"existing", "native"})
                 continue
             home = _provider_home(provider, claude_home, codex_home)
+            group_target, source_project = targets.get(session["relative_path"], (target_project_text, None))
             imported_main = False
             if provider == "codex" and target_rollouts.has_archived_thread(bundle, file_entries):
                 archived += 1
@@ -2058,7 +2147,7 @@ def import_sessions(
                 relative_path = str(file_entry.get("relative_path") or "")
                 try:
                     info, file_limit = _package_file_info(bundle, owner, file_entry, source_bytes)
-                    relative_path = _remap_relative_path(provider, relative_path, target_project_text)
+                    relative_path = _remap_relative_path(provider, relative_path, group_target)
                     destination = _safe_destination(home, relative_path)
                     destination_exists = _validate_local_import_destination(home, destination)
                 except ValueError:
@@ -2088,8 +2177,9 @@ def import_sessions(
                         continue
                 if destination_exists and thread:
                     amount = _extend_codex_main(
-                        bundle, info, thread, home, destination, target_project_text,
+                        bundle, info, thread, home, destination, group_target,
                         min(file_limit, MAX_PACKAGE_TOTAL_BYTES - imported_bytes),
+                        source_project_path=source_project,
                         still_current=lambda path=destination: target_rollouts.still_current(path),
                     )
                     source_bytes += bundle.budget_size(info)
@@ -2103,6 +2193,10 @@ def import_sessions(
                     if codex_main:
                         root_ready = True
                         codex_candidates.append((session, info, destination, amount == 0))
+                        # Only an explicit continuation that passed the full prefix
+                        # check may also repair a previously missing or stale index.
+                        extensions.add(destination)
+                        fresh_roots[destination] = (_codex_id(session.get("session_id")), _optional_export_stamp(destination))
                     if amount:
                         extended += int(codex_main)
                         extended_workers += int(not codex_main)
@@ -2114,7 +2208,9 @@ def import_sessions(
                     continue
                 if destination_exists and not overwrite:
                     if codex_main:
-                        root_ready = root_ready or _existing_codex_root_matches(home, destination, None, session)
+                        root_ready = root_ready or _existing_codex_root_matches(
+                            home, destination, None, session, project=group_target if targets else None,
+                        )
                         codex_candidates.append((session, info, destination, True))
                     skipped_existing += 1
                     continue
@@ -2124,12 +2220,13 @@ def import_sessions(
 
                 imported_size = info.file_size
                 mtime = file_entry.get("source_mtime") if provider == "codex" else None
-                if target_project_text and destination.suffix.lower() == ".jsonl":
+                if group_target and destination.suffix.lower() == ".jsonl":
                     rewritten_size = _copy_rewritten_package_file_atomic(
                         bundle,
                         info,
                         destination,
-                        target_project_text,
+                        group_target,
+                        source_project_path=source_project,
                         root=home,
                         overwrite=overwrite,
                         source_mtime=mtime,
@@ -2162,12 +2259,20 @@ def import_sessions(
                 if codex_main:
                     root_ready = True
                     codex_candidates.append((session, info, destination, False))
+                    if not destination_exists and not overwrite and info.filename not in bundle.recovered:
+                        fresh_roots[destination] = (_codex_id(session.get("session_id")), _optional_export_stamp(destination))
 
             if imported_main:
                 key = f"{provider}:{session.get('relative_path', '')}"
                 imported_sessions.add(key)
 
-        repaired_indexes = _finish_codex_index(bundle, codex_home, codex_candidates, target_project_text)
+        repaired_indexes = _finish_codex_index(
+            bundle, codex_home, codex_candidates, target_project_text, codex_targets=targets,
+        )
+        if fresh_roots and codex_home == default_codex_home():
+            indexed, pending = codex_local_history.rebuild(
+                codex_home, fresh_roots, bundle.staging, **({"extensions": extensions} if extensions else {}),
+            )
 
     return SessionImportResult(
         session_count=len(imported_sessions),
@@ -2175,6 +2280,8 @@ def import_sessions(
         skipped_existing=skipped_existing,
         skipped_invalid=skipped_invalid,
         repaired_indexes=repaired_indexes,
+        indexed_codex_count=indexed,
+        pending_codex_count=pending,
         recovered_codex_count=len(recovered),
         extended_codex_count=extended,
         conflicting_codex_count=conflicts,
@@ -2424,7 +2531,7 @@ def inspect_package(
         manifest = _read_manifest(original)
         bundle = _PreparedBundle(original)
         incomplete = {
-            info.filename for info, history, _ in _package_histories(original, manifest, bundle.links)
+            info.filename for info, history, _ in _package_histories(original, manifest, bundle.links, bundle.projects)
             if history.missing
         }
         plan = _package_plan(
@@ -2437,11 +2544,14 @@ def inspect_package(
         existing, archived = _preview_codex_target(bundle, plan.conversations, target_ssh_name)
         incomplete_count = 0
         providers: dict[str, int] = {}
+        codex_conversations = []
         project_paths: list[str] = []
         seen_projects: set[str] = set()
         for session, file_entries in plan.conversations:
             provider = str(session.get("provider") or "unknown").lower()
             providers[provider] = providers.get(provider, 0) + 1
+            if provider == "codex":
+                codex_conversations.append(_codex_conversation(bundle, session, file_entries))
             project_path = str(session.get("project_path") or "")
             if project_path and project_path not in seen_projects:
                 project_paths.append(project_path)
@@ -2449,6 +2559,7 @@ def inspect_package(
             if any(e["archive_path"] in incomplete for _, e in file_entries):
                 incomplete_count += 1
         return SessionPackageSummary(
+            codex_conversations=tuple(codex_conversations),
             invalid_group_count=plan.invalid_groups,
             revision_count=dispositions.count("revision"),
             identical_archive_count=dispositions.count("identical"),
@@ -3677,6 +3788,7 @@ def _copy_rewritten_jsonl_stream(
     target_project_path: str,
     *,
     max_output_bytes: int,
+    source_project_path: str | None = None,
 ) -> int:
     """Rewrite JSONL cwd values incrementally instead of loading the whole session."""
     written = 0
@@ -3709,6 +3821,8 @@ def _copy_rewritten_jsonl_stream(
             else:
                 if mapping is None and isinstance(item, dict) and item.get("type") == "session_meta":
                     meta = item.get("payload")
+                    if source_project_path is not None and isinstance(meta, dict) and not _codex_id(meta.get("cwd")):
+                        meta["cwd"] = source_project_path
                     if isinstance(meta, dict) and isinstance(meta.get("cwd"), str):
                         mapping = _CodexProjectMapping(meta["cwd"], target_project_path)
                 if mapping is not None:
@@ -3731,11 +3845,17 @@ def _copy_rewritten_jsonl_stream(
     return written
 
 
+def codex_project_path(value: str) -> str:
+    """Compare local Win32 drive paths with or without Codex's extended path prefix."""
+    return value[4:] if re.match(r"^(?:\\\\\?\\|//\?/)[A-Za-z]:[\\/]", value) else value
+
+
 class _CodexProjectMapping:
     """Map one rollout's workspace without editing command output or ordinary chat text."""
 
     def __init__(self, source: str, target: str):
         self.target = target
+        source = codex_project_path(source)
         self.path_type = PureWindowsPath if PureWindowsPath(source).drive else PurePosixPath
         self.source = self.path_type(source)
         self.enabled = self.source.is_absolute() and self.source != self.source.parent
@@ -3744,7 +3864,35 @@ class _CodexProjectMapping:
         self.target_uri = target_path.as_uri() if target_path.is_absolute() else ""
         self.source_uri = self.source.as_uri() if self.enabled else ""
         flags = re.IGNORECASE if self.path_type is PureWindowsPath else 0
-        self.root = re.compile(re.escape(str(self.source)) + r"(?=[\\/]|<|$)", flags)
+        drive = self.path_type is PureWindowsPath and self.source.drive.endswith(":")
+        prefix = r"(?:\\\\\?\\|//\?/)?" if drive else ""
+        self.root = re.compile(prefix + re.escape(str(self.source)) + r"(?=[\\/]|<|$)", flags)
+        # Retained Codex memory uses drive paths in user notes and forward
+        # slashes in Markdown links. Match only a complete project prefix.
+        self.memory_root = None
+        if (self.enabled and self.source.drive.endswith(":") and isinstance(target_path, PureWindowsPath)
+                and target_path.is_absolute()):
+            alternatives = "|".join(re.escape(path) for path in (str(self.source), self.source.as_posix()))
+            self.memory_root = re.compile(r"(?<![\\/])" + prefix + "(?:" + alternatives + r")(?=[\\/]|<|$)", flags)
+            self.memory_link_target = target_path.as_posix()
+
+    def _memory_text(self, text, *, links_only=False):
+        if not self.memory_root:
+            return text if links_only else self._text(text, retained=True)
+
+        def replace(match):
+            link = text[max(0, match.start() - 2):match.start()] == "]("
+            if links_only and not link:
+                return match[0]
+            if match.start() and text[match.start()-1] != ">" and text[match.end():match.end()+1] not in ("/", "\\"):
+                return match[0]
+            if ".." in text[match.end():match.end()+4096] and re.match(
+                r"[^)\n\r]*?[\\/]\.\.(?=[\\/]|[)\s]|$)", text[match.end():match.end()+4096],
+            ):
+                return match[0]
+            return self.memory_link_target if "/" in match[0] else self.target
+
+        return self.memory_root.sub(replace, text)
 
     def map_uri(self, value: str) -> str:
         if not self.source_uri or not self.target_uri:
@@ -3764,8 +3912,8 @@ class _CodexProjectMapping:
         # references can also begin with the original absolute file path.
         if not self.enabled:
             return value
-        if retained and self.root.match(value):
-            suffix = value[len(str(self.source)):]
+        if retained and (match := self.root.match(value)):
+            suffix = value[match.end():]
             if self.to_posix:
                 # Preserve any following prose, including code samples with backslashes.
                 path, newline, rest = suffix.partition("\n")
@@ -3782,11 +3930,11 @@ class _CodexProjectMapping:
         if not isinstance(part, dict) or part.get("text_elements"):
             return
         text = part.get("text")
-        if not isinstance(text, str) or not self.root.match(text):
+        if not isinstance(text, str) or not (match := self.root.match(text)):
             return
         first, sep, rest = text.partition("\n")
         path = first.removesuffix("\r")
-        suffix = path[len(str(self.source)):]
+        suffix = path[match.end():]
         if not suffix.startswith(("/", "\\")) or re.search(r'[\x00-\x1f<>:"|?*]', suffix):
             return
         if ".." in self.path_type(suffix).parts or not re.search(r"\.[\w-]{1,16}$", suffix):
@@ -3812,10 +3960,12 @@ class _CodexProjectMapping:
                         self._map_file_reference(part)
         if kind == "compacted":
             retained = payload.get("retained_context")
-            if isinstance(retained, dict) and isinstance(retained.get("user_messages"), list):
-                for msg in retained["user_messages"]:
-                    if isinstance(msg, dict) and isinstance(msg.get("text"), str):
-                        msg["text"] = self._text(msg["text"], retained=True)
+            if isinstance(retained, dict):
+                for field in ("user_messages", "assistant_messages"):
+                    if isinstance(retained.get(field), list):
+                        for msg in retained[field]:
+                            if isinstance(msg, dict) and isinstance(msg.get("text"), str) and not msg.get("text_elements"):
+                                msg["text"] = self._memory_text(msg["text"], links_only=field == "assistant_messages")
             messages = payload.get("replacement_history")
         elif kind == "response_item":
             messages = [payload]
@@ -3830,7 +3980,8 @@ class _CodexProjectMapping:
                         if kind == "response_item" and part.get("type") == "input_text":
                             self._map_file_reference(part)
                         if not part.get("text_elements") and (kind == "compacted" or "<environment_context>" in part["text"]):
-                            part["text"] = self._text(part["text"], retained=kind == "compacted")
+                            part["text"] = (self._memory_text(part["text"]) if kind == "compacted"
+                                            else self._text(part["text"]))
 
 
 def _rewrite_cwd_values(value: Any, target_project_path: str, mapping=None) -> None:
@@ -3840,7 +3991,7 @@ def _rewrite_cwd_values(value: Any, target_project_path: str, mapping=None) -> N
                 value[key] = mapping.map_uri(item) if mapping and item.startswith("file://") else target_project_path
             elif mapping and mapping.enabled and key == "runtime_workspace_roots" and isinstance(item, list):
                 value[key] = [
-                    target_project_path if isinstance(path, str) and mapping.path_type(path) == mapping.source else path
+                    target_project_path if isinstance(path, str) and mapping.path_type(codex_project_path(path)) == mapping.source else path
                     for path in item
                 ]
             elif mapping and key == "filesystem" and isinstance(item, str):
@@ -4380,6 +4531,7 @@ def _copy_rewritten_package_file_atomic(
     overwrite: bool,
     max_output_bytes: int,
     source_mtime=None,
+    source_project_path: str | None = None,
 ) -> int | None:
     _prepare_local_import_parent(root, destination)
     tmp_path = temp_path_for(destination)
@@ -4389,6 +4541,7 @@ def _copy_rewritten_package_file_atomic(
                 source,
                 target,
                 target_project_path,
+                source_project_path=source_project_path,
                 max_output_bytes=max_output_bytes,
             )
             target.flush()
@@ -4718,7 +4871,7 @@ class _CodexFileComparison:
 _REMOTE_CODEX_INDEX_APPEND_LOCK = threading.RLock()
 
 
-def _finish_codex_index(bundle, home, candidates, project_path, *, sftp=None) -> int:
+def _finish_codex_index(bundle, home, candidates, project_path, *, sftp=None, codex_targets=None) -> int:
     if not candidates:
         return 0
     pending = {}
@@ -4748,9 +4901,10 @@ def _finish_codex_index(bundle, home, candidates, project_path, *, sftp=None) ->
             try:
                 with _open_codex_import_file(home, path, sftp) as existing, bundle.open(info) as source:
                     comparison = _CodexFileComparison(existing)
-                    if project_path:
+                    target, source_project = (codex_targets or {}).get(session["relative_path"], (project_path, None))
+                    if target:
                         _copy_rewritten_jsonl_stream(
-                            source, comparison, project_path,
+                            source, comparison, target, source_project_path=source_project,
                             max_output_bytes=min(MAX_PACKAGE_FILE_BYTES, MAX_PACKAGE_TOTAL_BYTES),
                         )
                     else:

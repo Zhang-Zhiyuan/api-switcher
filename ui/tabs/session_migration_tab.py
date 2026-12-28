@@ -671,7 +671,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         if self._compact_export_var.get():
             notes.append("仅 Claude / Codex 省略单段超过 256 KB 的工具输出和 Claude 辅助文件，续聊时可能缺少上下文。")
         if self._extend_codex_var.get():
-            notes.append("补齐前请停止在目标端续聊。只追加历史一致的主对话和子代理消息。")
+            notes.append("补齐前请停止在目标端续聊。只追加历史一致的消息，同时检查本机主对话的历史索引。")
         self._option_note.configure(text="\n".join(notes))
 
     def _logical_layout_width(self) -> int:
@@ -1710,7 +1710,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         else:
             target_project = filedialog.askdirectory(
                 parent=self.winfo_toplevel(),
-                title="选择新机器上的项目目录",
+                title="选择本机项目目录（多条 Codex 对话可选共同父目录，再逐条核对）",
+                mustexist=True,
             )
         if target_project:
             self._confirm_package_import(input_path, target_ssh_name, target_project)
@@ -1725,8 +1726,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         def worker():
             try:
                 stamp = self._package_stamp(input_path)
+                codex_rows = []
                 preview, incomplete = self._package_preview(
                     input_path, target_ssh_name=target_ssh_name, target_project=target_project,
+                    codex_rows=codex_rows,
                 )
                 if stamp != self._package_stamp(input_path):
                     raise ValueError("迁移包已变化，请重新选择")
@@ -1747,8 +1750,30 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                 if not is_active_tab(self) or target_ssh_name != self._current_target_ssh_name():
                     show_toast(self.winfo_toplevel(), "页面或导入目标已变化，请重新选择迁移包", severity="warning")
                     return
+                paths = None
+                if codex_rows:
+                    from ui.dialogs.codex_project_paths_dialog import choose_codex_project_paths, project_row_label
+
+                    paths = choose_codex_project_paths(self.winfo_toplevel(), tuple(codex_rows), target_project)
+                    if getattr(self, "_destroyed", False) or self._import_preview_token is not token:
+                        return
+                    if not paths:
+                        self._import_preview_token = None
+                        return
+                    if not is_active_tab(self) or self._current_target_ssh_name() != target_ssh_name:
+                        self._import_preview_token = None
+                        show_toast(self.winfo_toplevel(), "导入目标已变化，请重新选择迁移包", severity="warning")
+                        return
+                details = preview
+                if paths:
+                    pairs = [f"{project_row_label(number, sid, title)}　→　{paths[key]}"
+                             for number, (key, sid, title, _) in enumerate(codex_rows[:5], 1)]
+                    if len(codex_rows) > len(pairs):
+                        pairs.append(f"另有 {len(codex_rows) - len(pairs)} 条，按已核对的目录导入。")
+                    details += "\n\n本机目录\n" + "\n".join(pairs)
                 self._show_import_confirmation(
-                    input_path, target_ssh_name, target_project, preview, incomplete, stamp, token,
+                    input_path, target_ssh_name, None if paths else target_project, details, incomplete, stamp, token,
+                    codex_project_paths=paths,
                 )
 
             if not self._run_on_ui_thread(finish):
@@ -1778,12 +1803,18 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
 
     def _show_import_confirmation(
         self, input_path, target_ssh_name, target_project, preview, incomplete, stamp, token,
+        *, codex_project_paths=None,
     ):
         target_label = self._endpoint_label(target_ssh_name)
         extend_codex = self._extend_requested()
         title = "确认导入并更改项目路径" if target_project else "确认导入会话"
         destination = f"导入目标　{target_label.strip()}"
-        if target_project:
+        if codex_project_paths:
+            codex_project_paths = dict(codex_project_paths)
+            title = "确认按对话导入 Codex 会话"
+            destination += (f"\n{len(codex_project_paths)} 条主对话 → "
+                            f"{len(set(codex_project_paths.values()))} 个项目目录，子代理跟随主对话")
+        elif target_project:
             destination += f"\n新项目路径　{target_project}"
 
         def do_import():
@@ -1801,6 +1832,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             self._start_import_task(
                 input_path, target_ssh_name, target_project, expected_stamp=stamp, recover_incomplete=incomplete,
                 **({"extend_codex": True} if extend_codex else {}),
+                **({"codex_project_paths": codex_project_paths} if codex_project_paths else {}),
             )
 
         ConfirmDialog(
@@ -1822,6 +1854,7 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         expected_stamp=None,
         recover_incomplete: bool = False,
         extend_codex: bool = False,
+        codex_project_paths: dict[str, str] | None = None,
     ) -> None:
         if not self._begin_session_operation(
             critical_key=SESSION_IMPORT_CRITICAL_KEY,
@@ -1830,18 +1863,25 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             return
         target_label = self._endpoint_label(target_ssh_name)
         if self._stats_label:
-            self._stats_label.configure(text=f"正在导入会话到{target_label}...")
+            hint = "" if target_ssh_name else "，大型 Codex 对话还需核对历史索引"
+            self._stats_label.configure(text=f"正在导入会话到{target_label}{hint}…")
 
         def worker():
             try:
                 if expected_stamp is not None and expected_stamp != self._package_stamp(input_path):
                     raise ValueError("迁移包已变化，请重新选择并确认")
+                if codex_project_paths is not None:
+                    from ui.dialogs.codex_project_paths_dialog import unavailable_project_paths
+
+                    if unavailable_project_paths(codex_project_paths):
+                        raise ValueError("项目目录已失效或变成链接，请重新选择并确认")
                 result = self._import_package_to_endpoint(
                     input_path,
                     target_ssh_name,
                     target_project_path,
                     **({"recover_incomplete": True} if recover_incomplete else {}),
                     **({"extend_codex": True} if extend_codex else {}),
+                    **({"codex_project_paths": codex_project_paths} if codex_project_paths is not None else {}),
                 )
                 payload = {"result": result, "error": None}
             except Exception as exc:
@@ -1877,7 +1917,8 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             ],
         )
 
-    def _package_preview(self, input_path: str, *, target_ssh_name=None, target_project=None) -> tuple[str, bool]:
+    def _package_preview(self, input_path: str, *, target_ssh_name=None, target_project=None,
+                         codex_rows=None) -> tuple[str, bool]:
         summary = session_migration.inspect_package(
             input_path, target_ssh_name=target_ssh_name, target_project_path=target_project,
         )
@@ -1929,6 +1970,14 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
                 lines.append(f"{spec.name} · {spec.mode}　{spec.hint}")
         if any(key in session_clients.ARCHIVE for key in summary.providers):
             lines.append(f"归档和官方导入文件保存到 {session_clients.archive_root()}，不会写入原工具。")
+        if target_project and not target_ssh_name and set(summary.providers) == {"codex"} and codex_rows is not None:
+            # If only one group survived validation, the chosen folder may
+            # still be a common parent. Do not assume it is the project itself.
+            conversations = getattr(summary, "codex_conversations", ())
+            if len(conversations) > 1 or invalid:
+                codex_rows.extend(conversations)
+        if target_project and len(summary.project_paths) > 1 and not codex_rows:
+            lines.append("当前导入将使用同一个项目目录。需要不同目录时请分开导出。")
         if summary.project_paths:
             shown = summary.project_paths[:3]
             lines.append("原项目　" + " | ".join(shown))
@@ -1990,6 +2039,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
             message += f"，已补齐 {extended} 条 Codex 主对话"
         if repaired:
             message += f"，已补回 {repaired} 条 Codex 会话索引"
+        indexed = _nonnegative_int(getattr(result, "indexed_codex_count", 0))
+        pending = _nonnegative_int(getattr(result, "pending_codex_count", 0))
+        if indexed:
+            message += f"，已重建 {indexed} 条 Codex 对话历史"
         if workers:
             message += f"，已补齐 {workers} 个子代理"
         if unchanged and result.file_count:
@@ -2013,7 +2066,10 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         if archived:
             message += (f"。已跳过 {archived} 组 Codex 对话，目标端已归档主对话或子代理。"
                         "请在目标端核对并取消归档，再勾选“补齐已有 Codex 对话”重试。")
-        if (archived or conflicts or worker_conflicts or recovered or skipped or skipped_existing or existing_clients
+        if pending:
+            message += (f"。{pending} 条 Codex 对话未能核实历史索引。请保留原包并核对最后一轮。"
+                        "若历史缺失，更新 Codex 后勾选“补齐已有 Codex 对话”，按原映射重试。")
+        if (pending or archived or conflicts or worker_conflicts or recovered or skipped or skipped_existing or existing_clients
                 or result.skipped_invalid or not (repaired or result.file_count or unchanged or duplicates)):
             show_toast(self.winfo_toplevel(), message + skipped, severity="warning")
         else:
@@ -2163,10 +2219,15 @@ class SessionMigrationTab(ctk.CTkScrollableFrame):
         input_path, target_ssh_name: str, target_project_path: str | None = None, *,
         recover_incomplete: bool = False,
         extend_codex: bool = False,
+        codex_project_paths: dict[str, str] | None = None,
     ):
         options = {"recover_incomplete": True} if recover_incomplete else {}
         if extend_codex:
             options["extend_codex"] = True
+        if codex_project_paths is not None:
+            if target_ssh_name or target_project_path is not None:
+                raise ValueError("按对话设置目录仅支持本机，不能同时指定统一项目目录")
+            options["codex_project_paths"] = codex_project_paths
         if target_ssh_name:
             return session_migration.import_sessions_to_ssh(
                 target_ssh_name,

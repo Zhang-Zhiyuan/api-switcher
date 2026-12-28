@@ -114,6 +114,59 @@ def test_codex_project_mapping_keeps_workspace_history_and_file_links_consistent
     assert output["output"] == old
 
 
+def test_windows_extended_drive_paths_match_short_forms_in_the_same_conversation():
+    old, long = r"C:\Old\project", r"\\?\C:\Old\project"
+    dest = r"D:\new\project"
+    records = [
+        ("session_meta", {"id": "main", "cwd": long, "runtime_workspace_roots": [old, long, old + "-v2"]}),
+        ("response_item", {"role": "user", "content": [
+            {"type": "input_text", "text": long + r"\file.md"},
+            {"type": "input_text", "text": f"<environment_context><cwd>{old}</cwd></environment_context>"},
+        ]}),
+        ("compacted", {"retained_context": {
+            "user_messages": [{"text": long + r"\chapter.md"}],
+            "assistant_messages": [{"text": "[chapter](C:/Old/project/chapter.md)"}],
+        }}),
+        ("event_msg", {"type": "item_completed", "item": {"path": "file:///C:/Old/project/chapter.md"}}),
+    ]
+    data = b"".join(json.dumps(dict(type=k, payload=v)).encode() + b"\n" for k, v in records)
+    head, chat, compacted, event = [json.loads(line)["payload"]
+                                   for line in migration._rewrite_jsonl_cwd(data, dest).splitlines()]
+    assert head["runtime_workspace_roots"] == [dest, dest, old + "-v2"]
+    assert chat["content"][0]["text"] == dest + r"\file.md"
+    assert f"<cwd>{dest}</cwd>" in chat["content"][1]["text"]
+    assert compacted["retained_context"]["user_messages"][0]["text"] == dest + r"\chapter.md"
+    assert compacted["retained_context"]["assistant_messages"][0]["text"] == "[chapter](D:/new/project/chapter.md)"
+    assert event["item"]["path"] == "file:///D:/new/project/chapter.md"
+
+
+def test_multi_project_compacted_memory_maps_inline_paths_and_markdown_but_keeps_raw_chat():
+    old = r"C:\Old User\paper"
+    new = old + r"\local"
+    note = "请看" + old + r"\data\chapter.zip"
+    links = "[正文](C:/Old User/paper/notes.md) [其他](C:/Old User/paper-backup/notes.md)"
+    memory = {"user_messages": [{"text": note}, {"text": note, "text_elements": [1]}],
+              "assistant_messages": [{"text": links + " " + old + r"\literal.txt"}]}
+    message = {"role": "user", "content": [{"text": note}]}
+    records = [
+        ("session_meta", {"id": "main", "cwd": old}),
+        ("compacted", {"retained_context": memory, "replacement_history": [message]}),
+        ("response_item", message),
+        ("response_item", {"type": "function_call_output", "output": note}),
+    ]
+    data = b"".join(json.dumps({"type": k, "payload": v}).encode() + b"\n" for k, v in records)
+    _, compact, original, tool = [
+        json.loads(line)["payload"] for line in migration._rewrite_jsonl_cwd(data, new).splitlines()
+    ]
+    context = compact["retained_context"]
+    assert context["user_messages"] == [{"text": note.replace(old, new)}, memory["user_messages"][1]]
+    assert context["assistant_messages"][0]["text"] == (
+        "[正文](C:/Old User/paper/local/notes.md) [其他](C:/Old User/paper-backup/notes.md) " + old + r"\literal.txt"
+    )
+    assert compact["replacement_history"][0]["content"][0]["text"] == note.replace(old, new)
+    assert original == message and tool["output"] == note
+
+
 def test_bom_and_windows_paths_in_compacted_references_move_to_posix():
     old = r"C:\Old User\paper"
     data = b"\xef\xbb\xbf" + json.dumps({"type": "session_meta", "payload": {"cwd": old}}).encode()
